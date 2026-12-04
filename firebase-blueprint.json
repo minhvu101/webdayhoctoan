@@ -1,0 +1,318 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Hồ sơ công khai của Giáo viên hoặc Học sinh Trường THPT Bình Long (không chứa PII nhạy cảm)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["teacher", "student"] },
+        "school": { "type": "string", "maxLength": 120 },
+        "className": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "role", "school", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Thông tin định danh riêng tư (email) được tách biệt theo chuẩn bảo mật PII",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "createdAt"]
+    },
+    "Question": {
+      "title": "Question",
+      "description": "Câu hỏi Toán THPT (Trắc nghiệm 4 lựa chọn, Đúng/Sai 4 ý, Trả lời ngắn, Tự luận) trong ngân hàng câu hỏi dùng chung",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "chapter": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "difficulty": { "type": "string", "enum": ["Nhận biết", "Thông hiểu", "Vận dụng", "Vận dụng cao"] },
+        "questionType": { "type": "string", "enum": ["mcq", "true_false", "short_answer", "essay"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "options": { "type": "array" },
+        "correctIndex": { "type": "integer" },
+        "trueFalseItems": { "type": "array" },
+        "shortAnswer": { "type": "string", "maxLength": 120 },
+        "points": { "type": "number" },
+        "explanation": { "type": "string", "maxLength": 4000 },
+        "solutionVisualSpec": { "type": "object", "description": "Thông số hình vẽ minh họa đáp án (đồ thị hàm số, hình học phẳng/không gian, trục xét dấu)" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "source": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "grade", "chapter", "topic", "difficulty", "content", "options", "correctIndex", "explanation", "createdBy", "createdByName", "createdAt"]
+    },
+    "DigitalMaterial": {
+      "title": "DigitalMaterial",
+      "description": "Bài giảng số, học liệu số và bài giảng tự học cho học sinh",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "chapter": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "enum": ["Bài giảng số", "Học liệu số", "Bài giảng tự học"] },
+        "description": { "type": "string", "maxLength": 1000 },
+        "contentMarkdown": { "type": "string", "minLength": 1, "maxLength": 20000 },
+        "durationMinutes": { "type": "integer" },
+        "videoUrl": { "type": "string", "maxLength": 500 },
+        "slides": { "type": "array" },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "grade", "chapter", "category", "description", "contentMarkdown", "durationMinutes", "authorId", "authorName", "createdAt"]
+    },
+    "MaterialCompletion": {
+      "title": "MaterialCompletion",
+      "description": "Ghi nhận học sinh đã hoàn thành bài giảng tự học",
+      "type": "object",
+      "properties": {
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "completedAt"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Đề thi trắc nghiệm sinh từ ma trận hoặc đề sẵn cho học sinh luyện tập",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "durationMinutes": { "type": "integer" },
+        "matrixSummary": { "type": "array" },
+        "questionIds": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "isPracticePublic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "grade", "durationMinutes", "matrixSummary", "questionIds", "createdBy", "createdByName", "isPracticePublic", "createdAt"]
+    },
+    "ExamAttempt": {
+      "title": "ExamAttempt",
+      "description": "Lịch sử làm bài thi thử và điểm số của học sinh",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "maxLength": 240 },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "answers": { "type": "object" },
+        "score": { "type": "number" },
+        "maxScore": { "type": "number" },
+        "correctCount": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "examId", "examTitle", "studentId", "studentName", "answers", "score", "maxScore", "correctCount", "totalQuestions", "completedAt"]
+    },
+    "Assignment": {
+      "title": "Assignment",
+      "description": "Bài tập giao cho lớp gồm trắc nghiệm tự động và tự luận",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "className": { "type": "string", "maxLength": 32 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "mcqQuestionIds": { "type": "array" },
+        "essayPrompts": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "description", "grade", "className", "dueDate", "mcqQuestionIds", "essayPrompts", "createdBy", "createdByName", "createdAt"]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "Bài nộp của học sinh cho bài tập được giao",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assignmentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assignmentTitle": { "type": "string", "maxLength": 240 },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "studentClass": { "type": "string", "maxLength": 32 },
+        "mcqAnswers": { "type": "object" },
+        "mcqScore": { "type": "number" },
+        "mcqMaxScore": { "type": "number" },
+        "essayAnswers": { "type": "object" },
+        "essayScores": { "type": "object" },
+        "essayMaxScore": { "type": "number" },
+        "essayFeedback": { "type": "string", "maxLength": 2000 },
+        "totalScore": { "type": "number" },
+        "maxTotalScore": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending_grading", "graded"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "gradedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "assignmentId", "assignmentTitle", "studentId", "studentName", "studentClass", "mcqAnswers", "mcqScore", "mcqMaxScore", "essayAnswers", "essayScores", "essayMaxScore", "essayFeedback", "totalScore", "maxTotalScore", "status", "submittedAt"]
+    },
+    "HomeroomClass": {
+      "title": "HomeroomClass",
+      "description": "Lớp chủ nhiệm do giáo viên quản lý theo chuẩn Bộ GD&ĐT",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "schoolYear": { "type": "string", "maxLength": 32 },
+        "teacherId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teacherName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "schoolYear", "teacherId", "teacherName", "createdAt"]
+    },
+    "HomeroomStudent": {
+      "title": "HomeroomStudent",
+      "description": "Hồ sơ học sinh trong lớp chủ nhiệm (Thông tư 22)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "classId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 32 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "gender": { "type": "string", "enum": ["Nam", "Nữ"] },
+        "attendanceExcused": { "type": "integer" },
+        "attendanceUnexcused": { "type": "integer" },
+        "academicLevel": { "type": "string", "enum": ["Tốt", "Khá", "Đạt", "Chưa đạt"] },
+        "conductLevel": { "type": "string", "enum": ["Tốt", "Khá", "Đạt", "Chưa đạt"] },
+        "mathAvgScore": { "type": "number" },
+        "parentPhone": { "type": "string", "maxLength": 32 },
+        "merits": { "type": "string", "maxLength": 500 },
+        "violations": { "type": "string", "maxLength": 500 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "classId", "studentCode", "fullName", "gender", "attendanceExcused", "attendanceUnexcused", "academicLevel", "conductLevel", "mathAvgScore", "parentPhone", "merits", "violations", "notes", "updatedAt"]
+    },
+    "ClassExamAssignment": {
+      "title": "ClassExamAssignment",
+      "description": "Đề kiểm tra 4 phần (giữa kỳ, cuối kỳ, ôn tập) giáo viên giao trực tiếp cho một lớp cụ thể",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "examTerm": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "className": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "durationMinutes": { "type": "integer" },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "instructions": { "type": "string", "maxLength": 1000 },
+        "allowRetake": { "type": "boolean" },
+        "questionIds": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "examId", "examTitle", "examTerm", "grade", "className", "durationMinutes", "dueDate", "instructions", "allowRetake", "questionIds", "createdBy", "createdByName", "createdAt"]
+    },
+    "ClassExamAttempt": {
+      "title": "ClassExamAttempt",
+      "description": "Bài làm đề kiểm tra 4 phần của học sinh trong lớp kèm điểm chi tiết 4 phần để lập bảng điểm tổng hợp cả lớp",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "classExamId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "classExamOwnerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "maxLength": 240 },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "studentClass": { "type": "string", "maxLength": 32 },
+        "answers": { "type": "object" },
+        "part1Score": { "type": "number" },
+        "part1Max": { "type": "number" },
+        "part2Score": { "type": "number" },
+        "part2Max": { "type": "number" },
+        "part3Score": { "type": "number" },
+        "part3Max": { "type": "number" },
+        "part4Score": { "type": "number" },
+        "part4Max": { "type": "number" },
+        "essayScores": { "type": "object" },
+        "essayFeedback": { "type": "string", "maxLength": 2000 },
+        "totalScore": { "type": "number" },
+        "maxTotalScore": { "type": "number" },
+        "correctCount": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "durationUsedSec": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending_grading", "graded"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "gradedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "classExamId", "classExamOwnerId", "examId", "examTitle", "studentId", "studentName", "studentClass", "answers", "part1Score", "part1Max", "part2Score", "part2Max", "part3Score", "part3Max", "part4Score", "part4Max", "essayScores", "essayFeedback", "totalScore", "maxTotalScore", "correctCount", "totalQuestions", "durationUsedSec", "status", "submittedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Hồ sơ công khai Giáo viên & Học sinh"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Thông tin email riêng tư của người dùng"
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/Question" },
+      "description": "Ngân hàng câu hỏi trắc nghiệm Toán THPT"
+    },
+    "/materials/{materialId}": {
+      "schema": { "$ref": "#/entities/DigitalMaterial" },
+      "description": "Kho bài giảng số, học liệu số và bài giảng tự học"
+    },
+    "/materials/{materialId}/completions/{studentId}": {
+      "schema": { "$ref": "#/entities/MaterialCompletion" },
+      "description": "Trạng thái hoàn thành tự học của từng học sinh"
+    },
+    "/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "Đề thi theo ma trận và đề luyện tập"
+    },
+    "/examAttempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/ExamAttempt" },
+      "description": "Kết quả luyện đề của học sinh"
+    },
+    "/assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/Assignment" },
+      "description": "Bài tập giao cho lớp"
+    },
+    "/assignments/{assignmentId}/submissions/{studentId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Bài nộp trắc nghiệm & tự luận của học sinh"
+    },
+    "/homeroomClasses/{classId}": {
+      "schema": { "$ref": "#/entities/HomeroomClass" },
+      "description": "Danh sách lớp chủ nhiệm"
+    },
+    "/homeroomClasses/{classId}/students/{studentId}": {
+      "schema": { "$ref": "#/entities/HomeroomStudent" },
+      "description": "Danh sách học sinh thuộc lớp chủ nhiệm (chứa SĐT phụ huynh, hạnh kiểm)"
+    },
+    "/classExams/{classExamId}": {
+      "schema": { "$ref": "#/entities/ClassExamAssignment" },
+      "description": "Đề kiểm tra 4 phần giao cho từng lớp cụ thể (giữa kỳ, cuối kỳ, ôn tập)"
+    },
+    "/classExams/{classExamId}/attempts/{studentId}": {
+      "schema": { "$ref": "#/entities/ClassExamAttempt" },
+      "description": "Bài làm và bảng điểm chi tiết 4 phần của học sinh trong lớp"
+    }
+  }
+}

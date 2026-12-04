@@ -1,0 +1,6 @@
+{
+  "name": "Dạy Và Học Toán THPT Bình Long",
+  "description": "Nền tảng dạy và học Toán THPT Bình Long tích hợp AI: soạn giáo án Word chuẩn công thức, bài giảng tương tác PPTX, ngân hàng câu hỏi, ma trận đề thi, giao và chấm bài, quản lý lớp chủ nhiệm.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

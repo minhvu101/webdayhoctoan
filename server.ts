@@ -1,0 +1,3262 @@
+import 'dotenv/config';
+import path from 'path';
+import express from 'express';
+import http from 'http';
+import cookieParser from 'cookie-parser';
+import { getDb, saveDb, sanitizeUser } from './server/db.ts';
+import {
+  attachUser,
+  COOKIE_NAME,
+  requireAuth,
+  requireTeacher,
+  signToken,
+  verifyFirebaseIdToken,
+  type AuthedRequest,
+} from './server/auth.ts';
+import {
+  getActiveAIPersona,
+  resetActiveAIPersona,
+  updateActiveAIPersona,
+} from './server/aiPersona.ts';
+import type { SlideOutlineItem } from './server/gemini.ts';
+import type {
+  Assignment,
+  DigitalMaterial,
+  Exam,
+  ExamAttempt,
+  ExamShuffleMode,
+  GradebookCommentStyle,
+  GradebookTerm,
+  GradeLevel,
+  HomeroomClass,
+  HomeroomCommentType,
+  HomeroomStudent,
+  LessonPlanData,
+  MaterialCategory,
+  MatrixRow,
+  MoetRating,
+  Question,
+  QuestionType,
+  ReferenceDocumentInput,
+  ShuffledExamVariant,
+  SlideDeckData,
+  SlideItem,
+  SubjectGradebookClass,
+  SubjectGradebookStudent,
+  Submission,
+  TrueFalseStatement,
+} from './src/types.ts';
+
+// Lazy-load heavy server modules (exceljs, docx, mammoth, pptxgenjs, jszip, @google/genai)
+// on first API use so cold-start boot binds port 3000 in <400ms with minimal memory.
+type GeminiModule = typeof import('./server/gemini.ts');
+type MatrixExtractorModule = typeof import('./server/matrixExtractor.ts');
+type ExportWordModule = typeof import('./server/exportWord.ts');
+type ExamShuffleModule = typeof import('./server/examShuffle.ts');
+type ExportPptxModule = typeof import('./server/exportPptx.ts');
+type ExportHtmlModule = typeof import('./server/exportHtml.ts');
+type PptxParserModule = typeof import('./server/pptxParser.ts');
+type GradebookExcelModule = typeof import('./server/gradebookExcel.ts');
+type VnEduSyncModule = typeof import('./server/vneduSync.ts');
+
+let _geminiMod: Promise<GeminiModule> | null = null;
+const loadGemini = () => (_geminiMod ??= import('./server/gemini.ts'));
+let _matrixExtractorMod: Promise<MatrixExtractorModule> | null = null;
+const loadMatrixExtractor = () => (_matrixExtractorMod ??= import('./server/matrixExtractor.ts'));
+let _exportWordMod: Promise<ExportWordModule> | null = null;
+const loadExportWord = () => (_exportWordMod ??= import('./server/exportWord.ts'));
+let _examShuffleMod: Promise<ExamShuffleModule> | null = null;
+const loadExamShuffle = () => (_examShuffleMod ??= import('./server/examShuffle.ts'));
+let _exportPptxMod: Promise<ExportPptxModule> | null = null;
+const loadExportPptx = () => (_exportPptxMod ??= import('./server/exportPptx.ts'));
+let _exportHtmlMod: Promise<ExportHtmlModule> | null = null;
+const loadExportHtml = () => (_exportHtmlMod ??= import('./server/exportHtml.ts'));
+let _pptxParserMod: Promise<PptxParserModule> | null = null;
+const loadPptxParser = () => (_pptxParserMod ??= import('./server/pptxParser.ts'));
+let _gradebookExcelMod: Promise<GradebookExcelModule> | null = null;
+const loadGradebookExcel = () => (_gradebookExcelMod ??= import('./server/gradebookExcel.ts'));
+let _vneduSyncMod: Promise<VnEduSyncModule> | null = null;
+const loadVnEduSync = () => (_vneduSyncMod ??= import('./server/vneduSync.ts'));
+
+const chatWithMathAI = async (...args: Parameters<GeminiModule['chatWithMathAI']>) =>
+  (await loadGemini()).chatWithMathAI(...args);
+const formatMaterialFromUploadAI = async (...args: Parameters<GeminiModule['formatMaterialFromUploadAI']>) =>
+  (await loadGemini()).formatMaterialFromUploadAI(...args);
+const generateGradebookCommentsAI = async (...args: Parameters<GeminiModule['generateGradebookCommentsAI']>) =>
+  (await loadGemini()).generateGradebookCommentsAI(...args);
+const generateHomeroomCommentsAI = async (...args: Parameters<GeminiModule['generateHomeroomCommentsAI']>) =>
+  (await loadGemini()).generateHomeroomCommentsAI(...args);
+const generateLessonPlanAI = async (...args: Parameters<GeminiModule['generateLessonPlanAI']>) =>
+  (await loadGemini()).generateLessonPlanAI(...args);
+const generateInteractiveSlidesAI = async (...args: Parameters<GeminiModule['generateInteractiveSlidesAI']>) =>
+  (await loadGemini()).generateInteractiveSlidesAI(...args);
+const generateSlideOutlineAI = async (...args: Parameters<GeminiModule['generateSlideOutlineAI']>) =>
+  (await loadGemini()).generateSlideOutlineAI(...args);
+const generateSlideChunkAI = async (...args: Parameters<GeminiModule['generateSlideChunkAI']>) =>
+  (await loadGemini()).generateSlideChunkAI(...args);
+const enrichSingleSlideAI = async (...args: Parameters<GeminiModule['enrichSingleSlideAI']>) =>
+  (await loadGemini()).enrichSingleSlideAI(...args);
+const generateQuestionsAI = async (...args: Parameters<GeminiModule['generateQuestionsAI']>) =>
+  (await loadGemini()).generateQuestionsAI(...args);
+const generateSolutionVisualAI = async (
+  ...args: Parameters<GeminiModule['generateSolutionVisualAI']>
+) => (await loadGemini()).generateSolutionVisualAI(...args);
+const matchQuestionsFromBank = async (...args: Parameters<GeminiModule['matchQuestionsFromBank']>) =>
+  (await loadGemini()).matchQuestionsFromBank(...args);
+const parseExamDocumentsWithAI = async (...args: Parameters<GeminiModule['parseExamDocumentsWithAI']>) =>
+  (await loadGemini()).parseExamDocumentsWithAI(...args);
+const parseMatrixDocumentWithAI = async (...args: Parameters<GeminiModule['parseMatrixDocumentWithAI']>) =>
+  (await loadGemini()).parseMatrixDocumentWithAI(...args);
+const getGeminiErrorStatus = async (err: unknown): Promise<number> => {
+  try {
+    return (await loadGemini()).getGeminiErrorStatus(err);
+  } catch {
+    return 500;
+  }
+};
+const extractMatrixDocument = async (...args: Parameters<MatrixExtractorModule['extractMatrixDocument']>) =>
+  (await loadMatrixExtractor()).extractMatrixDocument(...args);
+const exportExamToDocx = async (...args: Parameters<ExportWordModule['exportExamToDocx']>) =>
+  (await loadExportWord()).exportExamToDocx(...args);
+const exportLessonPlanToDocx = async (...args: Parameters<ExportWordModule['exportLessonPlanToDocx']>) =>
+  (await loadExportWord()).exportLessonPlanToDocx(...args);
+const exportExamVariantToDocx = async (...args: Parameters<ExamShuffleModule['exportExamVariantToDocx']>) =>
+  (await loadExamShuffle()).exportExamVariantToDocx(...args);
+const exportMasterAnswerKeyDocx = async (...args: Parameters<ExamShuffleModule['exportMasterAnswerKeyDocx']>) =>
+  (await loadExamShuffle()).exportMasterAnswerKeyDocx(...args);
+const exportShuffledExamBundleZip = async (...args: Parameters<ExamShuffleModule['exportShuffledExamBundleZip']>) =>
+  (await loadExamShuffle()).exportShuffledExamBundleZip(...args);
+const generateShuffledExamVariants = async (...args: Parameters<ExamShuffleModule['generateShuffledExamVariants']>) =>
+  (await loadExamShuffle()).generateShuffledExamVariants(...args);
+const exportSlideDeckToPptx = async (...args: Parameters<ExportPptxModule['exportSlideDeckToPptx']>) =>
+  (await loadExportPptx()).exportSlideDeckToPptx(...args);
+const exportSlideDeckToHtml = async (...args: Parameters<ExportHtmlModule['exportSlideDeckToHtml']>) =>
+  (await loadExportHtml()).exportSlideDeckToHtml(...args);
+const extractTextFromPptx = async (...args: Parameters<PptxParserModule['extractTextFromPptx']>) =>
+  (await loadPptxParser()).extractTextFromPptx(...args);
+const exportSubjectGradebookExcel = async (...args: Parameters<GradebookExcelModule['exportSubjectGradebookExcel']>) =>
+  (await loadGradebookExcel()).exportSubjectGradebookExcel(...args);
+const parseGradebookExcelFile = async (...args: Parameters<GradebookExcelModule['parseGradebookExcelFile']>) =>
+  (await loadGradebookExcel()).parseGradebookExcelFile(...args);
+const exportVnEduStandardWorkbook = async (...args: Parameters<VnEduSyncModule['exportVnEduStandardWorkbook']>) =>
+  (await loadVnEduSync()).exportVnEduStandardWorkbook(...args);
+const fillVnEduTemplateWorkbook = async (...args: Parameters<VnEduSyncModule['fillVnEduTemplateWorkbook']>) =>
+  (await loadVnEduSync()).fillVnEduTemplateWorkbook(...args);
+const parseVnEduRosterFile = async (...args: Parameters<VnEduSyncModule['parseVnEduRosterFile']>) =>
+  (await loadVnEduSync()).parseVnEduRosterFile(...args);
+
+async function extractTextFromUpload(fileName: string, contentBase64?: string, rawText?: string): Promise<string> {
+  if (rawText && rawText.trim().length > 0) return rawText;
+  if (!contentBase64) return '';
+  const buffer = Buffer.from(contentBase64, 'base64');
+  if (fileName.toLowerCase().endsWith('.docx')) {
+    const { default: mammoth } = await import('mammoth');
+    const res = await mammoth.extractRawText({ buffer });
+    return res.value || '';
+  }
+  return buffer.toString('utf-8');
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = Number(process.env.PORT) || 3000;
+
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '50mb' }));
+  app.use(cookieParser());
+  app.use(attachUser);
+
+  // ==========================================
+  // 1. AUTHENTICATION (Official Google Sign-In Only)
+  // ==========================================
+  const ADMIN_EMAIL = 'minhvu101@gmail.com';
+  const MIN_PASSWORD_LENGTH = 6;
+  const isAdminUser = (user?: { email?: string }) =>
+    Boolean(user?.email && user.email.toLowerCase() === ADMIN_EMAIL);
+
+  const sanitizeHttpUrl = (raw?: string): string | undefined => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return undefined;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  app.get('/api/auth/me', (req: AuthedRequest, res) => {
+    res.json({ user: req.user ?? null });
+  });
+
+  app.post('/api/auth/firebase-sync', async (req, res) => {
+    try {
+      const { idToken, name, role, className } = req.body as {
+        idToken?: string;
+        name?: string;
+        role?: 'teacher' | 'student';
+        className?: string;
+      };
+      if (!idToken || typeof idToken !== 'string') {
+        res.status(401).json({ error: 'Vui lòng đăng nhập bằng tài khoản Google chính thức.' });
+        return;
+      }
+
+      const verified = await verifyFirebaseIdToken(idToken);
+      const db = getDb();
+      const requestedRole = role === 'teacher' ? 'teacher' : 'student';
+      const isAdminEmail = verified.email === ADMIN_EMAIL;
+      const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+      const cleanClass = typeof className === 'string' ? className.trim().toUpperCase().slice(0, 32) : '';
+
+      let existing = db.users.find((u) => u.id === verified.uid);
+      if (!existing) {
+        const finalRole = isAdminEmail ? 'teacher' : requestedRole;
+        const resolvedName = cleanName || verified.name;
+        if (!resolvedName || resolvedName.length < 2) {
+          res.status(400).json({ error: 'Vui lòng nhập đầy đủ họ và tên để hoàn tất đăng ký.' });
+          return;
+        }
+        if (finalRole === 'student' && cleanClass.length < 2) {
+          res.status(400).json({
+            error: 'Học sinh bắt buộc phải ghi rõ tên lớp (VD: 10A1, 11A3, 12A2) trước khi vào web.',
+          });
+          return;
+        }
+        existing = {
+          id: verified.uid,
+          name: resolvedName,
+          email: verified.email,
+          role: finalRole,
+          school: 'THPT Bình Long',
+          className: finalRole === 'student' ? cleanClass : undefined,
+          passwordHash: '',
+          createdAt: new Date().toISOString(),
+        };
+        db.users.push(existing);
+      } else {
+        existing.email = verified.email;
+        if (cleanName.length >= 2) {
+          existing.name = cleanName;
+        } else if (!existing.name) {
+          existing.name = verified.name;
+        }
+        if (isAdminEmail) {
+          existing.role = 'teacher';
+        }
+        if (existing.role === 'student') {
+          if (cleanClass.length >= 2) {
+            existing.className = cleanClass;
+          } else if (!existing.className || existing.className.trim().length < 2) {
+            res.status(400).json({
+              error: 'Học sinh bắt buộc phải cập nhật tên lớp (VD: 10A1, 11A3, 12A2) để vào web.',
+            });
+            return;
+          }
+        }
+      }
+      saveDb(db);
+
+      const token = signToken(existing.id);
+      res.setHeader(
+        'Set-Cookie',
+        `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
+      );
+      res.json({ user: sanitizeUser(existing), token });
+    } catch (err) {
+      res.status(401).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Không thể xác thực tài khoản Google. Vui lòng thử lại.',
+      });
+    }
+  });
+
+  app.post('/api/auth/register', (_req, res) => {
+    res.status(403).json({
+      error: `Hệ thống chỉ hỗ trợ đăng nhập/đăng ký chính thức bằng tài khoản Google (bảo mật mật khẩu tối thiểu ${MIN_PASSWORD_LENGTH} ký tự từ Google).`,
+    });
+  });
+
+  app.post('/api/auth/login', (_req, res) => {
+    res.status(403).json({
+      error: `Hệ thống chỉ hỗ trợ đăng nhập chính thức bằng tài khoản Google (bảo mật mật khẩu tối thiểu ${MIN_PASSWORD_LENGTH} ký tự từ Google).`,
+    });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.setHeader(
+      'Set-Cookie',
+      `${COOKIE_NAME}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // 2. SMART MATH AI ASSISTANT & GENERATORS
+  // ==========================================
+  app.get('/api/ai/persona', (_req, res) => {
+    res.json({ persona: getActiveAIPersona() });
+  });
+
+  app.put('/api/ai/persona', requireTeacher, (req: AuthedRequest, res) => {
+    const body = req.body as {
+      title?: string;
+      defaultTextbook?: string;
+      roles?: string[];
+      customStandards?: string;
+    };
+    const persona = updateActiveAIPersona(body, req.user?.name);
+    res.json({ persona });
+  });
+
+  app.post('/api/ai/persona/reset', requireTeacher, (req: AuthedRequest, res) => {
+    const persona = resetActiveAIPersona(req.user?.name);
+    res.json({ persona });
+  });
+
+  app.post('/api/ai/chat', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { history, message, imageBase64, imageMimeType } = req.body as {
+        history?: { role: 'user' | 'model'; text: string }[];
+        message?: string;
+        imageBase64?: string;
+        imageMimeType?: string;
+      };
+      if (!message?.trim() && !imageBase64) {
+        res.status(400).json({ error: 'Vui lòng nhập câu hỏi hoặc tải ảnh bài toán.' });
+        return;
+      }
+      const reply = await chatWithMathAI({
+        history: history ?? [],
+        message: message ?? '',
+        userRole: req.user?.role === 'teacher' ? 'teacher' : 'student',
+        imageBase64,
+        imageMimeType,
+      });
+      res.json({ reply });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi kết nối Trợ lý AI.' });
+    }
+  });
+
+  app.post('/api/ai/lesson-plan', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        topic,
+        grade,
+        duration,
+        textbook,
+        extraNotes,
+        referenceDocs,
+        referenceText,
+        strictFollowDocs,
+      } = req.body as {
+        topic?: string;
+        grade?: GradeLevel;
+        duration?: string;
+        textbook?: string;
+        extraNotes?: string;
+        referenceDocs?: ReferenceDocumentInput[];
+        referenceText?: string;
+        strictFollowDocs?: boolean;
+      };
+      if (!topic?.trim()) {
+        res.status(400).json({ error: 'Vui lòng nhập tên bài dạy / chủ đề.' });
+        return;
+      }
+
+      const extractedTexts: string[] = [];
+      const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+      const referenceNames: string[] = [];
+
+      if (referenceText?.trim()) {
+        extractedTexts.push(`--- Nội dung văn bản giáo viên cung cấp ---\n${referenceText.trim()}`);
+        referenceNames.push('Văn bản dán trực tiếp');
+      }
+
+      if (Array.isArray(referenceDocs)) {
+        for (const doc of referenceDocs.slice(0, 4)) {
+          if (!doc?.fileName) continue;
+          const lower = doc.fileName.toLowerCase();
+          const mime = (doc.mimeType || '').toLowerCase();
+
+          if (lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+            res.status(400).json({
+              error: `Tệp "${doc.fileName}" ở định dạng .doc cũ. Vui lòng lưu lại thành .docx hoặc .pdf để hệ thống đọc chính xác công thức.`,
+            });
+            return;
+          }
+
+          if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/')) {
+            if (doc.contentBase64) {
+              const resolvedMime =
+                mime === 'application/pdf' || lower.endsWith('.pdf')
+                  ? 'application/pdf'
+                  : mime || 'image/png';
+              binaryFiles.push({
+                fileName: doc.fileName,
+                mimeType: resolvedMime,
+                dataBase64: doc.contentBase64,
+              });
+              referenceNames.push(doc.fileName);
+            }
+          } else {
+            const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
+            if (text.trim()) {
+              extractedTexts.push(`--- Tài liệu: ${doc.fileName} ---\n${text.trim()}`);
+              referenceNames.push(doc.fileName);
+            }
+          }
+        }
+      }
+
+      const plan = await generateLessonPlanAI({
+        topic: topic.trim(),
+        grade: grade || '12',
+        duration: duration || '2 tiết (90 phút)',
+        textbook: textbook || 'Kết nối tri thức với cuộc sống',
+        extraNotes,
+        referenceText: extractedTexts.join('\n\n'),
+        referenceFiles: binaryFiles,
+        referenceNames,
+        strictFollowDocs: strictFollowDocs !== false,
+      });
+      res.json({ plan });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi tạo kế hoạch bài dạy AI.' });
+    }
+  });
+
+  app.post('/api/export/lesson-plan-docx', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { plan } = req.body as { plan?: LessonPlanData };
+      if (!plan || !plan.title) {
+        res.status(400).json({ error: 'Thiếu dữ liệu kế hoạch bài dạy.' });
+        return;
+      }
+      const buffer = await exportLessonPlanToDocx(plan, req.user!.name);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="ke-hoach-bai-day-toan.docx"');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi xuất file Word.' });
+    }
+  });
+
+  const parseSlideRequestPayload = async (body: {
+    topic?: string;
+    grade?: GradeLevel;
+    slideCount?: number;
+    extraNotes?: string;
+    referenceDocs?: ReferenceDocumentInput[];
+    referenceText?: string;
+    availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
+    optimizeMode?: boolean;
+  }) => {
+    const {
+      topic,
+      grade,
+      slideCount,
+      extraNotes,
+      referenceDocs,
+      referenceText,
+      availableImages,
+      optimizeMode,
+    } = body;
+
+    if (!topic?.trim()) {
+      return { errorStatus: 400, error: 'Vui lòng nhập chủ đề bài giảng.' as const };
+    }
+
+    const extractedTexts: string[] = [];
+    const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+    const referenceNames: string[] = [];
+
+    if (referenceText?.trim()) {
+      extractedTexts.push(`--- Nội dung giáo viên dán trực tiếp ---\n${referenceText.trim()}`);
+      referenceNames.push('Văn bản dán trực tiếp');
+    }
+
+    if (Array.isArray(referenceDocs)) {
+      for (const doc of referenceDocs.slice(0, 4)) {
+        if (!doc?.fileName) continue;
+        const lower = doc.fileName.toLowerCase();
+        const mime = (doc.mimeType || '').toLowerCase();
+
+        if (lower.endsWith('.ppt') && !lower.endsWith('.pptx')) {
+          return {
+            errorStatus: 400,
+            error: `Tệp "${doc.fileName}" ở định dạng .ppt cũ. Vui lòng lưu lại thành .pptx hoặc .pdf để hệ thống phân tích và tối ưu hóa.`,
+          };
+        }
+        if (lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+          return {
+            errorStatus: 400,
+            error: `Tệp "${doc.fileName}" ở định dạng .doc cũ. Vui lòng lưu lại thành .docx hoặc .pdf.`,
+          };
+        }
+
+        if (lower.endsWith('.pptx')) {
+          if (doc.rawText && doc.rawText.trim()) {
+            extractedTexts.push(`--- File PowerPoint cũ: ${doc.fileName} ---\n${doc.rawText.trim()}`);
+            referenceNames.push(doc.fileName);
+          } else if (doc.contentBase64) {
+            const buffer = Buffer.from(doc.contentBase64, 'base64');
+            const parsedPptx = await extractTextFromPptx(buffer);
+            if (parsedPptx.summaryText.trim()) {
+              extractedTexts.push(
+                `--- File PowerPoint cũ: ${doc.fileName} (${parsedPptx.slideCount} slide) ---\n${parsedPptx.summaryText}`
+              );
+              referenceNames.push(`${doc.fileName} (${parsedPptx.slideCount} slide)`);
+            } else {
+              return {
+                errorStatus: 400,
+                error: `File "${doc.fileName}" chưa trích xuất được chữ (có thể các slide chỉ chứa ảnh chụp). Thầy/cô hãy xuất sang PDF để AI đọc trực tiếp hình ảnh trong từng slide.`,
+              };
+            }
+          }
+        } else if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/')) {
+          if (doc.contentBase64) {
+            const resolvedMime =
+              mime === 'application/pdf' || lower.endsWith('.pdf')
+                ? 'application/pdf'
+                : mime || 'image/png';
+            binaryFiles.push({
+              fileName: doc.fileName,
+              mimeType: resolvedMime,
+              dataBase64: doc.contentBase64,
+            });
+            referenceNames.push(doc.fileName);
+          }
+        } else {
+          const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
+          if (text.trim()) {
+            extractedTexts.push(`--- Tài liệu: ${doc.fileName} ---\n${text.trim()}`);
+            referenceNames.push(doc.fileName);
+          }
+        }
+      }
+    }
+
+    const safeCount = Math.min(Math.max(Math.round(Number(slideCount) || 8), 4), 50);
+    const cleanAvailableImages = Array.isArray(availableImages)
+      ? availableImages
+          .filter((img) => img && typeof img.id === 'string' && typeof img.hint === 'string')
+          .slice(0, 20)
+          .map((img) => ({
+            id: img.id.slice(0, 80),
+            hint: img.hint.slice(0, 120),
+            ...(Number.isFinite(img.slideHint) ? { slideHint: Number(img.slideHint) } : {}),
+          }))
+      : undefined;
+
+    return {
+      payload: {
+        topic: topic.trim(),
+        grade: (grade || '12') as GradeLevel,
+        slideCount: safeCount,
+        extraNotes,
+        referenceText: extractedTexts.join('\n\n'),
+        referenceFiles: binaryFiles,
+        referenceNames,
+        availableImages: cleanAvailableImages,
+        optimizeMode: optimizeMode !== false,
+      },
+    };
+  };
+
+  app.post('/api/ai/slides', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const parsed = await parseSlideRequestPayload(req.body || {});
+      if ('error' in parsed && parsed.error) {
+        res.status(parsed.errorStatus ?? 400).json({ error: parsed.error });
+        return;
+      }
+      const deck = await generateInteractiveSlidesAI(parsed.payload!);
+      res.json({ deck });
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Lỗi tạo bài giảng tương tác AI.' });
+    }
+  });
+
+  app.post('/api/ai/slides/outline', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const parsed = await parseSlideRequestPayload(req.body || {});
+      if ('error' in parsed && parsed.error) {
+        res.status(parsed.errorStatus ?? 400).json({ error: parsed.error });
+        return;
+      }
+      const outlineData = await generateSlideOutlineAI(parsed.payload!);
+      const combinedReferenceText = [outlineData.pdfDigest, parsed.payload!.referenceText]
+        .filter((s) => Boolean(s && s.trim()))
+        .join('\n\n')
+        .slice(0, 60000);
+
+      res.json({
+        outlineData,
+        combinedReferenceText,
+      });
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Lỗi lập dàn ý bài giảng AI.' });
+    }
+  });
+
+  app.post('/api/ai/slides/chunk', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        topic,
+        grade,
+        totalSlides,
+        chunk,
+        extraNotes,
+        referenceSlice,
+        availableImages,
+      } = req.body as {
+        topic?: string;
+        grade?: GradeLevel;
+        totalSlides?: number;
+        chunk?: SlideOutlineItem[];
+        extraNotes?: string;
+        referenceSlice?: string;
+        availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
+      };
+
+      if (!topic?.trim() || !Array.isArray(chunk) || chunk.length === 0) {
+        res.status(400).json({ error: 'Thiếu thông tin nhóm slide cần biên soạn.' });
+        return;
+      }
+
+      const cleanChunk: SlideOutlineItem[] = chunk.slice(0, 6).map((item, idx) => ({
+        slideNumber: Number(item.slideNumber) || idx + 1,
+        layout: (['title', 'concept', 'example', 'quiz', 'summary'].includes(item.layout)
+          ? item.layout
+          : 'concept') as SlideOutlineItem['layout'],
+        title: String(item.title || '').slice(0, 180),
+        keyFocus: String(item.keyFocus || '').slice(0, 300),
+      }));
+
+      const cleanAvailableImages = Array.isArray(availableImages)
+        ? availableImages
+            .filter((img) => img && typeof img.id === 'string' && typeof img.hint === 'string')
+            .slice(0, 20)
+            .map((img) => ({
+              id: img.id.slice(0, 80),
+              hint: img.hint.slice(0, 120),
+              ...(Number.isFinite(img.slideHint) ? { slideHint: Number(img.slideHint) } : {}),
+            }))
+        : undefined;
+
+      const slides = await generateSlideChunkAI({
+        topic: topic.trim(),
+        grade: (grade || '12') as GradeLevel,
+        totalSlides: Math.min(Math.max(Math.round(Number(totalSlides) || cleanChunk.length), 4), 50),
+        chunk: cleanChunk,
+        extraNotes: typeof extraNotes === 'string' ? extraNotes.slice(0, 800) : undefined,
+        referenceSlice: typeof referenceSlice === 'string' ? referenceSlice.slice(0, 5200) : undefined,
+        availableImages: cleanAvailableImages,
+      });
+
+      res.json({ slides });
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Lỗi biên soạn nhóm slide AI.' });
+    }
+  });
+
+  app.post('/api/ai/slides/enrich-slide', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { slide, topic, grade, extraNotes, goal } = req.body as {
+        slide?: SlideItem;
+        topic?: string;
+        grade?: GradeLevel;
+        extraNotes?: string;
+        goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example';
+      };
+      if (!slide || !topic?.trim()) {
+        res.status(400).json({ error: 'Thiếu dữ liệu slide cần nâng cấp.' });
+        return;
+      }
+      const enriched = await enrichSingleSlideAI({
+        slide,
+        topic: topic.trim(),
+        grade: (grade || '12') as GradeLevel,
+        extraNotes: typeof extraNotes === 'string' ? extraNotes.slice(0, 600) : undefined,
+        goal: goal || 'auto',
+      });
+      res.json({ slide: enriched });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể nâng cấp slide bằng AI lúc này.',
+      });
+    }
+  });
+
+  app.post('/api/export/slides-pptx', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { deck } = req.body as { deck?: SlideDeckData };
+      if (!deck || !Array.isArray(deck.slides) || deck.slides.length === 0 || deck.slides.length > 40) {
+        res.status(400).json({ error: 'Dữ liệu bài giảng không hợp lệ hoặc vượt quá 40 slide.' });
+        return;
+      }
+      const authorName = req.user?.name || 'Tổ Toán THPT Bình Long';
+      const buffer = await exportSlideDeckToPptx(deck, authorName);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="bai-giang-tuong-tac.pptx"');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi xuất file PowerPoint.' });
+    }
+  });
+
+  app.post('/api/export/slides-html', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { deck, mode } = req.body as { deck?: SlideDeckData; mode?: 'download' | 'preview' };
+      if (!deck || !Array.isArray(deck.slides) || deck.slides.length === 0 || deck.slides.length > 40) {
+        res.status(400).json({ error: 'Dữ liệu bài giảng không hợp lệ để xuất HTML.' });
+        return;
+      }
+      const authorName = req.user?.name || 'Tổ Toán THPT Bình Long';
+      const html = await exportSlideDeckToHtml(deck, authorName);
+      if (mode === 'preview') {
+        res.json({ html });
+        return;
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="bai-giang-tuong-tac.html"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(Buffer.from(html, 'utf-8'));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi xuất bài giảng HTML tương tác.',
+      });
+    }
+  });
+
+  // ==========================================
+  // 3. QUESTION BANK (Create + AI + Continuous Upload)
+  // ==========================================
+  app.get('/api/questions', requireAuth, (req, res) => {
+    const db = getDb();
+    const { grade, difficulty, q } = req.query as {
+      grade?: string;
+      difficulty?: string;
+      q?: string;
+    };
+    let list = [...db.questions];
+    if (grade && grade !== 'all') {
+      list = list.filter((item) => item.grade === grade);
+    }
+    if (difficulty && difficulty !== 'all') {
+      list = list.filter((item) => item.difficulty === difficulty);
+    }
+    if (q && q.trim()) {
+      const s = q.trim().toLowerCase();
+      list = list.filter(
+        (item) =>
+          item.content.toLowerCase().includes(s) ||
+          item.topic.toLowerCase().includes(s) ||
+          item.chapter.toLowerCase().includes(s) ||
+          (item.source || '').toLowerCase().includes(s)
+      );
+    }
+    res.json({ questions: list.reverse() });
+  });
+
+  app.post('/api/questions', requireTeacher, (req: AuthedRequest, res) => {
+    const body = req.body as Partial<Question>;
+    const qType: QuestionType = (
+      ['mcq', 'true_false', 'short_answer', 'essay'].includes(body.questionType || '')
+        ? body.questionType
+        : 'mcq'
+    ) as QuestionType;
+
+    if (!body.content?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập nội dung câu hỏi.' });
+      return;
+    }
+    if (qType === 'mcq' && (!Array.isArray(body.options) || body.options.length !== 4)) {
+      res.status(400).json({ error: 'Vui lòng nhập đủ 4 phương án A, B, C, D cho câu trắc nghiệm.' });
+      return;
+    }
+    if (
+      qType === 'true_false' &&
+      (!Array.isArray(body.trueFalseItems) || body.trueFalseItems.length !== 4)
+    ) {
+      res.status(400).json({ error: 'Vui lòng nhập đủ 4 mệnh đề a, b, c, d cho câu Đúng/Sai.' });
+      return;
+    }
+    if (qType === 'short_answer' && !body.shortAnswer?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập đáp án ngắn cho câu Trả lời ngắn.' });
+      return;
+    }
+
+    const tfItems:
+      | [TrueFalseStatement, TrueFalseStatement, TrueFalseStatement, TrueFalseStatement]
+      | undefined =
+      qType === 'true_false' && Array.isArray(body.trueFalseItems)
+        ? [
+            { text: String(body.trueFalseItems[0]?.text || 'Mệnh đề a').trim(), isTrue: Boolean(body.trueFalseItems[0]?.isTrue) },
+            { text: String(body.trueFalseItems[1]?.text || 'Mệnh đề b').trim(), isTrue: Boolean(body.trueFalseItems[1]?.isTrue) },
+            { text: String(body.trueFalseItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(body.trueFalseItems[2]?.isTrue) },
+            { text: String(body.trueFalseItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(body.trueFalseItems[3]?.isTrue) },
+          ]
+        : undefined;
+
+    const options: [string, string, string, string] =
+      qType === 'true_false' && tfItems
+        ? [tfItems[0].text, tfItems[1].text, tfItems[2].text, tfItems[3].text]
+        : qType === 'mcq'
+          ? [
+              body.options?.[0]?.trim() || 'A',
+              body.options?.[1]?.trim() || 'B',
+              body.options?.[2]?.trim() || 'C',
+              body.options?.[3]?.trim() || 'D',
+            ]
+          : ['', '', '', ''];
+
+    const db = getDb();
+    const q: Question = {
+      id: `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      grade: body.grade || '12',
+      chapter: body.chapter?.trim() || 'Chuyên đề Toán THPT',
+      topic: body.topic?.trim() || 'Tổng hợp',
+      difficulty: body.difficulty || 'Thông hiểu',
+      questionType: qType,
+      content: body.content.trim(),
+      options,
+      correctIndex: qType === 'mcq' && typeof body.correctIndex === 'number'
+        ? Math.min(Math.max(body.correctIndex, 0), 3)
+        : 0,
+      ...(tfItems ? { trueFalseItems: tfItems } : {}),
+      ...(qType === 'short_answer' ? { shortAnswer: body.shortAnswer?.trim().slice(0, 120) } : {}),
+      ...(typeof body.points === 'number' && body.points > 0 ? { points: Number(body.points.toFixed(2)) } : {}),
+      explanation: body.explanation?.trim() || 'Đáp án chuẩn theo chương trình Toán THPT.',
+      createdBy: req.user!.id,
+      createdByName: req.user!.name,
+      createdAt: new Date().toISOString(),
+      source: 'Giáo viên tạo trực tiếp trên web',
+    };
+    db.questions.push(q);
+    saveDb(db);
+    res.status(201).json({ question: q });
+  });
+
+  app.post('/api/ai/generate-questions', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        grade,
+        chapter,
+        topic,
+        difficulty,
+        count,
+        questionType,
+        pointsPerQuestion,
+        saveToBank,
+        includeVisuals,
+      } = req.body as {
+        grade?: GradeLevel;
+        chapter?: string;
+        topic?: string;
+        difficulty?: Question['difficulty'];
+        count?: number;
+        questionType?: QuestionType;
+        pointsPerQuestion?: number;
+        saveToBank?: boolean;
+        includeVisuals?: boolean;
+      };
+      if (!topic?.trim()) {
+        res.status(400).json({ error: 'Vui lòng nhập chủ đề câu hỏi.' });
+        return;
+      }
+      const generated = await generateQuestionsAI({
+        grade: grade || '12',
+        chapter: chapter?.trim() || 'Chuyên đề Toán THPT',
+        topic: topic.trim(),
+        difficulty: difficulty || 'Thông hiểu',
+        count: count || 3,
+        questionType: questionType || 'mcq',
+        pointsPerQuestion,
+        includeVisuals: includeVisuals !== false,
+      });
+
+      const db = getDb();
+      const created: Question[] = generated.map((g, i) => ({
+        ...g,
+        id: `q_ai_${Date.now().toString(36)}_${i}`,
+        createdBy: req.user!.id,
+        createdByName: req.user!.name,
+        createdAt: new Date().toISOString(),
+        source: 'AI biên soạn & cập nhật ngân hàng',
+      }));
+
+      if (saveToBank !== false) {
+        db.questions.push(...created);
+        saveDb(db);
+      }
+
+      res.status(201).json({ questions: created, savedToBank: saveToBank !== false });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi tạo câu hỏi bằng AI.' });
+    }
+  });
+
+  app.post('/api/questions/generate-solution-visual', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { questionId, grade, chapter, topic, questionType, content, explanation, customHint } =
+        req.body as {
+          questionId?: string;
+          grade?: GradeLevel;
+          chapter?: string;
+          topic?: string;
+          questionType?: QuestionType;
+          content?: string;
+          explanation?: string;
+          customHint?: string;
+        };
+      if (!content?.trim()) {
+        res.status(400).json({ error: 'Thiếu nội dung câu hỏi để AI phân tích và vẽ hình.' });
+        return;
+      }
+      const visualSpec = await generateSolutionVisualAI({
+        grade: grade || '12',
+        chapter: chapter || 'Toán THPT',
+        topic: topic || '',
+        questionType: questionType || 'essay',
+        content: content.trim(),
+        explanation: explanation?.trim() || '',
+        customHint: customHint?.trim(),
+      });
+
+      if (questionId) {
+        const db = getDb();
+        const existingQ = db.questions.find((q) => q.id === questionId);
+        if (existingQ) {
+          existingQ.solutionVisualSpec = visualSpec;
+          saveDb(db);
+        }
+      }
+
+      res.json({ visualSpec });
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res
+        .status(status)
+        .json({ error: err instanceof Error ? err.message : 'Lỗi AI vẽ hình minh họa đáp án.' });
+    }
+  });
+
+  app.post('/api/questions/batch', requireTeacher, (req: AuthedRequest, res) => {
+    const { questions: incoming, sourceLabel } = req.body as {
+      questions?: Array<Partial<Question>>;
+      sourceLabel?: string;
+    };
+    if (!Array.isArray(incoming) || incoming.length === 0) {
+      res.status(400).json({ error: 'Không có câu hỏi hợp lệ để lưu vào ngân hàng.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = Date.now();
+    const added: Question[] = [];
+    incoming.slice(0, 100).forEach((item, idx) => {
+      const content = item.content?.trim();
+      if (!content) return;
+      const qType: QuestionType = (
+        ['mcq', 'true_false', 'short_answer', 'essay'].includes(item.questionType || '')
+          ? item.questionType
+          : 'mcq'
+      ) as QuestionType;
+      const opts = Array.isArray(item.options) ? item.options : [];
+      const q: Question = {
+        id: `q_batch_${now.toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        grade: (['10', '11', '12'].includes(item.grade || '') ? item.grade : '12') as GradeLevel,
+        chapter: item.chapter?.trim() || 'Chuyên đề Toán THPT',
+        topic: item.topic?.trim() || 'Tổng hợp',
+        difficulty: (['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'].includes(item.difficulty || '')
+          ? item.difficulty
+          : 'Thông hiểu') as Question['difficulty'],
+        questionType: qType,
+        content,
+        options: [
+          opts[0]?.trim() || (qType === 'mcq' ? 'A' : ''),
+          opts[1]?.trim() || (qType === 'mcq' ? 'B' : ''),
+          opts[2]?.trim() || (qType === 'mcq' ? 'C' : ''),
+          opts[3]?.trim() || (qType === 'mcq' ? 'D' : ''),
+        ],
+        correctIndex: Math.min(Math.max(Number(item.correctIndex ?? 0), 0), 3),
+        ...(qType === 'true_false' && Array.isArray(item.trueFalseItems) && item.trueFalseItems.length === 4
+          ? { trueFalseItems: item.trueFalseItems }
+          : {}),
+        ...(qType === 'short_answer' && item.shortAnswer
+          ? { shortAnswer: item.shortAnswer.trim().slice(0, 120) }
+          : {}),
+        ...(typeof item.points === 'number' && item.points > 0 ? { points: item.points } : {}),
+        explanation: item.explanation?.trim() || 'Đáp án chuẩn theo chương trình Toán THPT.',
+        createdBy: req.user!.id,
+        createdByName: req.user!.name,
+        createdAt: new Date().toISOString(),
+        source: item.source?.trim() || sourceLabel?.trim() || 'Đề thi / Tài liệu tải lên',
+      };
+      db.questions.push(q);
+      added.push(q);
+    });
+
+    if (added.length === 0) {
+      res.status(400).json({ error: 'Không có câu hỏi hợp lệ để lưu.' });
+      return;
+    }
+
+    saveDb(db);
+    res.status(201).json({ importedCount: added.length, questions: added });
+  });
+
+  app.post('/api/questions/import', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        fileName,
+        contentBase64,
+        rawText,
+        referenceDocs,
+        answerKeyDocs,
+        answerKeyText,
+        defaultGrade,
+        defaultChapter,
+        defaultTopic,
+        sourceLabel,
+        saveToBank,
+      } = req.body as {
+        fileName?: string;
+        contentBase64?: string;
+        rawText?: string;
+        referenceDocs?: ReferenceDocumentInput[];
+        answerKeyDocs?: ReferenceDocumentInput[];
+        answerKeyText?: string;
+        defaultGrade?: GradeLevel;
+        defaultChapter?: string;
+        defaultTopic?: string;
+        sourceLabel?: string;
+        saveToBank?: boolean;
+      };
+
+      const docsToProcess: ReferenceDocumentInput[] = Array.isArray(referenceDocs) && referenceDocs.length > 0
+        ? referenceDocs
+        : fileName || contentBase64
+          ? [
+              {
+                fileName: fileName || 'upload.txt',
+                mimeType: '',
+                contentBase64,
+                rawText,
+              },
+            ]
+          : [];
+
+      const extractedTexts: string[] = [];
+      const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+      const sourceNames: string[] = [];
+
+      if (rawText?.trim()) {
+        extractedTexts.push(rawText.trim());
+        sourceNames.push(fileName || 'Văn bản dán trực tiếp');
+      }
+
+      for (const doc of docsToProcess.slice(0, 5)) {
+        if (!doc?.fileName) continue;
+        const lower = doc.fileName.toLowerCase();
+        const mime = (doc.mimeType || '').toLowerCase();
+
+        if (lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+          res.status(400).json({
+            error: `Tệp "${doc.fileName}" ở định dạng .doc cũ. Thầy/cô vui lòng lưu lại thành .docx hoặc .pdf để hệ thống trích xuất công thức chính xác.`,
+          });
+          return;
+        }
+
+        if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/') || /\.(png|jpg|jpeg|webp)$/i.test(lower)) {
+          if (doc.contentBase64) {
+            const resolvedMime =
+              mime === 'application/pdf' || lower.endsWith('.pdf')
+                ? 'application/pdf'
+                : mime || (lower.endsWith('.png') ? 'image/png' : lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+            binaryFiles.push({
+              fileName: doc.fileName,
+              mimeType: resolvedMime,
+              dataBase64: doc.contentBase64,
+            });
+            sourceNames.push(doc.fileName);
+          }
+        } else {
+          const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
+          if (text.trim()) {
+            extractedTexts.push(text.trim());
+            sourceNames.push(doc.fileName);
+          }
+        }
+      }
+
+      const answerKeyTexts: string[] = [];
+      if (answerKeyText?.trim()) {
+        answerKeyTexts.push(answerKeyText.trim());
+      }
+
+      if (Array.isArray(answerKeyDocs)) {
+        for (const kDoc of answerKeyDocs.slice(0, 2)) {
+          if (!kDoc?.fileName) continue;
+          const lower = kDoc.fileName.toLowerCase();
+          const mime = (kDoc.mimeType || '').toLowerCase();
+          if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/') || /\.(png|jpg|jpeg|webp)$/i.test(lower)) {
+            if (kDoc.contentBase64) {
+              const resolvedMime =
+                mime === 'application/pdf' || lower.endsWith('.pdf')
+                  ? 'application/pdf'
+                  : mime || 'image/png';
+              binaryFiles.push({
+                fileName: `[ĐÁP ÁN] ${kDoc.fileName}`,
+                mimeType: resolvedMime,
+                dataBase64: kDoc.contentBase64,
+              });
+            }
+          } else {
+            const kText = await extractTextFromUpload(kDoc.fileName, kDoc.contentBase64, kDoc.rawText);
+            if (kText.trim()) {
+              answerKeyTexts.push(`--- File đáp án ${kDoc.fileName} ---\n${kText.trim()}`);
+            }
+          }
+        }
+      }
+
+      const combinedText = extractedTexts.join('\n\n');
+      if (!combinedText.trim() && binaryFiles.length === 0) {
+        res.status(400).json({ error: 'Không tìm thấy nội dung đề thi hoặc tài liệu hợp lệ để phân tích.' });
+        return;
+      }
+
+      const resolvedSource =
+        sourceLabel?.trim() ||
+        (sourceNames.length > 0 ? `Tải lên (${sourceNames.join(', ')})` : 'Tải lên từ tài liệu');
+
+      let parsedQuestions: Array<Omit<Question, 'id' | 'createdBy' | 'createdByName' | 'createdAt' | 'source'>> = [];
+
+      // Direct JSON array import shortcut
+      if (binaryFiles.length === 0 && combinedText.trim().startsWith('[')) {
+        try {
+          const jsonArr = JSON.parse(combinedText) as Array<Partial<Question>>;
+          if (Array.isArray(jsonArr) && jsonArr.length > 0 && jsonArr[0].content) {
+            parsedQuestions = jsonArr.map((item) => ({
+              grade: (item.grade || defaultGrade || '12') as GradeLevel,
+              chapter: item.chapter || defaultChapter || 'Nguồn tải lên',
+              topic: item.topic || defaultTopic || 'Tổng hợp',
+              difficulty: item.difficulty || 'Thông hiểu',
+              content: item.content || '',
+              options: [
+                item.options?.[0] ?? 'A',
+                item.options?.[1] ?? 'B',
+                item.options?.[2] ?? 'C',
+                item.options?.[3] ?? 'D',
+              ],
+              correctIndex: typeof item.correctIndex === 'number' ? item.correctIndex : 0,
+              explanation: item.explanation || 'Theo đáp án nguồn tải lên.',
+            }));
+          }
+        } catch {
+          // Fall back to AI extraction
+        }
+      }
+
+      if (parsedQuestions.length === 0) {
+        parsedQuestions = await parseExamDocumentsWithAI({
+          rawText: combinedText,
+          referenceFiles: binaryFiles,
+          answerKeyText: answerKeyTexts.join('\n\n'),
+          defaultGrade: defaultGrade || '12',
+          defaultChapter: defaultChapter?.trim() || undefined,
+          defaultTopic: defaultTopic?.trim() || undefined,
+          sourceLabel: resolvedSource,
+        });
+      }
+
+      if (parsedQuestions.length === 0) {
+        res.status(400).json({
+          error: 'Chưa nhận diện được câu hỏi trắc nghiệm nào từ tài liệu. Thầy/cô kiểm tra lại chất lượng file PDF/ảnh hoặc dán trực tiếp nội dung câu hỏi.',
+        });
+        return;
+      }
+
+      const db = getDb();
+      const added: Question[] = parsedQuestions.map((pq, i) => ({
+        ...pq,
+        id: `q_imp_${Date.now().toString(36)}_${i}`,
+        createdBy: req.user!.id,
+        createdByName: req.user!.name,
+        createdAt: new Date().toISOString(),
+        source: resolvedSource,
+      }));
+
+      if (saveToBank !== false) {
+        db.questions.push(...added);
+        saveDb(db);
+      }
+
+      res.status(201).json({
+        importedCount: added.length,
+        questions: added,
+        sourceLabel: resolvedSource,
+        savedToBank: saveToBank !== false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi tải câu hỏi lên ngân hàng.' });
+    }
+  });
+
+  app.delete('/api/questions/:id', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const target = db.questions.find((q) => q.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy câu hỏi.' });
+      return;
+    }
+    if (target.createdBy !== req.user!.id && !isAdminUser(req.user)) {
+      res.status(403).json({ error: 'Thầy/cô chỉ có thể xóa câu hỏi do chính mình tạo.' });
+      return;
+    }
+    db.questions = db.questions.filter((q) => q.id !== target.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/questions/batch-delete', requireTeacher, (req: AuthedRequest, res) => {
+    const { ids } = req.body as { ids?: string[] };
+    if (!Array.isArray(ids) || ids.length === 0) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 câu hỏi cần xóa.' });
+      return;
+    }
+    const idSet = new Set(ids.map(String));
+    const db = getDb();
+    const admin = isAdminUser(req.user);
+    const before = db.questions.length;
+    db.questions = db.questions.filter(
+      (q) => !(idSet.has(q.id) && (admin || q.createdBy === req.user!.id))
+    );
+    const deletedCount = before - db.questions.length;
+    if (deletedCount > 0) saveDb(db);
+    res.json({ ok: true, deletedCount });
+  });
+
+  // ==========================================
+  // 4. DIGITAL MATERIALS & SELF-STUDY REPO
+  // ==========================================
+  app.get('/api/materials', requireAuth, (req, res) => {
+    const db = getDb();
+    const { grade, category, q } = req.query as { grade?: string; category?: string; q?: string };
+    let list = [...db.materials];
+    if (grade && grade !== 'all') list = list.filter((m) => m.grade === grade);
+    if (category && category !== 'all') list = list.filter((m) => m.category === category);
+    if (q && q.trim()) {
+      const s = q.trim().toLowerCase();
+      list = list.filter(
+        (m) =>
+          m.title.toLowerCase().includes(s) ||
+          m.chapter.toLowerCase().includes(s) ||
+          m.description.toLowerCase().includes(s)
+      );
+    }
+    res.json({ materials: list.reverse() });
+  });
+
+  app.post('/api/materials', requireTeacher, (req: AuthedRequest, res) => {
+    const body = req.body as Partial<DigitalMaterial>;
+    if (!body.title?.trim() || !body.contentMarkdown?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập tiêu đề và nội dung bài giảng/học liệu.' });
+      return;
+    }
+    const db = getDb();
+    const item: DigitalMaterial = {
+      id: `mat_${Date.now().toString(36)}`,
+      title: body.title.trim(),
+      grade: body.grade || '12',
+      chapter: body.chapter?.trim() || 'Chuyên đề Toán',
+      category: body.category || 'Bài giảng số',
+      description: body.description?.trim() || 'Tài liệu học tập Toán THPT Bình Long.',
+      contentMarkdown: body.contentMarkdown,
+      durationMinutes: body.durationMinutes || 35,
+      videoUrl: sanitizeHttpUrl(body.videoUrl),
+      slides: body.slides,
+      authorId: req.user!.id,
+      authorName: req.user!.name,
+      createdAt: new Date().toISOString(),
+      completedByStudentIds: [],
+    };
+    db.materials.push(item);
+    saveDb(db);
+    res.status(201).json({ material: item });
+  });
+
+  app.patch('/api/materials/:id', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const idx = db.materials.findIndex((m) => m.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy học liệu cần cập nhật.' });
+      return;
+    }
+    const existing = db.materials[idx];
+    if (existing.authorId !== req.user!.id && !isAdminUser(req.user)) {
+      res.status(403).json({ error: 'Thầy/cô chỉ được chỉnh sửa tài liệu do chính mình tải lên.' });
+      return;
+    }
+    const body = req.body as Partial<DigitalMaterial>;
+    if (!body.title?.trim() || !body.contentMarkdown?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập đầy đủ tiêu đề và nội dung bài giảng.' });
+      return;
+    }
+    db.materials[idx] = {
+      ...existing,
+      title: body.title.trim(),
+      grade: body.grade || existing.grade,
+      chapter: body.chapter?.trim() || existing.chapter,
+      category: body.category || existing.category,
+      description: body.description?.trim() || existing.description,
+      contentMarkdown: body.contentMarkdown,
+      durationMinutes: Number(body.durationMinutes || existing.durationMinutes || 35),
+      videoUrl: sanitizeHttpUrl(body.videoUrl),
+      slides: Array.isArray(body.slides) ? body.slides : existing.slides,
+    };
+    saveDb(db);
+    res.json({ material: db.materials[idx] });
+  });
+
+  app.post('/api/ai/format-material', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { titleHint, grade, category, referenceDocs, rawText } = req.body as {
+        titleHint?: string;
+        grade?: GradeLevel;
+        category?: MaterialCategory;
+        referenceDocs?: ReferenceDocumentInput[];
+        rawText?: string;
+      };
+
+      const extractedTexts: string[] = [];
+      const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+
+      if (rawText?.trim()) {
+        extractedTexts.push(rawText.trim());
+      }
+
+      if (Array.isArray(referenceDocs)) {
+        for (const doc of referenceDocs.slice(0, 3)) {
+          if (!doc?.fileName) continue;
+          const lower = doc.fileName.toLowerCase();
+          const mime = (doc.mimeType || '').toLowerCase();
+
+          if ((lower.endsWith('.ppt') && !lower.endsWith('.pptx')) || (lower.endsWith('.doc') && !lower.endsWith('.docx'))) {
+            res.status(400).json({
+              error: `Tệp "${doc.fileName}" ở định dạng cũ (.ppt/.doc). Vui lòng lưu lại thành .pptx, .docx hoặc .pdf.`,
+            });
+            return;
+          }
+
+          if (lower.endsWith('.pptx') && doc.contentBase64) {
+            const buffer = Buffer.from(doc.contentBase64, 'base64');
+            const parsedPptx = await extractTextFromPptx(buffer);
+            if (parsedPptx.summaryText.trim()) {
+              extractedTexts.push(`--- Slide PowerPoint: ${doc.fileName} ---\n${parsedPptx.summaryText}`);
+            }
+          } else if ((mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/')) && doc.contentBase64) {
+            binaryFiles.push({
+              fileName: doc.fileName,
+              mimeType: mime === 'application/pdf' || lower.endsWith('.pdf') ? 'application/pdf' : mime || 'image/png',
+              dataBase64: doc.contentBase64,
+            });
+          } else {
+            const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
+            if (text.trim()) {
+              extractedTexts.push(`--- Tài liệu: ${doc.fileName} ---\n${text.trim()}`);
+            }
+          }
+        }
+      }
+
+      if (extractedTexts.length === 0 && binaryFiles.length === 0) {
+        res.status(400).json({ error: 'Vui lòng tải lên ít nhất 1 tệp (.pptx, .pdf, .docx, ảnh) hoặc dán nội dung để AI biên tập.' });
+        return;
+      }
+
+      const formatted = await formatMaterialFromUploadAI({
+        titleHint,
+        grade,
+        category,
+        referenceText: extractedTexts.join('\n\n'),
+        referenceFiles: binaryFiles,
+      });
+
+      res.json({ material: formatted });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi phân tích tệp bài giảng bằng AI.' });
+    }
+  });
+
+  app.post('/api/materials/:id/complete', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const mat = db.materials.find((m) => m.id === req.params.id);
+    if (!mat) {
+      res.status(404).json({ error: 'Không tìm thấy học liệu.' });
+      return;
+    }
+    if (!mat.completedByStudentIds.includes(req.user!.id)) {
+      mat.completedByStudentIds.push(req.user!.id);
+      saveDb(db);
+    }
+    res.json({ material: mat });
+  });
+
+  app.delete('/api/materials/:id', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const target = db.materials.find((m) => m.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy học liệu.' });
+      return;
+    }
+    if (target.authorId !== req.user!.id && !isAdminUser(req.user)) {
+      res.status(403).json({ error: 'Thầy/cô chỉ được xóa tài liệu do chính mình tải lên.' });
+      return;
+    }
+    db.materials = db.materials.filter((m) => m.id !== target.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/materials/batch-delete', requireTeacher, (req: AuthedRequest, res) => {
+    const { ids } = req.body as { ids?: string[] };
+    if (!Array.isArray(ids) || ids.length === 0) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 học liệu cần xóa.' });
+      return;
+    }
+    const idSet = new Set(ids.map(String));
+    const db = getDb();
+    const admin = isAdminUser(req.user);
+    const before = db.materials.length;
+    db.materials = db.materials.filter(
+      (m) => !(idSet.has(m.id) && (admin || m.authorId === req.user!.id))
+    );
+    const deletedCount = before - db.materials.length;
+    if (deletedCount > 0) saveDb(db);
+    res.json({ ok: true, deletedCount });
+  });
+
+  // ==========================================
+  // 5. EXAMS & MATRIX GENERATOR
+  // ==========================================
+  app.get('/api/exams', requireAuth, (_req, res) => {
+    const db = getDb();
+    const enriched = db.exams
+      .map((ex) => ({
+        ...ex,
+        questions: ex.questionIds
+          .map((id) => db.questions.find((q) => q.id === id))
+          .filter((q): q is Question => Boolean(q)),
+      }))
+      .reverse();
+    res.json({ exams: enriched });
+  });
+
+  const runWithKeepAliveJson = async (
+    res: express.Response,
+    task: () => Promise<{ status?: number; body: Record<string, unknown> }>
+  ) => {
+    res.status(200);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+    const timer = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(' ');
+      }
+    }, 8000);
+    res.on('close', () => clearInterval(timer));
+    try {
+      const result = await task();
+      clearInterval(timer);
+      if (!res.writableEnded) {
+        const status = result.status ?? 200;
+        const payload =
+          status >= 400 ? { ...result.body, __httpStatus: status } : result.body;
+        res.end(JSON.stringify(payload));
+      }
+    } catch (err) {
+      clearInterval(timer);
+      if (!res.writableEnded) {
+        const status = await getGeminiErrorStatus(err);
+        res.end(
+          JSON.stringify({
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Hệ thống gặp gián đoạn khi xử lý AI, thầy/cô vui lòng thử lại nhé.',
+            __httpStatus: status,
+          })
+        );
+      }
+    }
+  };
+
+  app.post('/api/exams/parse-matrix', requireTeacher, async (req, res) => {
+    const { fileName, contentBase64, rawText, defaultGrade } = req.body as {
+      fileName?: string;
+      contentBase64?: string;
+      rawText?: string;
+      defaultGrade?: GradeLevel;
+    };
+    await runWithKeepAliveJson(res, async () => {
+      const extractedDoc = await extractMatrixDocument({
+        fileName: fileName || 'matrix.txt',
+        contentBase64,
+        rawText,
+      });
+
+      if (!extractedDoc.multimodalFile && !extractedDoc.structuredText.trim()) {
+        return {
+          status: 400,
+          body: { error: 'Không tìm thấy nội dung ma trận đề thi trong tệp tải lên.' },
+        };
+      }
+
+      if (
+        !extractedDoc.multimodalFile &&
+        extractedDoc.structuredText.trim().startsWith('[')
+      ) {
+        try {
+          const parsed = JSON.parse(extractedDoc.structuredText) as MatrixRow[];
+          if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].topic) {
+            return {
+              body: {
+                matrix: parsed,
+                grade: defaultGrade || '12',
+                tableCount: 1,
+              },
+            };
+          }
+        } catch {
+          // continue to AI parser
+        }
+      }
+
+      const result = await parseMatrixDocumentWithAI({
+        structuredText: extractedDoc.structuredText,
+        multimodalFile: extractedDoc.multimodalFile,
+        defaultGrade: defaultGrade || '12',
+      });
+
+      if (!result.matrix || result.matrix.length === 0) {
+        return {
+          status: 422,
+          body: {
+            error:
+              'AI chưa nhận diện được dòng câu hỏi nào trong tệp này. Thầy/cô vui lòng kiểm tra lại đúng file Ma trận đề kiểm tra (.docx, .xlsx, .pdf hoặc ảnh rõ nét) nhé!',
+          },
+        };
+      }
+
+      return {
+        body: {
+          matrix: result.matrix,
+          examTitle: result.examTitle,
+          grade: result.grade,
+          durationMinutes: result.durationMinutes,
+          summaryNote: result.summaryNote,
+          tableCount: extractedDoc.tableCount,
+          fileKind: extractedDoc.fileKind,
+        },
+      };
+    });
+  });
+
+  app.post('/api/exams/generate-from-matrix', requireTeacher, async (req: AuthedRequest, res) => {
+    const {
+      title,
+      grade,
+      durationMinutes,
+      matrix,
+      isPracticePublic,
+      saveToBank,
+      strictMatrixMode,
+      includeVisuals,
+    } = req.body as {
+      title?: string;
+      grade?: GradeLevel;
+      durationMinutes?: number;
+      matrix?: MatrixRow[];
+      isPracticePublic?: boolean;
+      saveToBank?: boolean;
+      strictMatrixMode?: boolean;
+      includeVisuals?: boolean;
+    };
+    if (!title?.trim() || !Array.isArray(matrix) || matrix.length === 0) {
+      res.status(400).json({ error: 'Vui lòng nhập tên đề thi và ít nhất 1 dòng ma trận.' });
+      return;
+    }
+
+    await runWithKeepAliveJson(res, async () => {
+      const db = getDb();
+      const { matched, matchedWithIndex, missingSlots } = await matchQuestionsFromBank(
+        db.questions,
+        matrix,
+        {
+          strictMatrixMode: Boolean(strictMatrixMode),
+        }
+      );
+
+      // Generate missing slots concurrently (up to 4 in parallel with gentle stagger)
+      const slotBuckets: Array<{ question: Question; rowIndex: number }[]> = new Array(
+        missingSlots.length
+      ).fill([]);
+      const concurrency = 4;
+      let cursor = 0;
+      const runTs = Date.now().toString(36);
+      const workers = Array.from(
+        { length: Math.min(concurrency, missingSlots.length) },
+        async (_, workerIdx) => {
+          if (workerIdx > 0) {
+            await new Promise((r) => setTimeout(r, workerIdx * 150));
+          }
+          while (cursor < missingSlots.length) {
+            const slotIdx = cursor++;
+            const slot = missingSlots[slotIdx];
+            const aiQuestions = await generateQuestionsAI({
+              grade: slot.grade,
+              chapter: slot.chapter?.trim() || slot.topic,
+              topic: slot.topic,
+              specification: slot.specification,
+              difficulty: slot.difficulty,
+              count: slot.count,
+              questionType: slot.questionType || 'mcq',
+              pointsPerQuestion: slot.pointsPerQuestion,
+              subItems: slot.subItems,
+              includeVisuals: includeVisuals !== false,
+            });
+            slotBuckets[slotIdx] = aiQuestions.map((aq, idx) => ({
+              rowIndex: slot.rowIndex,
+              question: {
+                ...aq,
+                id: `q_mx_${runTs}_${slotIdx}_${idx}`,
+                createdBy: req.user!.id,
+                createdByName: req.user!.name,
+                createdAt: new Date().toISOString(),
+                source: `Sinh từ ma trận: ${title.trim()}`,
+              },
+            }));
+          }
+        }
+      );
+      await Promise.all(workers);
+
+      const generatedWithIndex = slotBuckets.flat();
+      const newlyGenerated: Question[] = generatedWithIndex.map((x) => x.question);
+
+      if (newlyGenerated.length > 0 && saveToBank !== false) {
+        db.questions.push(...newlyGenerated);
+      }
+
+      // Sort final exam questions in official Vietnamese 4-part structure order:
+      // Phần I (mcq) -> Phần II (true_false) -> Phần III (short_answer) -> Phần IV (essay),
+      // preserving exact row order from the teacher's matrix within each part!
+      const partOrder: Record<QuestionType, number> = {
+        mcq: 0,
+        true_false: 1,
+        short_answer: 2,
+        essay: 3,
+      };
+      const allExamQuestions = [...matchedWithIndex, ...generatedWithIndex]
+        .sort((a, b) => {
+          const partDiff =
+            partOrder[a.question.questionType || 'mcq'] - partOrder[b.question.questionType || 'mcq'];
+          if (partDiff !== 0) return partDiff;
+          return a.rowIndex - b.rowIndex;
+        })
+        .map((x) => x.question);
+
+      const exam: Exam = {
+        id: `exam_${Date.now().toString(36)}`,
+        title: title.trim(),
+        grade: grade || '12',
+        durationMinutes: durationMinutes || 90,
+        matrixSummary: matrix,
+        questionIds: allExamQuestions.map((q) => q.id),
+        createdBy: req.user!.id,
+        createdByName: req.user!.name,
+        createdAt: new Date().toISOString(),
+        isPracticePublic: isPracticePublic !== false,
+      };
+      if (saveToBank !== false) {
+        db.exams.push(exam);
+        saveDb(db);
+      }
+
+      return {
+        status: 201,
+        body: {
+          exam: { ...exam, questions: allExamQuestions },
+          matchedQuestions: matched,
+          generatedQuestions: newlyGenerated,
+          reusedFromBankCount: matched.length,
+          generatedByAICount: newlyGenerated.length,
+        },
+      };
+    });
+  });
+
+  app.get('/api/exams/:id/export-docx', requireAuth, async (req, res) => {
+    try {
+      const db = getDb();
+      const exam = db.exams.find((e) => e.id === req.params.id);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề thi.' });
+        return;
+      }
+      const questions = exam.questionIds
+        .map((id) => db.questions.find((q) => q.id === id))
+        .filter((q): q is Question => Boolean(q));
+      const buffer = await exportExamToDocx(exam, questions);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="de-thi-${exam.id}.docx"`);
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi xuất đề thi Word.' });
+    }
+  });
+
+  app.post('/api/export/exam-docx', requireAuth, async (req, res) => {
+    try {
+      const { exam, questions } = req.body as { exam?: Exam; questions?: Question[] };
+      if (!exam || !Array.isArray(questions) || questions.length === 0) {
+        res.status(400).json({ error: 'Thiếu dữ liệu đề thi để xuất Word.' });
+        return;
+      }
+      const buffer = await exportExamToDocx(exam, questions);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="de-thi-${exam.id}.docx"`);
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi xuất đề thi Word.' });
+    }
+  });
+
+  app.post('/api/exams/shuffle-preview', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        exam,
+        examId,
+        questions: providedQuestions,
+        variantCount,
+        startCode,
+        customCodes,
+        shuffleMode,
+        shuffleOptions,
+      } = req.body as {
+        exam?: Exam;
+        examId?: string;
+        questions?: Question[];
+        variantCount?: number;
+        startCode?: number;
+        customCodes?: string[];
+        shuffleMode?: ExamShuffleMode;
+        shuffleOptions?: boolean;
+      };
+
+      const db = getDb();
+      let resolvedQuestions: Question[] = Array.isArray(providedQuestions)
+        ? providedQuestions
+        : [];
+      if (resolvedQuestions.length === 0 && (examId || exam?.id)) {
+        const foundExam = db.exams.find((e) => e.id === (examId || exam?.id));
+        if (foundExam) {
+          resolvedQuestions = foundExam.questionIds
+            .map((id) => db.questions.find((q) => q.id === id))
+            .filter((q): q is Question => Boolean(q));
+        }
+      }
+
+      if (resolvedQuestions.length === 0) {
+        res.status(400).json({ error: 'Đề gốc chưa có câu hỏi nào để trộn mã đề.' });
+        return;
+      }
+
+      const variants = await generateShuffledExamVariants({
+        questions: resolvedQuestions,
+        variantCount,
+        startCode,
+        customCodes,
+        shuffleMode,
+        shuffleOptions,
+      });
+
+      res.json({ variants, questionCount: resolvedQuestions.length });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi sinh nhiều mã đề từ đề gốc.',
+      });
+    }
+  });
+
+  app.post('/api/exams/export-variant-docx', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { exam, variant, includeAnswerKey } = req.body as {
+        exam?: Exam;
+        variant?: ShuffledExamVariant;
+        includeAnswerKey?: boolean;
+      };
+      if (!exam || !variant || !Array.isArray(variant.questions) || variant.questions.length === 0) {
+        res.status(400).json({ error: 'Thiếu dữ liệu mã đề để xuất Word.' });
+        return;
+      }
+      const safeCode = String(variant.code || '101').replace(/[^a-zA-Z0-9_-]/g, '') || '101';
+      const buffer = await exportExamVariantToDocx(exam, variant, Boolean(includeAnswerKey));
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="MaDe-${safeCode}.docx"`);
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi xuất file Word mã đề.',
+      });
+    }
+  });
+
+  app.post('/api/exams/export-answer-key-docx', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { exam, variants, originalQuestions } = req.body as {
+        exam?: Exam;
+        variants?: ShuffledExamVariant[];
+        originalQuestions?: Question[];
+      };
+      if (!exam || !Array.isArray(variants) || variants.length === 0) {
+        res.status(400).json({ error: 'Thiếu dữ liệu các mã đề để xuất bảng đáp án.' });
+        return;
+      }
+      const buffer = await exportMasterAnswerKeyDocx(exam, variants.slice(0, 24), originalQuestions);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="BangDapAn-TongHop.docx"');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi xuất bảng đáp án tổng hợp.',
+      });
+    }
+  });
+
+  app.post('/api/exams/export-variants-zip', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { exam, originalQuestions, variants, includeKeyInEachDocx } = req.body as {
+        exam?: Exam;
+        originalQuestions?: Question[];
+        variants?: ShuffledExamVariant[];
+        includeKeyInEachDocx?: boolean;
+      };
+      if (!exam || !Array.isArray(variants) || variants.length === 0) {
+        res.status(400).json({ error: 'Thiếu dữ liệu các mã đề để đóng gói ZIP.' });
+        return;
+      }
+      const safeVariants = variants.slice(0, 24);
+      const baseQuestions =
+        Array.isArray(originalQuestions) && originalQuestions.length > 0
+          ? originalQuestions
+          : safeVariants[0].questions;
+
+      const zipBuffer = await exportShuffledExamBundleZip({
+        exam,
+        originalQuestions: baseQuestions,
+        variants: safeVariants,
+        includeKeyInEachDocx: Boolean(includeKeyInEachDocx),
+      });
+
+      const safeId = String(exam.id || 'exam').replace(/[^a-zA-Z0-9_-]/g, '');
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="BoMaDe-${safeId}-${safeVariants.length}Ma.zip"`
+      );
+      res.send(zipBuffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi đóng gói bộ mã đề ZIP.',
+      });
+    }
+  });
+
+  app.post('/api/exams/:id/submit', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const exam = db.exams.find((e) => e.id === req.params.id);
+    if (!exam) {
+      res.status(404).json({ error: 'Không tìm thấy đề thi.' });
+      return;
+    }
+    const { answers } = req.body as {
+      answers?: Record<string, number | string | Array<boolean | null>>;
+    };
+    const ansMap = answers ?? {};
+    const questions = exam.questionIds
+      .map((id) => db.questions.find((q) => q.id === id))
+      .filter((q): q is Question => Boolean(q));
+
+    const normalizeShortAnswer = (raw: unknown): string =>
+      String(raw ?? '')
+        .trim()
+        .replace(/\s+/g, '')
+        .replace(/,/g, '.')
+        .toLowerCase();
+
+    const isShortAnswerEqual = (userVal: unknown, expected?: string): boolean => {
+      const a = normalizeShortAnswer(userVal);
+      const b = normalizeShortAnswer(expected);
+      if (!a || !b) return false;
+      if (a === b) return true;
+      const numA = Number(a);
+      const numB = Number(b);
+      return Number.isFinite(numA) && Number.isFinite(numB) && Math.abs(numA - numB) < 1e-4;
+    };
+
+    const hasExplicitPoints = questions.some(
+      (q) => typeof q.points === 'number' && q.points > 0
+    );
+    const objectiveQuestions = questions.filter((q) => (q.questionType || 'mcq') !== 'essay');
+
+    let correctCount = 0;
+    let earnedPoints = 0;
+    let maxAutoPoints = 0;
+
+    for (const q of objectiveQuestions) {
+      const qType: QuestionType = q.questionType || 'mcq';
+      const defaultPt =
+        qType === 'true_false' ? 1.0 : qType === 'short_answer' ? 0.5 : 0.25;
+      const qPts = hasExplicitPoints ? q.points ?? defaultPt : 1;
+      maxAutoPoints += qPts;
+
+      if (qType === 'mcq') {
+        if (ansMap[q.id] === q.correctIndex) {
+          correctCount++;
+          earnedPoints += qPts;
+        }
+      } else if (qType === 'true_false' && Array.isArray(q.trueFalseItems)) {
+        const userArr = Array.isArray(ansMap[q.id]) ? (ansMap[q.id] as Array<boolean | null>) : [];
+        let subCorrect = 0;
+        for (let i = 0; i < 4; i++) {
+          if (userArr[i] === q.trueFalseItems[i]?.isTrue) subCorrect++;
+        }
+        if (subCorrect === 4) correctCount++;
+        earnedPoints += (subCorrect / 4) * qPts;
+      } else if (qType === 'short_answer') {
+        if (isShortAnswerEqual(ansMap[q.id], q.shortAnswer)) {
+          correctCount++;
+          earnedPoints += qPts;
+        }
+      }
+    }
+
+    const maxScore = hasExplicitPoints
+      ? Number(Math.max(1, maxAutoPoints).toFixed(2))
+      : 10;
+    const score = hasExplicitPoints
+      ? Number(earnedPoints.toFixed(2))
+      : maxAutoPoints > 0
+        ? Number(((earnedPoints / maxAutoPoints) * 10).toFixed(2))
+        : 0;
+
+    const attempt: ExamAttempt = {
+      id: `att_${Date.now().toString(36)}`,
+      examId: exam.id,
+      examTitle: exam.title,
+      studentId: req.user!.id,
+      studentName: req.user!.name,
+      answers: ansMap,
+      score,
+      maxScore,
+      correctCount,
+      totalQuestions: objectiveQuestions.length || questions.length,
+      completedAt: new Date().toISOString(),
+    };
+    db.examAttempts.push(attempt);
+    saveDb(db);
+
+    res.status(201).json({ attempt, questions });
+  });
+
+  app.delete('/api/exams/:id', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const target = db.exams.find((e) => e.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy đề thi.' });
+      return;
+    }
+    if (target.createdBy !== req.user!.id && !isAdminUser(req.user)) {
+      res.status(403).json({ error: 'Thầy/cô chỉ được xóa đề thi do chính mình tạo.' });
+      return;
+    }
+    db.exams = db.exams.filter((e) => e.id !== target.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/exams/batch-delete', requireTeacher, (req: AuthedRequest, res) => {
+    const { ids } = req.body as { ids?: string[] };
+    if (!Array.isArray(ids) || ids.length === 0) {
+      res.status(400).json({ error: 'Vui lòng chọn ít nhất 1 đề thi cần xóa.' });
+      return;
+    }
+    const idSet = new Set(ids.map(String));
+    const db = getDb();
+    const admin = isAdminUser(req.user);
+    const before = db.exams.length;
+    db.exams = db.exams.filter(
+      (e) => !(idSet.has(e.id) && (admin || e.createdBy === req.user!.id))
+    );
+    const deletedCount = before - db.exams.length;
+    if (deletedCount > 0) saveDb(db);
+    res.json({ ok: true, deletedCount });
+  });
+
+  // ==========================================
+  // 6. ASSIGNMENTS & AUTO/MANUAL GRADING
+  // ==========================================
+  app.get('/api/assignments', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const list = [...db.assignments].reverse().map((a) => {
+      const mcqQuestions = a.mcqQuestionIds
+        .map((id) => db.questions.find((q) => q.id === id))
+        .filter((q): q is Question => Boolean(q));
+      const subs = db.submissions.filter((s) => s.assignmentId === a.id);
+      const mySubmission = req.user ? subs.find((s) => s.studentId === req.user!.id) ?? null : null;
+      return {
+        ...a,
+        mcqQuestions,
+        submissionCount: subs.length,
+        pendingCount: subs.filter((s) => s.status === 'pending_grading').length,
+        gradedCount: subs.filter((s) => s.status === 'graded').length,
+        mySubmission,
+      };
+    });
+    res.json({ assignments: list });
+  });
+
+  app.post('/api/assignments', requireTeacher, (req: AuthedRequest, res) => {
+    const body = req.body as Partial<Assignment>;
+    if (!body.title?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập tiêu đề bài tập.' });
+      return;
+    }
+    const db = getDb();
+    const assignment: Assignment = {
+      id: `assign_${Date.now().toString(36)}`,
+      title: body.title.trim(),
+      description: body.description?.trim() || 'Hoàn thành phần trắc nghiệm và tự luận đúng hạn.',
+      grade: body.grade || '12',
+      className: body.className?.trim() || '12A1',
+      dueDate: body.dueDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+      mcqQuestionIds: Array.isArray(body.mcqQuestionIds) ? body.mcqQuestionIds : [],
+      essayPrompts: Array.isArray(body.essayPrompts) ? body.essayPrompts : [],
+      createdBy: req.user!.id,
+      createdByName: req.user!.name,
+      createdAt: new Date().toISOString(),
+    };
+    db.assignments.push(assignment);
+    saveDb(db);
+    res.status(201).json({ assignment });
+  });
+
+  app.get('/api/assignments/:id/submissions', requireTeacher, (req, res) => {
+    const db = getDb();
+    const assignment = db.assignments.find((a) => a.id === req.params.id);
+    if (!assignment) {
+      res.status(404).json({ error: 'Không tìm thấy bài tập.' });
+      return;
+    }
+    const submissions = db.submissions.filter((s) => s.assignmentId === assignment.id);
+
+    // Track registered students & homeroom roster to show who has NOT completed yet
+    const registeredStudents = db.users.filter((u) => u.role === 'student');
+    const submittedIds = new Set(submissions.map((s) => s.studentId));
+    const pendingStudents = registeredStudents
+      .filter((u) => !submittedIds.has(u.id))
+      .map((u) => ({ id: u.id, name: u.name, className: u.className || assignment.className }));
+
+    res.json({ assignment, submissions, pendingStudents });
+  });
+
+  app.post('/api/assignments/:id/submit', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const assignment = db.assignments.find((a) => a.id === req.params.id);
+    if (!assignment) {
+      res.status(404).json({ error: 'Không tìm thấy bài tập.' });
+      return;
+    }
+    const { mcqAnswers, essayAnswers } = req.body as {
+      mcqAnswers?: Record<string, number>;
+      essayAnswers?: Record<string, string>;
+    };
+
+    const mcqAns = mcqAnswers ?? {};
+    const essayAns = essayAnswers ?? {};
+
+    const hasEssays = assignment.essayPrompts.length > 0;
+    const essayMaxScore = assignment.essayPrompts.reduce((sum, ep) => sum + (ep.maxPoints || 0), 0);
+    const mcqMaxScore = Math.max(0, 10 - essayMaxScore) || (assignment.mcqQuestionIds.length > 0 ? 10 : 0);
+
+    let correctMcq = 0;
+    for (const qId of assignment.mcqQuestionIds) {
+      const q = db.questions.find((item) => item.id === qId);
+      if (q && mcqAns[qId] === q.correctIndex) {
+        correctMcq++;
+      }
+    }
+
+    const mcqScore =
+      assignment.mcqQuestionIds.length > 0
+        ? Number(((correctMcq / assignment.mcqQuestionIds.length) * mcqMaxScore).toFixed(2))
+        : 0;
+
+    // Remove previous submission by same student for this assignment if resubmitting
+    db.submissions = db.submissions.filter(
+      (s) => !(s.assignmentId === assignment.id && s.studentId === req.user!.id)
+    );
+
+    const submission: Submission = {
+      id: `sub_${Date.now().toString(36)}`,
+      assignmentId: assignment.id,
+      assignmentTitle: assignment.title,
+      studentId: req.user!.id,
+      studentName: req.user!.name,
+      studentClass: req.user!.className || assignment.className,
+      mcqAnswers: mcqAns,
+      mcqScore,
+      mcqMaxScore,
+      essayAnswers: essayAns,
+      essayScores: {},
+      essayMaxScore,
+      essayFeedback: '',
+      totalScore: mcqScore,
+      maxTotalScore: mcqMaxScore + essayMaxScore,
+      status: hasEssays ? 'pending_grading' : 'graded',
+      submittedAt: new Date().toISOString(),
+      gradedAt: hasEssays ? undefined : new Date().toISOString(),
+    };
+    db.submissions.push(submission);
+    saveDb(db);
+    res.status(201).json({ submission });
+  });
+
+  app.patch('/api/submissions/:id/grade', requireTeacher, (req, res) => {
+    const db = getDb();
+    const sub = db.submissions.find((s) => s.id === req.params.id);
+    if (!sub) {
+      res.status(404).json({ error: 'Không tìm thấy bài nộp.' });
+      return;
+    }
+    const { essayScores, essayFeedback } = req.body as {
+      essayScores?: Record<string, number>;
+      essayFeedback?: string;
+    };
+    sub.essayScores = essayScores ?? sub.essayScores;
+    sub.essayFeedback = essayFeedback ?? sub.essayFeedback;
+    const essaySum = Object.values(sub.essayScores).reduce((acc, v) => acc + Number(v || 0), 0);
+    sub.totalScore = Number((sub.mcqScore + essaySum).toFixed(2));
+    sub.status = 'graded';
+    sub.gradedAt = new Date().toISOString();
+    saveDb(db);
+    res.json({ submission: sub });
+  });
+
+  // ==========================================
+  // 7. HOMEROOM CLASS MANAGEMENT (MOET)
+  // ==========================================
+  const canAccessHomeroomClass = (cls: HomeroomClass, user: AuthedRequest['user']): boolean => {
+    if (!user) return false;
+    return cls.teacherId === user.id || (isAdminUser(user) && cls.teacherId === 'gv_binhlong_01');
+  };
+
+  app.get('/api/homeroom/classes', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const mine = db.homeroomClasses.filter((c) => canAccessHomeroomClass(c, req.user));
+    res.json({ classes: mine });
+  });
+
+  app.post('/api/homeroom/classes', requireTeacher, (req: AuthedRequest, res) => {
+    const { name, schoolYear } = req.body as { name?: string; schoolYear?: string };
+    if (!name?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập tên lớp chủ nhiệm.' });
+      return;
+    }
+    const db = getDb();
+    const cls: HomeroomClass = {
+      id: `cls_${Date.now().toString(36)}`,
+      name: name.trim(),
+      schoolYear: schoolYear?.trim() || '2026 - 2027',
+      teacherId: req.user!.id,
+      teacherName: req.user!.name,
+    };
+    db.homeroomClasses.push(cls);
+    saveDb(db);
+    res.status(201).json({ homeroomClass: cls });
+  });
+
+  app.get('/api/homeroom/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const cls = db.homeroomClasses.find(
+      (c) => c.id === req.params.classId && canAccessHomeroomClass(c, req.user)
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền xem lớp chủ nhiệm này.' });
+      return;
+    }
+    const students = db.homeroomStudents.filter((s) => s.classId === cls.id);
+    res.json({ students });
+  });
+
+  app.post('/api/homeroom/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+    const body = req.body as Partial<HomeroomStudent>;
+    if (!body.fullName?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập họ tên học sinh.' });
+      return;
+    }
+    const db = getDb();
+    const cls = db.homeroomClasses.find(
+      (c) => c.id === req.params.classId && canAccessHomeroomClass(c, req.user)
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền thêm học sinh vào lớp chủ nhiệm này.' });
+      return;
+    }
+    const student: HomeroomStudent = {
+      id: `hr_${Date.now().toString(36)}`,
+      classId: cls.id,
+      studentCode: body.studentCode?.trim() || `BL${Math.floor(1000 + Math.random() * 9000)}`,
+      fullName: body.fullName.trim(),
+      gender: body.gender === 'Nữ' ? 'Nữ' : 'Nam',
+      attendanceExcused: Number(body.attendanceExcused ?? 0),
+      attendanceUnexcused: Number(body.attendanceUnexcused ?? 0),
+      academicLevel: body.academicLevel || 'Khá',
+      conductLevel: body.conductLevel || 'Tốt',
+      mathAvgScore: Number(body.mathAvgScore ?? 7.5),
+      parentPhone: body.parentPhone?.trim() || '',
+      merits: body.merits?.trim() || 'Không',
+      violations: body.violations?.trim() || 'Không',
+      notes: body.notes?.trim() || '',
+      updatedAt: new Date().toISOString(),
+    };
+    db.homeroomStudents.push(student);
+    saveDb(db);
+    res.status(201).json({ student });
+  });
+
+  app.patch('/api/homeroom/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const idx = db.homeroomStudents.findIndex((s) => s.id === req.params.studentId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const cls = db.homeroomClasses.find(
+      (c) => c.id === db.homeroomStudents[idx].classId && canAccessHomeroomClass(c, req.user)
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền sửa học sinh ở lớp chủ nhiệm này.' });
+      return;
+    }
+    const patchBody = req.body as Partial<HomeroomStudent>;
+    db.homeroomStudents[idx] = {
+      ...db.homeroomStudents[idx],
+      ...patchBody,
+      id: db.homeroomStudents[idx].id,
+      classId: db.homeroomStudents[idx].classId,
+      updatedAt: new Date().toISOString(),
+    };
+    saveDb(db);
+    res.json({ student: db.homeroomStudents[idx] });
+  });
+
+  app.delete('/api/homeroom/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const target = db.homeroomStudents.find((s) => s.id === req.params.studentId);
+    if (!target) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const cls = db.homeroomClasses.find(
+      (c) => c.id === target.classId && canAccessHomeroomClass(c, req.user)
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền xóa học sinh ở lớp chủ nhiệm này.' });
+      return;
+    }
+    db.homeroomStudents = db.homeroomStudents.filter((s) => s.id !== target.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/homeroom/classes/:classId/students/batch', requireTeacher, (req: AuthedRequest, res) => {
+    const { students: incoming } = req.body as {
+      students?: Array<Partial<HomeroomStudent>>;
+    };
+    if (!Array.isArray(incoming) || incoming.length === 0) {
+      res.status(400).json({ error: 'Không có danh sách học sinh để nhập.' });
+      return;
+    }
+
+    const db = getDb();
+    const cls = db.homeroomClasses.find(
+      (c) => c.id === req.params.classId && canAccessHomeroomClass(c, req.user)
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền cập nhật lớp chủ nhiệm này.' });
+      return;
+    }
+    const classId = cls.id;
+    const nowIso = new Date().toISOString();
+    let createdCount = 0;
+    let updatedCount = 0;
+
+    for (const item of incoming.slice(0, 120)) {
+      const fullName = item.fullName?.trim();
+      if (!fullName) continue;
+      const code = item.studentCode?.trim() || `BL${Math.floor(1000 + Math.random() * 9000)}`;
+      const existingIdx = db.homeroomStudents.findIndex(
+        (s) =>
+          s.classId === classId &&
+          ((code && s.studentCode.toLowerCase() === code.toLowerCase()) ||
+            s.fullName.toLowerCase() === fullName.toLowerCase())
+      );
+
+      if (existingIdx >= 0) {
+        db.homeroomStudents[existingIdx] = {
+          ...db.homeroomStudents[existingIdx],
+          studentCode: code,
+          fullName,
+          gender: item.gender === 'Nữ' ? 'Nữ' : 'Nam',
+          parentPhone: item.parentPhone?.trim() ?? db.homeroomStudents[existingIdx].parentPhone,
+          academicLevel: item.academicLevel || db.homeroomStudents[existingIdx].academicLevel,
+          conductLevel: item.conductLevel || db.homeroomStudents[existingIdx].conductLevel,
+          mathAvgScore:
+            typeof item.mathAvgScore === 'number'
+              ? item.mathAvgScore
+              : db.homeroomStudents[existingIdx].mathAvgScore,
+          attendanceExcused:
+            typeof item.attendanceExcused === 'number'
+              ? item.attendanceExcused
+              : db.homeroomStudents[existingIdx].attendanceExcused,
+          attendanceUnexcused:
+            typeof item.attendanceUnexcused === 'number'
+              ? item.attendanceUnexcused
+              : db.homeroomStudents[existingIdx].attendanceUnexcused,
+          merits: item.merits?.trim() || db.homeroomStudents[existingIdx].merits,
+          violations: item.violations?.trim() || db.homeroomStudents[existingIdx].violations,
+          notes: item.notes?.trim() ?? db.homeroomStudents[existingIdx].notes,
+          updatedAt: nowIso,
+        };
+        updatedCount++;
+      } else {
+        db.homeroomStudents.push({
+          id: `hr_${Date.now().toString(36)}_${createdCount}_${Math.random().toString(36).slice(2, 5)}`,
+          classId,
+          studentCode: code,
+          fullName,
+          gender: item.gender === 'Nữ' ? 'Nữ' : 'Nam',
+          attendanceExcused: Number(item.attendanceExcused ?? 0),
+          attendanceUnexcused: Number(item.attendanceUnexcused ?? 0),
+          academicLevel: item.academicLevel || 'Khá',
+          conductLevel: item.conductLevel || 'Tốt',
+          mathAvgScore: Number(item.mathAvgScore ?? 7.5),
+          parentPhone: item.parentPhone?.trim() || '',
+          merits: item.merits?.trim() || 'Không',
+          violations: item.violations?.trim() || 'Không',
+          notes: item.notes?.trim() || '',
+          updatedAt: nowIso,
+        });
+        createdCount++;
+      }
+    }
+
+    saveDb(db);
+    res.status(201).json({ createdCount, updatedCount });
+  });
+
+  app.post('/api/homeroom/vnedu/parse-roster', requireTeacher, async (req, res) => {
+    try {
+      const { fileName, contentBase64 } = req.body as {
+        fileName?: string;
+        contentBase64?: string;
+      };
+      if (!fileName || !contentBase64) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp danh sách lớp từ vnEdu (.xlsx hoặc .csv).' });
+        return;
+      }
+      const students = await parseVnEduRosterFile({ fileName, contentBase64 });
+      res.json({ students });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Không đọc được file danh sách vnEdu.' });
+    }
+  });
+
+  app.post('/api/homeroom/vnedu/export-standard', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { className, schoolYear, term, students } = req.body as {
+        className?: string;
+        schoolYear?: string;
+        term?: string;
+        students?: HomeroomStudent[];
+      };
+      if (!Array.isArray(students) || students.length === 0) {
+        res.status(400).json({ error: 'Lớp hiện chưa có dữ liệu học sinh để xuất đồng bộ.' });
+        return;
+      }
+      const buffer = await exportVnEduStandardWorkbook({
+        className: className?.trim() || '12A1',
+        schoolYear: schoolYear?.trim() || '2026 - 2027',
+        teacherName: req.user!.name,
+        term: term?.trim() || 'Cả năm',
+        students,
+      });
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', 'attachment; filename="vnEdu-DongBo-LopChuNhiem.xlsx"');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi xuất file Excel chuẩn vnEdu.' });
+    }
+  });
+
+  app.post('/api/homeroom/generate-comments', requireTeacher, async (req: AuthedRequest, res) => {
+    const { className, term, target, students } = req.body as {
+      className?: string;
+      term?: string;
+      target?: HomeroomCommentType | 'all';
+      students?: HomeroomStudent[];
+    };
+
+    const validTargets = new Set<string>([
+      'all',
+      'contact_book',
+      'comprehensive_conduct',
+      'transcript',
+      'gradebook_tt22',
+    ]);
+    const resolvedTarget = (target && validTargets.has(target) ? target : 'all') as
+      | HomeroomCommentType
+      | 'all';
+
+    if (!Array.isArray(students) || students.length === 0) {
+      res.status(400).json({ error: 'Lớp hiện chưa có học sinh để viết nhận xét.' });
+      return;
+    }
+
+    await runWithKeepAliveJson(res, async () => {
+      const sanitized = students.slice(0, 65).map((s) => ({
+        id: String(s.id),
+        studentCode: String(s.studentCode || ''),
+        fullName: String(s.fullName || 'Học sinh'),
+        gender: s.gender === 'Nữ' ? ('Nữ' as const) : ('Nam' as const),
+        academicLevel: s.academicLevel || 'Khá',
+        conductLevel: s.conductLevel || 'Tốt',
+        mathAvgScore: Number.isFinite(Number(s.mathAvgScore)) ? Number(s.mathAvgScore) : 7.0,
+        attendanceExcused: Math.max(0, Math.round(Number(s.attendanceExcused) || 0)),
+        attendanceUnexcused: Math.max(0, Math.round(Number(s.attendanceUnexcused) || 0)),
+        merits: String(s.merits || 'Không'),
+        violations: String(s.violations || 'Không'),
+      }));
+
+      const commentsByStudentId = await generateHomeroomCommentsAI({
+        className: className?.trim() || 'Lớp chủ nhiệm',
+        term: term?.trim() || 'Cả năm',
+        target: resolvedTarget,
+        students: sanitized,
+      });
+
+      return {
+        body: {
+          commentsByStudentId,
+          target: resolvedTarget,
+          generatedCount: Object.keys(commentsByStudentId).length,
+        },
+      };
+    });
+  });
+
+  app.post('/api/homeroom/vnedu/fill-template', requireTeacher, async (req, res) => {
+    try {
+      const { fileName, contentBase64, term, commentType, students } = req.body as {
+        fileName?: string;
+        contentBase64?: string;
+        term?: string;
+        commentType?: HomeroomCommentType;
+        students?: HomeroomStudent[];
+      };
+      if (!fileName || !contentBase64) {
+        res.status(400).json({ error: 'Vui lòng tải lên file mẫu Excel (.xlsx) tải từ vnEdu.vn.' });
+        return;
+      }
+      if (fileName.toLowerCase().endsWith('.xls') && !fileName.toLowerCase().endsWith('.xlsx')) {
+        res.status(400).json({
+          error: `Tệp "${fileName}" ở định dạng .xls cũ. Thầy/cô vui lòng mở bằng Excel → Save As → chọn ".xlsx" rồi tải lên để giữ nguyên 100% định dạng mẫu vnEdu.`,
+        });
+        return;
+      }
+      if (!Array.isArray(students) || students.length === 0) {
+        res.status(400).json({ error: 'Lớp hiện chưa có học sinh để điền vào file mẫu.' });
+        return;
+      }
+
+      const result = await fillVnEduTemplateWorkbook({
+        templateBase64: contentBase64,
+        term: term?.trim() || 'Cả năm',
+        commentType,
+        students,
+      });
+
+      res.json({
+        fileName: `DaDongBo-vnEdu-${fileName.replace(/\.xlsx$/i, '')}.xlsx`,
+        contentBase64: result.buffer.toString('base64'),
+        matchedCount: result.matchedCount,
+        totalTemplateRows: result.totalTemplateRows,
+        updatedColumns: result.updatedColumns,
+        unmatchedNames: result.unmatchedNames,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lỗi điền dữ liệu vào file mẫu vnEdu.' });
+    }
+  });
+
+  // ==========================================
+  // 7B. SUBJECT TEACHER GRADEBOOK & AI COMMENTS (SỔ ĐIỂM GVBM)
+  // ==========================================
+  const normalizeScoreInput = (val: unknown): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = typeof val === 'number' ? val : Number(String(val).trim().replace(',', '.'));
+    if (!Number.isFinite(n) || n < 0 || n > 10) return null;
+    return Math.round(n * 100) / 100;
+  };
+
+  const computeGradebookMetrics = (
+    st: Pick<SubjectGradebookStudent, 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg'>,
+    term: GradebookTerm
+  ): { termAvg: number | null; yearAvg: number | null; rating: MoetRating | null } => {
+    const txValues = [st.tx1, st.tx2, st.tx3, st.tx4, st.tx5].filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v)
+    );
+    let termAvg: number | null = null;
+    if (txValues.length >= 1 && st.gk !== null && st.ck !== null) {
+      const txSum = txValues.reduce((acc, n) => acc + n, 0);
+      termAvg = Math.round(((txSum + 2 * st.gk + 3 * st.ck) / (txValues.length + 5)) * 10) / 10;
+    }
+
+    let yearAvg: number | null = null;
+    if (st.hk1Avg !== null && termAvg !== null) {
+      yearAvg = Math.round(((st.hk1Avg + 2 * termAvg) / 3) * 10) / 10;
+    }
+
+    const effective = term === 'CN' ? yearAvg ?? termAvg : termAvg;
+    let rating: MoetRating | null = null;
+    if (effective !== null) {
+      if (effective >= 8.0) rating = 'Tốt';
+      else if (effective >= 6.5) rating = 'Khá';
+      else if (effective >= 5.0) rating = 'Đạt';
+      else rating = 'Chưa đạt';
+    }
+    return { termAvg, yearAvg, rating };
+  };
+
+  const ensureTeacherGradebookSeed = (teacherId: string, teacherName: string): SubjectGradebookClass[] => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+
+    let mine = db.gradebookClasses.filter((c) => c.teacherId === teacherId);
+    if (mine.length === 0) {
+      const now = new Date().toISOString();
+      const clsId = `gb_cls_${Date.now().toString(36)}`;
+      const starter: SubjectGradebookClass = {
+        id: clsId,
+        className: '12A1',
+        subjectName: 'Toán',
+        schoolYear: '2025-2026',
+        term: 'HK2',
+        teacherId,
+        teacherName,
+        createdAt: now,
+      };
+      db.gradebookClasses.push(starter);
+
+      const sampleSeeds: Array<{
+        code: string;
+        name: string;
+        tx1: number | null;
+        tx2: number | null;
+        tx3: number | null;
+        tx4: number | null;
+        tx5: number | null;
+        gk: number | null;
+        ck: number | null;
+        hk1Avg: number | null;
+        comment: string;
+      }> = [
+        {
+          code: 'BL1201',
+          name: 'Trần Hoàng Bảo Ngọc',
+          tx1: 9.0,
+          tx2: 9.5,
+          tx3: 9.0,
+          tx4: 9.5,
+          tx5: null,
+          gk: 9.0,
+          ck: 9.5,
+          hk1Avg: 9.1,
+          comment:
+            'Nắm vững kiến thức trọng tâm, tư duy Toán học sắc bén và ổn định qua các bài kiểm tra. Phát huy tốt khả năng giải các bài toán vận dụng cao.',
+        },
+        {
+          code: 'BL1202',
+          name: 'Lê Quốc Khánh',
+          tx1: 7.0,
+          tx2: 7.5,
+          tx3: 8.0,
+          tx4: null,
+          tx5: null,
+          gk: 7.5,
+          ck: 8.5,
+          hk1Avg: 7.4,
+          comment:
+            'Có ý thức học tập tốt và tiến bộ rõ rệt ở bài kiểm tra cuối kỳ. Cần tiếp tục phát huy sự cẩn thận khi trình bày để giữ vững kết quả cao.',
+        },
+        {
+          code: 'BL1203',
+          name: 'Phạm Minh Quân',
+          tx1: 6.5,
+          tx2: 6.0,
+          tx3: null,
+          tx4: null,
+          tx5: null,
+          gk: 6.0,
+          ck: null,
+          hk1Avg: 6.2,
+          comment: '',
+        },
+      ];
+
+      sampleSeeds.forEach((s, idx) => {
+        const metrics = computeGradebookMetrics(
+          {
+            tx1: s.tx1,
+            tx2: s.tx2,
+            tx3: s.tx3,
+            tx4: s.tx4,
+            tx5: s.tx5,
+            gk: s.gk,
+            ck: s.ck,
+            hk1Avg: s.hk1Avg,
+          },
+          starter.term
+        );
+        db.gradebookStudents!.push({
+          id: `gb_st_${Date.now().toString(36)}_${idx}`,
+          gradebookClassId: clsId,
+          studentCode: s.code,
+          fullName: s.name,
+          tx1: s.tx1,
+          tx2: s.tx2,
+          tx3: s.tx3,
+          tx4: s.tx4,
+          tx5: s.tx5,
+          gk: s.gk,
+          ck: s.ck,
+          hk1Avg: s.hk1Avg,
+          ...metrics,
+          aiComment: s.comment,
+          updatedAt: now,
+        });
+      });
+
+      saveDb(db);
+      mine = [starter];
+    }
+    return mine;
+  };
+
+  app.get('/api/gradebook/classes', requireTeacher, (req: AuthedRequest, res) => {
+    const classes = ensureTeacherGradebookSeed(req.user!.id, req.user!.name);
+    res.json({ classes });
+  });
+
+  app.post('/api/gradebook/classes', requireTeacher, (req: AuthedRequest, res) => {
+    const { className, subjectName, schoolYear, term } = req.body as {
+      className?: string;
+      subjectName?: string;
+      schoolYear?: string;
+      term?: GradebookTerm;
+    };
+    const cleanClass = (className ?? '').trim().slice(0, 40);
+    if (!cleanClass) {
+      res.status(400).json({ error: 'Vui lòng nhập tên lớp giảng dạy (VD: 12A1, 11A3).' });
+      return;
+    }
+    const safeTerm: GradebookTerm = term === 'HK1' || term === 'HK2' || term === 'CN' ? term : 'HK2';
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    const created: SubjectGradebookClass = {
+      id: `gb_cls_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      className: cleanClass,
+      subjectName: (subjectName ?? 'Toán').trim().slice(0, 60) || 'Toán',
+      schoolYear: (schoolYear ?? '2025-2026').trim().slice(0, 32) || '2025-2026',
+      term: safeTerm,
+      teacherId: req.user!.id,
+      teacherName: req.user!.name,
+      createdAt: new Date().toISOString(),
+    };
+    db.gradebookClasses.push(created);
+    saveDb(db);
+    res.status(201).json({ gradebookClass: created });
+  });
+
+  app.patch('/api/gradebook/classes/:classId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+      return;
+    }
+    const body = req.body as Partial<Pick<SubjectGradebookClass, 'className' | 'subjectName' | 'schoolYear' | 'term'>>;
+    if (body.className?.trim()) cls.className = body.className.trim().slice(0, 40);
+    if (body.subjectName?.trim()) cls.subjectName = body.subjectName.trim().slice(0, 60);
+    if (body.schoolYear?.trim()) cls.schoolYear = body.schoolYear.trim().slice(0, 32);
+    if (body.term === 'HK1' || body.term === 'HK2' || body.term === 'CN') {
+      cls.term = body.term;
+      // Recompute ratings for all students in this class when switching term mode
+      db.gradebookStudents
+        .filter((s) => s.gradebookClassId === cls.id)
+        .forEach((st) => {
+          const metrics = computeGradebookMetrics(st, cls.term);
+          st.termAvg = metrics.termAvg;
+          st.yearAvg = metrics.yearAvg;
+          st.rating = metrics.rating;
+        });
+    }
+    saveDb(db);
+    res.json({ gradebookClass: cls });
+  });
+
+  app.delete('/api/gradebook/classes/:classId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+      return;
+    }
+    db.gradebookClasses = db.gradebookClasses.filter((c) => c.id !== cls.id);
+    db.gradebookStudents = db.gradebookStudents.filter((s) => s.gradebookClassId !== cls.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/gradebook/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+      return;
+    }
+    const students = db.gradebookStudents
+      .filter((s) => s.gradebookClassId === cls.id)
+      .map((s) => ({ ...s, tx5: s.tx5 ?? null }));
+    res.json({ students });
+  });
+
+  app.post('/api/gradebook/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+      return;
+    }
+    const body = req.body as Partial<SubjectGradebookStudent>;
+    const fullName = (body.fullName ?? '').trim().slice(0, 120);
+    if (!fullName) {
+      res.status(400).json({ error: 'Vui lòng nhập họ và tên học sinh.' });
+      return;
+    }
+    const scores = {
+      tx1: normalizeScoreInput(body.tx1),
+      tx2: normalizeScoreInput(body.tx2),
+      tx3: normalizeScoreInput(body.tx3),
+      tx4: normalizeScoreInput(body.tx4),
+      tx5: normalizeScoreInput(body.tx5),
+      gk: normalizeScoreInput(body.gk),
+      ck: normalizeScoreInput(body.ck),
+      hk1Avg: normalizeScoreInput(body.hk1Avg),
+    };
+    const metrics = computeGradebookMetrics(scores, cls.term);
+    const created: SubjectGradebookStudent = {
+      id: `gb_st_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      gradebookClassId: cls.id,
+      studentCode: (body.studentCode ?? '').trim().slice(0, 32),
+      fullName,
+      ...scores,
+      ...metrics,
+      aiComment: (body.aiComment ?? '').trim().slice(0, 800),
+      updatedAt: new Date().toISOString(),
+    };
+    db.gradebookStudents.push(created);
+    saveDb(db);
+    res.status(201).json({ student: created });
+  });
+
+  app.post('/api/gradebook/classes/:classId/students/batch', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+      return;
+    }
+    const { students, replaceExisting } = req.body as {
+      students?: Array<Partial<SubjectGradebookStudent>>;
+      replaceExisting?: boolean;
+    };
+    if (!Array.isArray(students) || students.length === 0) {
+      res.status(400).json({ error: 'Danh sách nhập vào không có học sinh hợp lệ.' });
+      return;
+    }
+    if (replaceExisting) {
+      db.gradebookStudents = db.gradebookStudents.filter((s) => s.gradebookClassId !== cls.id);
+    }
+    const now = new Date().toISOString();
+    const added: SubjectGradebookStudent[] = [];
+    students.slice(0, 80).forEach((item, idx) => {
+      const fullName = (item.fullName ?? '').trim().slice(0, 120);
+      if (!fullName) return;
+      const scores = {
+        tx1: normalizeScoreInput(item.tx1),
+        tx2: normalizeScoreInput(item.tx2),
+        tx3: normalizeScoreInput(item.tx3),
+        tx4: normalizeScoreInput(item.tx4),
+        tx5: normalizeScoreInput(item.tx5),
+        gk: normalizeScoreInput(item.gk),
+        ck: normalizeScoreInput(item.ck),
+        hk1Avg: normalizeScoreInput(item.hk1Avg),
+      };
+      const metrics = computeGradebookMetrics(scores, cls.term);
+      const st: SubjectGradebookStudent = {
+        id: `gb_st_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        gradebookClassId: cls.id,
+        studentCode: (item.studentCode ?? '').trim().slice(0, 32),
+        fullName,
+        ...scores,
+        ...metrics,
+        aiComment: (item.aiComment ?? '').trim().slice(0, 800),
+        updatedAt: now,
+      };
+      db.gradebookStudents!.push(st);
+      added.push(st);
+    });
+    saveDb(db);
+    res.status(201).json({ addedCount: added.length, students: added });
+  });
+
+  app.patch('/api/gradebook/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const st = db.gradebookStudents.find((s) => s.id === req.params.studentId);
+    if (!st) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh trong sổ điểm.' });
+      return;
+    }
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === st.gradebookClassId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền chỉnh sửa sổ điểm này.' });
+      return;
+    }
+    const body = req.body as Partial<SubjectGradebookStudent>;
+    if (body.fullName !== undefined && body.fullName.trim()) {
+      st.fullName = body.fullName.trim().slice(0, 120);
+    }
+    if (body.studentCode !== undefined) {
+      st.studentCode = String(body.studentCode).trim().slice(0, 32);
+    }
+    if ('tx1' in body) st.tx1 = normalizeScoreInput(body.tx1);
+    if ('tx2' in body) st.tx2 = normalizeScoreInput(body.tx2);
+    if ('tx3' in body) st.tx3 = normalizeScoreInput(body.tx3);
+    if ('tx4' in body) st.tx4 = normalizeScoreInput(body.tx4);
+    if ('tx5' in body) st.tx5 = normalizeScoreInput(body.tx5);
+    if (st.tx5 === undefined) st.tx5 = null;
+    if ('gk' in body) st.gk = normalizeScoreInput(body.gk);
+    if ('ck' in body) st.ck = normalizeScoreInput(body.ck);
+    if ('hk1Avg' in body) st.hk1Avg = normalizeScoreInput(body.hk1Avg);
+    if (body.aiComment !== undefined) {
+      st.aiComment = String(body.aiComment).trim().slice(0, 800);
+    }
+
+    const metrics = computeGradebookMetrics(st, cls.term);
+    st.termAvg = metrics.termAvg;
+    st.yearAvg = metrics.yearAvg;
+    st.rating = metrics.rating;
+    st.updatedAt = new Date().toISOString();
+    saveDb(db);
+    res.json({ student: st });
+  });
+
+  app.delete('/api/gradebook/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookStudents = db.gradebookStudents ?? [];
+    const st = db.gradebookStudents.find((s) => s.id === req.params.studentId);
+    if (!st) {
+      res.status(404).json({ error: 'Không tìm thấy học sinh.' });
+      return;
+    }
+    const cls = db.gradebookClasses.find(
+      (c) => c.id === st.gradebookClassId && c.teacherId === req.user!.id
+    );
+    if (!cls) {
+      res.status(403).json({ error: 'Thầy/cô không có quyền xóa học sinh ở lớp này.' });
+      return;
+    }
+    db.gradebookStudents = db.gradebookStudents.filter((s) => s.id !== st.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/gradebook/classes/:classId/ai-comments', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      db.gradebookClasses = db.gradebookClasses ?? [];
+      db.gradebookStudents = db.gradebookStudents ?? [];
+      const cls = db.gradebookClasses.find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+      if (!cls) {
+        res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+        return;
+      }
+
+      const { studentIds, style, overwriteExisting } = req.body as {
+        studentIds?: string[];
+        style?: GradebookCommentStyle;
+        overwriteExisting?: boolean;
+      };
+
+      const safeStyle: GradebookCommentStyle =
+        style === 'detailed_encouraging' || style === 'competency_2018'
+          ? style
+          : 'concise_vnedu';
+
+      const classStudents = db.gradebookStudents.filter((s) => s.gradebookClassId === cls.id);
+      const targeted = classStudents.filter((st) => {
+        if (Array.isArray(studentIds) && studentIds.length > 0 && !studentIds.includes(st.id)) {
+          return false;
+        }
+        const metrics = computeGradebookMetrics(st, cls.term);
+        st.termAvg = metrics.termAvg;
+        st.yearAvg = metrics.yearAvg;
+        st.rating = metrics.rating;
+
+        const effectiveAvg = cls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg;
+        if (effectiveAvg === null || !st.rating) return false;
+
+        if (!overwriteExisting && (!studentIds || studentIds.length === 0) && st.aiComment.trim()) {
+          return false;
+        }
+        return true;
+      });
+
+      if (targeted.length === 0) {
+        res.status(400).json({
+          error:
+            'Chưa có học sinh nào đủ điểm thành phần (ít nhất 1 điểm TX + GK + CK) cần viết nhận xét.',
+        });
+        return;
+      }
+
+      const aiMap = await generateGradebookCommentsAI({
+        className: cls.className,
+        subjectName: cls.subjectName,
+        term: cls.term,
+        style: safeStyle,
+        students: targeted.map((st) => ({
+          id: st.id,
+          fullName: st.fullName,
+          txScores: [st.tx1, st.tx2, st.tx3, st.tx4, st.tx5].filter(
+            (v): v is number => typeof v === 'number' && Number.isFinite(v)
+          ),
+          gk: st.gk,
+          ck: st.ck,
+          hk1Avg: st.hk1Avg,
+          finalAvg: (cls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg) ?? 0,
+          rating: st.rating ?? 'Đạt',
+        })),
+      });
+
+      const now = new Date().toISOString();
+      const updatedStudents: SubjectGradebookStudent[] = [];
+      for (const st of targeted) {
+        if (aiMap[st.id]) {
+          st.aiComment = aiMap[st.id];
+          st.updatedAt = now;
+          updatedStudents.push(st);
+        }
+      }
+      saveDb(db);
+
+      res.json({
+        generatedCount: updatedStudents.length,
+        updatedStudents,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi AI viết nhận xét sổ điểm.',
+      });
+    }
+  });
+
+  app.post('/api/gradebook/parse-excel', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { fileName, contentBase64 } = req.body as {
+        fileName?: string;
+        contentBase64?: string;
+      };
+      if (!fileName || !contentBase64) {
+        res.status(400).json({ error: 'Vui lòng chọn tệp Excel (.xlsx).' });
+        return;
+      }
+      if (fileName.toLowerCase().endsWith('.xls') && !fileName.toLowerCase().endsWith('.xlsx')) {
+        res.status(400).json({
+          error: 'Vui lòng lưu tệp dưới dạng ".xlsx" trong Excel trước khi tải lên.',
+        });
+        return;
+      }
+      const rows = await parseGradebookExcelFile(contentBase64);
+      res.json({ rows });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể đọc tệp Excel bảng điểm.',
+      });
+    }
+  });
+
+  app.post('/api/gradebook/classes/:classId/export-excel', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      db.gradebookClasses = db.gradebookClasses ?? [];
+      db.gradebookStudents = db.gradebookStudents ?? [];
+      const cls = db.gradebookClasses.find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+      if (!cls) {
+        res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+        return;
+      }
+      const students = db.gradebookStudents
+        .filter((s) => s.gradebookClassId === cls.id)
+        .map((s) => ({ ...s, tx5: s.tx5 ?? null }));
+      const buffer = await exportSubjectGradebookExcel({
+        cls,
+        students,
+        term: cls.term,
+      });
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="SoDiem-GVBM-${cls.className.replace(/[^a-zA-Z0-9_-]/g, '')}-${cls.term}.xlsx"`
+      );
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi xuất tệp Excel sổ điểm GVBM.',
+      });
+    }
+  });
+
+  // ==========================================
+  // 8. STUDENT ANALYTICS & PROGRESS
+  // ==========================================
+  app.get('/api/student/analytics', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    const uid = req.user!.id;
+    const examAttempts = db.examAttempts.filter((a) => a.studentId === uid).reverse();
+    const submissions = db.submissions.filter((s) => s.studentId === uid).reverse();
+    const completedMaterials = db.materials.filter((m) => m.completedByStudentIds.includes(uid));
+
+    const allScores = [
+      ...examAttempts.map((a) => ({
+        label: a.examTitle.slice(0, 22),
+        score: a.score,
+        date: a.completedAt.slice(0, 10),
+        type: 'Đề luyện',
+      })),
+      ...submissions
+        .filter((s) => s.status === 'graded')
+        .map((s) => ({
+          label: s.assignmentTitle.slice(0, 22),
+          score: s.totalScore,
+          date: s.submittedAt.slice(0, 10),
+          type: 'Bài tập',
+        })),
+    ];
+
+    const avgScore =
+      allScores.length > 0
+        ? Number((allScores.reduce((acc, s) => acc + s.score, 0) / allScores.length).toFixed(2))
+        : 0;
+
+    res.json({
+      examAttempts,
+      submissions,
+      completedMaterialsCount: completedMaterials.length,
+      totalMaterialsCount: db.materials.length,
+      avgScore,
+      scoreHistory: allScores.reverse(),
+    });
+  });
+
+  // Healthcheck endpoint for uptime monitoring
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Không tìm thấy đường dẫn API yêu cầu.' });
+  });
+
+  const server = http.createServer(app);
+  server.requestTimeout = 300000;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 310000;
+
+  // Vite middleware in development (lazy-loaded so port 3000 opens immediately without cold-start timeout,
+  // and HMR attaches to the main HTTP server instead of port 24678 to avoid restart port conflicts),
+  // static dist/ serve in production (zero Vite overhead in deployed build)
+  if (process.env.NODE_ENV !== 'production') {
+    let viteMiddleware: express.RequestHandler | null = null;
+    const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          ws: false,
+        },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    });
+    viteReady.catch((err) => {
+      console.error('Vite dev middleware failed to initialize:', err);
+    });
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+        return;
+      }
+      viteReady
+        .then(() => {
+          if (viteMiddleware) {
+            viteMiddleware(req, res, next);
+          } else {
+            next();
+          }
+        })
+        .catch(next);
+    });
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+          } else if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  // Global Express error handler so malformed requests never crash the server
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      console.error('Unhandled Express error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          error: 'Hệ thống đang bận xử lý, thầy/cô vui lòng thử lại sau ít giây.',
+        });
+      }
+    }
+  );
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://localhost:${PORT}`);
+  });
+}
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Promise Rejection:', reason);
+});
+
+startServer();

@@ -1,0 +1,2164 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ClipboardCheck,
+  Plus,
+  CheckCircle2,
+  Clock,
+  Users,
+  Send,
+  X,
+  ArrowRight,
+  FolderOpen,
+  ChevronRight,
+  ArrowLeft,
+  Search,
+  GraduationCap,
+  FileText,
+  BookOpen,
+  Trash2,
+  Loader2,
+  CheckSquare,
+  Square,
+  School,
+  Copy,
+  Share2,
+} from 'lucide-react';
+import { apiFetch } from '../lib/api.ts';
+import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
+import { auth } from '../lib/firebase.ts';
+import {
+  createFirestoreHomeroomClass,
+  deleteFirestoreAssignment,
+  getStudentSubmission,
+  gradeFirestoreSubmission,
+  listFirestoreAssignments,
+  listFirestoreExams,
+  listFirestoreHomeroomClasses,
+  listFirestoreHomeroomStudents,
+  listFirestoreQuestions,
+  listSubmissionsForTeacher,
+  saveFirestoreAssignment,
+  saveFirestoreSubmission,
+} from '../lib/firestoreStore.ts';
+import {
+  convertExamToAssignmentParts,
+  inferGradeFromClassName,
+  mergeTeacherClassesByGrade,
+  normalizeClassName,
+  type TeacherClassItem,
+} from '../lib/teacherClasses.ts';
+import { MathText } from './MathText.tsx';
+import { useToast } from './ToastProvider.tsx';
+import type {
+  Assignment,
+  Exam,
+  GradeLevel,
+  HomeroomClass,
+  Question,
+  SubjectGradebookClass,
+  SubjectGradebookStudent,
+  Submission,
+  User,
+} from '../types.ts';
+
+interface AssignmentsViewProps {
+  user: User | null;
+  onOpenAuth: (mode: 'login' | 'register', role?: 'teacher' | 'student') => void;
+  onOpenMaterials?: () => void;
+}
+
+type EnrichedAssignment = Assignment & {
+  mcqQuestions: Question[];
+  submissionCount: number;
+  pendingCount: number;
+  gradedCount: number;
+  mySubmission: Submission | null;
+};
+
+type ExamWithQuestions = Exam & { questions?: Question[] };
+type AssignSourceMode = 'exam' | 'custom';
+
+const GRADE_SECTIONS: Array<{
+  grade: GradeLevel;
+  title: string;
+  subtitle: string;
+  accentBg: string;
+  accentIcon: string;
+  accentBorder: string;
+}> = [
+  {
+    grade: '10',
+    title: 'Khối 10',
+    subtitle: 'Toán 10 · Giao đề & bài tập cho các lớp khối 10',
+    accentBg: 'bg-sky-50',
+    accentIcon: 'text-sky-700',
+    accentBorder: 'hover:border-sky-400',
+  },
+  {
+    grade: '11',
+    title: 'Khối 11',
+    subtitle: 'Toán 11 · Giao đề & bài tập cho các lớp khối 11',
+    accentBg: 'bg-indigo-50',
+    accentIcon: 'text-indigo-700',
+    accentBorder: 'hover:border-indigo-400',
+  },
+  {
+    grade: '12',
+    title: 'Khối 12',
+    subtitle: 'Toán 12 · Giao đề ôn thi TN & bài tập khối 12',
+    accentBg: 'bg-amber-50',
+    accentIcon: 'text-amber-700',
+    accentBorder: 'hover:border-amber-400',
+  },
+];
+
+export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
+  user,
+  onOpenAuth,
+  onOpenMaterials,
+}) => {
+  const [assignments, setAssignments] = useState<EnrichedAssignment[]>([]);
+  const [bankQuestions, setBankQuestions] = useState<Question[]>([]);
+  const [availableExams, setAvailableExams] = useState<ExamWithQuestions[]>([]);
+  const [gradebookClasses, setGradebookClasses] = useState<SubjectGradebookClass[]>([]);
+  const [homeroomClasses, setHomeroomClasses] = useState<HomeroomClass[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState('');
+
+  // 3-Grade Folder Navigation State
+  const [selectedGrade, setSelectedGrade] = useState<GradeLevel | null>(null);
+  const [selectedClassFilter, setSelectedClassFilter] = useState<string>('all');
+  const [search, setSearch] = useState('');
+
+  // Quick Add Class inline state (inside a grade folder or inside assign modal)
+  const [showAddClassBox, setShowAddClassBox] = useState(false);
+  const [newClassInput, setNewClassInput] = useState('');
+  const [addingClass, setAddingClass] = useState(false);
+
+  // Teacher: Create / Assign Exam or Homework Modal
+  const [showCreate, setShowCreate] = useState(false);
+  const [assignMode, setAssignMode] = useState<AssignSourceMode>('exam');
+  const [selectedExamId, setSelectedExamId] = useState<string>('');
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [grade, setGrade] = useState<GradeLevel>('12');
+  const [selectedTargetClasses, setSelectedTargetClasses] = useState<string[]>([]);
+  const [modalNewClassInput, setModalNewClassInput] = useState('');
+  const [dueDate, setDueDate] = useState(
+    new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10)
+  );
+  const [selectedMcqIds, setSelectedMcqIds] = useState<string[]>([]);
+  const [showAllGradesQuestions, setShowAllGradesQuestions] = useState(false);
+  const [essayPromptText, setEssayPromptText] = useState('');
+  const [essayMaxPoints, setEssayMaxPoints] = useState(4);
+  const [autoPublishReview, setAutoPublishReview] = useState(true);
+  const [publishedReviewPath, setPublishedReviewPath] = useState<string | null>(null);
+  const [submittingAssign, setSubmittingAssign] = useState(false);
+  const [assignError, setAssignError] = useState('');
+
+  // Teacher: Inspect completion & grade essays
+  const [inspecting, setInspecting] = useState<{
+    assignment: EnrichedAssignment;
+    submissions: Submission[];
+    pendingStudents: { id: string; name: string; className: string }[];
+    rosterCount: number;
+  } | null>(null);
+  const [gradingSub, setGradingSub] = useState<Submission | null>(null);
+  const [essayScoresInput, setEssayScoresInput] = useState<Record<string, number>>({});
+  const [essayFeedbackInput, setEssayFeedbackInput] = useState('');
+
+  // Student: Solve assignment
+  const [doingAssignment, setDoingAssignment] = useState<EnrichedAssignment | null>(null);
+  const [mcqAnswers, setMcqAnswers] = useState<Record<string, number>>({});
+  const [essayAnswers, setEssayAnswers] = useState<Record<string, string>>({});
+  const { showToast } = useToast();
+
+  const isTeacher = user?.role === 'teacher';
+  const isAdmin =
+    auth.currentUser?.email === 'minhvu101@gmail.com' ||
+    user?.email?.toLowerCase() === 'minhvu101@gmail.com';
+  const studentOwnGrade =
+    user?.role === 'student' ? inferGradeFromClassName(user.className) : null;
+
+  const loadAll = async () => {
+    setLoading(true);
+    try {
+      const [aRes, qRes, exRes, gbRes, hrApiRes] = await Promise.all([
+        apiFetch<{ assignments: EnrichedAssignment[] }>('/api/assignments').catch(() => ({
+          assignments: [],
+        })),
+        apiFetch<{ questions: Question[] }>('/api/questions').catch(() => ({ questions: [] })),
+        apiFetch<{ exams: ExamWithQuestions[] }>('/api/exams').catch(() => ({ exams: [] })),
+        isTeacher
+          ? apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes').catch(() => ({
+              classes: [],
+            }))
+          : Promise.resolve({ classes: [] as SubjectGradebookClass[] }),
+        isTeacher
+          ? apiFetch<{ classes: HomeroomClass[] }>('/api/homeroom/classes').catch(() => ({
+              classes: [],
+            }))
+          : Promise.resolve({ classes: [] as HomeroomClass[] }),
+      ]);
+
+      let mergedQuestions = [...(qRes.questions || [])];
+      let mergedAssignments = [...(aRes.assignments || [])];
+      let mergedExams: ExamWithQuestions[] = [...(exRes.exams || [])];
+      let mergedHomeroom: HomeroomClass[] = [...(hrApiRes.classes || [])];
+      const loadedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
+
+      if (auth.currentUser) {
+        const [fsAssignments, fsQuestions, fsExams, fsHomeroom] = await Promise.all([
+          listFirestoreAssignments().catch(() => []),
+          listFirestoreQuestions().catch(() => []),
+          listFirestoreExams().catch(() => []),
+          isTeacher
+            ? listFirestoreHomeroomClasses(auth.currentUser.uid).catch(() => [])
+            : Promise.resolve([] as HomeroomClass[]),
+        ]);
+
+        const seenQ = new Set(fsQuestions.map((q) => q.id));
+        mergedQuestions = [...fsQuestions, ...mergedQuestions.filter((q) => !seenQ.has(q.id))];
+        const qMap = new Map(mergedQuestions.map((q) => [q.id, q]));
+
+        const seenEx = new Set(fsExams.map((ex) => ex.id));
+        mergedExams = [...fsExams, ...mergedExams.filter((ex) => !seenEx.has(ex.id))];
+
+        const seenHr = new Set(fsHomeroom.map((c) => c.id));
+        mergedHomeroom = [...fsHomeroom, ...mergedHomeroom.filter((c) => !seenHr.has(c.id))];
+
+        const enrichedFs = await Promise.all(
+          [...fsAssignments]
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            .map(async (fa) => {
+              const mcqQuestions = fa.mcqQuestionIds
+                .map((id) => qMap.get(id))
+                .filter((q): q is Question => Boolean(q));
+
+              let submissionCount = 0;
+              let pendingCount = 0;
+              let gradedCount = 0;
+              let mySubmission: Submission | null = null;
+
+              if (isTeacher && auth.currentUser && fa.createdBy === auth.currentUser.uid) {
+                try {
+                  const subs = await listSubmissionsForTeacher(fa.id, auth.currentUser.uid);
+                  submissionCount = subs.length;
+                  pendingCount = subs.filter((s) => s.status === 'pending_grading').length;
+                  gradedCount = subs.filter((s) => s.status === 'graded').length;
+                } catch {
+                  // ignore
+                }
+              } else if (auth.currentUser) {
+                mySubmission = await getStudentSubmission(fa.id, auth.currentUser.uid);
+              }
+
+              return {
+                ...fa,
+                mcqQuestions,
+                submissionCount,
+                pendingCount,
+                gradedCount,
+                mySubmission,
+              } satisfies EnrichedAssignment;
+            })
+        );
+
+        const seenA = new Set(enrichedFs.map((a) => a.id));
+        mergedAssignments = [...enrichedFs, ...mergedAssignments.filter((a) => !seenA.has(a.id))];
+      }
+
+      mergedAssignments = [...mergedAssignments].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+      mergedExams = [...mergedExams].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+
+      setAssignments(mergedAssignments);
+      setBankQuestions(mergedQuestions);
+      setAvailableExams(mergedExams);
+      setGradebookClasses(loadedGradebook);
+      setHomeroomClasses(mergedHomeroom);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [user?.id]);
+
+  // All classes the teacher created from the start of the school year, grouped by Khối 10 / 11 / 12
+  const classesByGrade = useMemo(
+    () =>
+      mergeTeacherClassesByGrade({
+        gradebookClasses,
+        homeroomClasses,
+        assignments,
+      }),
+    [gradebookClasses, homeroomClasses, assignments]
+  );
+
+  // Per-grade summary stats for the 3 top-level Grade Cards
+  const gradeStats = useMemo(() => {
+    const stats: Record<
+      GradeLevel,
+      { assignmentCount: number; pendingGradingCount: number; studentTodoCount: number; examCount: number }
+    > = {
+      '10': { assignmentCount: 0, pendingGradingCount: 0, studentTodoCount: 0, examCount: 0 },
+      '11': { assignmentCount: 0, pendingGradingCount: 0, studentTodoCount: 0, examCount: 0 },
+      '12': { assignmentCount: 0, pendingGradingCount: 0, studentTodoCount: 0, examCount: 0 },
+    };
+
+    for (const a of assignments) {
+      const g = a.grade;
+      if (!stats[g]) continue;
+      stats[g].assignmentCount += 1;
+      stats[g].pendingGradingCount += a.pendingCount || 0;
+      if (!a.mySubmission) {
+        stats[g].studentTodoCount += 1;
+      }
+    }
+
+    for (const ex of availableExams) {
+      if (stats[ex.grade]) {
+        stats[ex.grade].examCount += 1;
+      }
+    }
+
+    return stats;
+  }, [assignments, availableExams]);
+
+  const enterGrade = (g: GradeLevel, classNameFilter = 'all') => {
+    setSelectedGrade(g);
+    setSelectedClassFilter(classNameFilter);
+    setShowAddClassBox(false);
+    setNewClassInput('');
+  };
+
+  const openAssignModalForGrade = (targetGrade: GradeLevel, preselectClass?: string) => {
+    const gradeClasses = classesByGrade[targetGrade] || [];
+    const gradeExams = availableExams.filter((e) => e.grade === targetGrade);
+    setGrade(targetGrade);
+    setAssignError('');
+    setPublishedReviewPath(null);
+    setModalNewClassInput('');
+    setShowAllGradesQuestions(false);
+
+    if (preselectClass && preselectClass !== 'all') {
+      setSelectedTargetClasses([normalizeClassName(preselectClass)]);
+    } else if (gradeClasses.length > 0) {
+      // Pre-select all teacher's classes in this grade so teacher can assign immediately or uncheck any
+      setSelectedTargetClasses(gradeClasses.map((c) => c.name));
+    } else {
+      setSelectedTargetClasses([]);
+    }
+
+    if (gradeExams.length > 0) {
+      const firstExam = gradeExams[0];
+      const parts = convertExamToAssignmentParts(firstExam, bankQuestions);
+      setAssignMode('exam');
+      setSelectedExamId(firstExam.id);
+      setTitle(firstExam.title);
+      setDescription(parts.summaryDescription);
+      setSelectedMcqIds(parts.mcqQuestionIds);
+      setEssayPromptText('');
+    } else {
+      setAssignMode('custom');
+      setSelectedExamId('');
+      setTitle('');
+      setDescription('');
+      setSelectedMcqIds([]);
+      setEssayPromptText('');
+    }
+
+    setShowCreate(true);
+  };
+
+  // Handle switching grade inside the Assign Modal
+  const handleModalGradeChange = (nextGrade: GradeLevel) => {
+    setGrade(nextGrade);
+    const nextClasses = classesByGrade[nextGrade] || [];
+    setSelectedTargetClasses(nextClasses.map((c) => c.name));
+
+    const nextExams = availableExams.filter((e) => e.grade === nextGrade);
+    if (assignMode === 'exam' && nextExams.length > 0) {
+      const firstExam = nextExams[0];
+      const parts = convertExamToAssignmentParts(firstExam, bankQuestions);
+      setSelectedExamId(firstExam.id);
+      setTitle(firstExam.title);
+      setDescription(parts.summaryDescription);
+      setSelectedMcqIds(parts.mcqQuestionIds);
+    } else if (assignMode === 'exam') {
+      setSelectedExamId('');
+      setTitle('');
+      setDescription('');
+      setSelectedMcqIds([]);
+    }
+  };
+
+  const handleSelectExamInModal = (exam: ExamWithQuestions) => {
+    const parts = convertExamToAssignmentParts(exam, bankQuestions);
+    setSelectedExamId(exam.id);
+    setTitle(exam.title);
+    setDescription(parts.summaryDescription);
+    setSelectedMcqIds(parts.mcqQuestionIds);
+  };
+
+  const toggleTargetClass = (clsName: string) => {
+    const clean = normalizeClassName(clsName);
+    setSelectedTargetClasses((prev) =>
+      prev.includes(clean) ? prev.filter((c) => c !== clean) : [...prev, clean]
+    );
+  };
+
+  const handleQuickCreateClass = async (
+    targetGrade: GradeLevel,
+    rawInput: string,
+    autoSelectInModal = false
+  ) => {
+    const clean = normalizeClassName(rawInput);
+    if (clean.length < 2) return;
+    if (!clean.startsWith(targetGrade)) {
+      showToast({
+        variant: 'info',
+        title: `Tên lớp nên bắt đầu bằng ${targetGrade}`,
+        description: `Ví dụ: ${targetGrade}A1, ${targetGrade}A2, ${targetGrade}C1...`,
+      });
+      return;
+    }
+
+    setAddingClass(true);
+    try {
+      const schoolYear = '2025-2026';
+      // Persist to Subject Gradebook API so it syncs with Sổ điểm GVBM
+      try {
+        const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
+          '/api/gradebook/classes',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              className: clean,
+              subjectName: 'Toán',
+              schoolYear,
+              term: 'HK1',
+            }),
+          }
+        );
+        if (res.gradebookClass) {
+          setGradebookClasses((prev) => [...prev, res.gradebookClass]);
+        }
+      } catch {
+        // Continue to Firestore fallback
+      }
+
+      // Also persist to Firestore homeroomClasses when authenticated so it survives reloads
+      if (auth.currentUser && user) {
+        try {
+          const createdHr = await createFirestoreHomeroomClass({
+            name: clean,
+            schoolYear,
+            teacherId: auth.currentUser.uid,
+            teacherName: user.name,
+          });
+          setHomeroomClasses((prev) => [...prev, createdHr]);
+        } catch {
+          // ignore if duplicate or unavailable
+        }
+      }
+
+      if (autoSelectInModal) {
+        setSelectedTargetClasses((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
+        setModalNewClassInput('');
+      } else {
+        setNewClassInput('');
+        setShowAddClassBox(false);
+      }
+
+      showToast({
+        variant: 'success',
+        title: `Đã thêm lớp ${clean} vào Khối ${targetGrade}`,
+        description: 'Lớp mới đã sẵn sàng để giao đề & bài tập và đồng bộ với Sổ điểm GVBM.',
+      });
+    } finally {
+      setAddingClass(false);
+    }
+  };
+
+  const handleCreateAssignment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAssignError('');
+    setPublishedReviewPath(null);
+
+    if (selectedTargetClasses.length === 0) {
+      setAssignError(`Vui lòng chọn ít nhất 1 lớp trong Khối ${grade} để giao bài.`);
+      return;
+    }
+
+    if (!title.trim()) {
+      setAssignError('Vui lòng nhập tiêu đề bài tập hoặc chọn một đề thi.');
+      return;
+    }
+
+    let finalMcqIds = [...selectedMcqIds];
+    let finalEssayPrompts: Array<{ id: string; prompt: string; maxPoints: number }> = [];
+    let finalDescription = description.trim() || 'Hoàn thành phần trắc nghiệm và tự luận đúng hạn.';
+
+    if (assignMode === 'exam') {
+      const pickedExam = availableExams.find((ex) => ex.id === selectedExamId);
+      if (!pickedExam) {
+        setAssignError(`Vui lòng chọn 1 đề thi của Khối ${grade} hoặc chuyển sang tab Tạo bài tập mới.`);
+        return;
+      }
+      const parts = convertExamToAssignmentParts(pickedExam, bankQuestions);
+      finalMcqIds = parts.mcqQuestionIds;
+      finalEssayPrompts = parts.essayPrompts;
+      if (!description.trim()) {
+        finalDescription = parts.summaryDescription;
+      }
+    } else {
+      if (essayPromptText.trim()) {
+        finalEssayPrompts = [
+          { id: `ep_${Date.now()}`, prompt: essayPromptText.trim(), maxPoints: essayMaxPoints },
+        ];
+      }
+      if (finalMcqIds.length === 0 && finalEssayPrompts.length === 0) {
+        setAssignError('Vui lòng chọn ít nhất 1 câu hỏi trắc nghiệm hoặc nhập đề bài tự luận.');
+        return;
+      }
+    }
+
+    setSubmittingAssign(true);
+    try {
+      const createdList: Assignment[] = [];
+
+      for (const clsName of selectedTargetClasses) {
+        if (auth.currentUser && user) {
+          const created = await saveFirestoreAssignment({
+            title: title.trim(),
+            description: finalDescription,
+            grade,
+            className: clsName,
+            dueDate,
+            mcqQuestionIds: finalMcqIds,
+            essayPrompts: finalEssayPrompts,
+            createdBy: auth.currentUser.uid,
+            createdByName: user.name,
+          });
+          createdList.push(created);
+        } else {
+          const res = await apiFetch<{ assignment: Assignment }>('/api/assignments', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: title.trim(),
+              description: finalDescription,
+              grade,
+              className: clsName,
+              dueDate,
+              mcqQuestionIds: finalMcqIds,
+              essayPrompts: finalEssayPrompts,
+            }),
+          });
+          createdList.push(res.assignment);
+        }
+      }
+
+      let autoPath = '';
+      if (autoPublishReview && createdList.length > 0) {
+        try {
+          const firstCreated = createdList[0];
+          const selectedQuestions = bankQuestions.filter((q) => finalMcqIds.includes(q.id));
+          const published = await publishAutoClassifiedMaterial({
+            kind: 'assignment',
+            title: firstCreated.title,
+            gradeHint: firstCreated.grade,
+            user,
+            assignment: firstCreated,
+            assignmentMcqQuestions: selectedQuestions,
+          });
+          autoPath = published.classification.summaryPath;
+          setPublishedReviewPath(autoPath);
+        } catch {
+          // Non-fatal: assignments were still created
+        }
+      }
+
+      const classListStr = selectedTargetClasses.join(', ');
+      setShowCreate(false);
+      setTitle('');
+      setDescription('');
+      setSelectedMcqIds([]);
+      setEssayPromptText('');
+      setSelectedGrade(grade);
+      setSelectedClassFilter('all');
+
+      setNotice(
+        autoPath
+          ? `Đã giao "${createdList[0]?.title}" cho ${selectedTargetClasses.length} lớp Khối ${grade} (${classListStr}) và tự động cập nhật lên Kho Học Liệu.`
+          : `Đã giao "${createdList[0]?.title}" cho ${selectedTargetClasses.length} lớp Khối ${grade}: ${classListStr}!`
+      );
+      showToast({
+        variant: 'success',
+        title: `Đã giao cho ${selectedTargetClasses.length} lớp Khối ${grade}`,
+        description: `Các lớp nhận bài: ${classListStr}. Học sinh các lớp này có thể vào làm bài ngay.`,
+        actionLabel: autoPath && onOpenMaterials ? 'Xem trong Kho học liệu' : undefined,
+        onAction: autoPath ? onOpenMaterials : undefined,
+      });
+
+      await loadAll();
+    } catch (err) {
+      setAssignError(err instanceof Error ? err.message : 'Không thể giao bài lúc này.');
+    } finally {
+      setSubmittingAssign(false);
+    }
+  };
+
+  const handleDeleteAssignment = async (a: EnrichedAssignment) => {
+    if (!isTeacher) return;
+    if (auth.currentUser && !a.id.startsWith('assign_0')) {
+      await deleteFirestoreAssignment(a.id);
+      setAssignments((prev) => prev.filter((item) => item.id !== a.id));
+      showToast({
+        variant: 'info',
+        title: 'Đã xóa bài đã giao',
+        description: `Đã gỡ "${a.title}" khỏi lớp ${a.className}.`,
+      });
+    }
+  };
+
+  const normalizeStudentName = (name: string) =>
+    name.trim().replace(/\s+/g, ' ').toLowerCase();
+
+  const handleCopyShareNotice = async (a: EnrichedAssignment) => {
+    const appUrl = window.location.origin;
+    const text = [
+      `THÔNG BÁO LÀM BÀI — LỚP ${a.className} (TOÁN ${a.grade})`,
+      `Bài giao: ${a.title}`,
+      `Hạn nộp: ${a.dueDate}`,
+      `Hướng dẫn: Các em truy cập ${appUrl} -> Đăng nhập bằng Gmail (nhập đúng Họ tên & Lớp ${a.className}) -> Vào mục "Lớp học số" -> Chọn "Khối ${a.grade}" -> Chọn "Lớp ${a.className}" -> Bấm "Làm bài tập" và "Nộp bài tập".`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast({
+        variant: 'success',
+        title: `Đã sao chép thông báo giao bài Lớp ${a.className}`,
+        description: 'Thầy/cô chỉ cần dán (Ctrl+V) vào nhóm Zalo lớp để gửi học sinh.',
+      });
+    } catch {
+      setNotice('Không thể sao chép tự động — thầy/cô hãy gửi đường link trang web cho học sinh.');
+    }
+  };
+
+  const handleCopyPendingList = async () => {
+    if (!inspecting || inspecting.pendingStudents.length === 0) return;
+    const a = inspecting.assignment;
+    const lines = inspecting.pendingStudents.map((st, idx) => `${idx + 1}. ${st.name}`);
+    const text = [
+      `DANH SÁCH CHƯA NỘP BÀI — LỚP ${a.className}`,
+      `Bài giao: ${a.title} (Hạn nộp: ${a.dueDate})`,
+      `Đã nộp: ${inspecting.submissions.length}/${inspecting.rosterCount || inspecting.submissions.length + inspecting.pendingStudents.length} HS · Chưa nộp (${inspecting.pendingStudents.length} HS):`,
+      ...lines,
+      'Các em khẩn trương vào Lớp học số hoàn thành và nộp bài đúng hạn!',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast({
+        variant: 'success',
+        title: `Đã sao chép danh sách ${inspecting.pendingStudents.length} HS chưa nộp`,
+        description: 'Thầy/cô có thể dán ngay vào nhóm Zalo lớp để nhắc nhở.',
+      });
+    } catch {
+      setNotice('Không thể sao chép tự động danh sách học sinh chưa nộp.');
+    }
+  };
+
+  const openTeacherInspect = async (a: EnrichedAssignment) => {
+    if (auth.currentUser && !a.id.startsWith('assign_0')) {
+      const subs =
+        a.createdBy === auth.currentUser.uid
+          ? await listSubmissionsForTeacher(a.id, auth.currentUser.uid)
+          : [];
+      let pendingStudents: { id: string; name: string; className: string }[] = [];
+      let rosterCount = 0;
+      const submittedNames = new Set(subs.map((s) => normalizeStudentName(s.studentName)));
+      const normalizedTarget = normalizeClassName(a.className);
+
+      // 1. Check Subject Gradebook roster first (teacher's created classes from start of year)
+      const matchedGbClass = gradebookClasses.find(
+        (c) => normalizeClassName(c.className) === normalizedTarget
+      );
+      if (matchedGbClass) {
+        try {
+          const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
+            `/api/gradebook/classes/${matchedGbClass.id}/students`
+          );
+          const gbRoster = res.students || [];
+          if (gbRoster.length > 0) {
+            rosterCount = gbRoster.length;
+            pendingStudents = gbRoster
+              .filter((st) => !submittedNames.has(normalizeStudentName(st.fullName)))
+              .map((st) => ({
+                id: st.id,
+                name: st.fullName,
+                className: matchedGbClass.className,
+              }));
+          }
+        } catch {
+          // fallback to homeroom roster below
+        }
+      }
+
+      // 2. Fallback to Firestore Homeroom roster if no gradebook roster found
+      if (rosterCount === 0) {
+        try {
+          const classes = await listFirestoreHomeroomClasses(auth.currentUser.uid);
+          const targetClass = classes.find(
+            (c) => normalizeClassName(c.name) === normalizedTarget
+          );
+          if (targetClass) {
+            const roster = await listFirestoreHomeroomStudents(
+              targetClass.id,
+              auth.currentUser.uid
+            );
+            if (roster.length > 0) {
+              rosterCount = roster.length;
+              pendingStudents = roster
+                .filter((st) => !submittedNames.has(normalizeStudentName(st.fullName)))
+                .map((st) => ({ id: st.id, name: st.fullName, className: targetClass.name }));
+            }
+          }
+        } catch {
+          // ignore if teacher has no homeroom roster for this class
+        }
+      }
+
+      setInspecting({
+        assignment: a,
+        submissions: subs,
+        pendingStudents,
+        rosterCount,
+      });
+      return;
+    }
+
+    const res = await apiFetch<{
+      assignment: Assignment;
+      submissions: Submission[];
+      pendingStudents: { id: string; name: string; className: string }[];
+    }>(`/api/assignments/${a.id}/submissions`);
+    setInspecting({
+      assignment: a,
+      submissions: res.submissions,
+      pendingStudents: res.pendingStudents,
+      rosterCount: res.submissions.length + res.pendingStudents.length,
+    });
+  };
+
+  const handleSaveGrade = async () => {
+    if (!gradingSub || !inspecting) return;
+    if (auth.currentUser && !inspecting.assignment.id.startsWith('assign_0')) {
+      await gradeFirestoreSubmission({
+        assignmentId: inspecting.assignment.id,
+        studentId: gradingSub.studentId,
+        mcqScore: gradingSub.mcqScore,
+        essayScores: essayScoresInput,
+        essayFeedback: essayFeedbackInput,
+      });
+    } else {
+      await apiFetch(`/api/submissions/${gradingSub.id}/grade`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          essayScores: essayScoresInput,
+          essayFeedback: essayFeedbackInput,
+        }),
+      });
+    }
+    setGradingSub(null);
+    setNotice('Đã chấm bài tự luận và cập nhật tổng điểm cho học sinh!');
+    await openTeacherInspect(inspecting.assignment);
+    await loadAll();
+  };
+
+  const handleStudentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!doingAssignment) return;
+    if (!user) {
+      onOpenAuth('register', 'student');
+      return;
+    }
+    if (auth.currentUser && !doingAssignment.id.startsWith('assign_0')) {
+      const hasEssays = doingAssignment.essayPrompts.length > 0;
+      const essayMaxScore = doingAssignment.essayPrompts.reduce(
+        (sum, ep) => sum + (ep.maxPoints || 0),
+        0
+      );
+      const mcqMaxScore =
+        Math.max(0, 10 - essayMaxScore) || (doingAssignment.mcqQuestionIds.length > 0 ? 10 : 0);
+
+      let correctMcq = 0;
+      for (const q of doingAssignment.mcqQuestions) {
+        if (mcqAnswers[q.id] === q.correctIndex) {
+          correctMcq++;
+        }
+      }
+      const mcqScore =
+        doingAssignment.mcqQuestionIds.length > 0
+          ? Number(((correctMcq / doingAssignment.mcqQuestionIds.length) * mcqMaxScore).toFixed(2))
+          : 0;
+
+      await saveFirestoreSubmission({
+        assignmentId: doingAssignment.id,
+        assignmentTitle: doingAssignment.title,
+        assignmentOwnerId: doingAssignment.createdBy,
+        studentId: auth.currentUser.uid,
+        studentName: user.name,
+        studentClass: user.className || doingAssignment.className,
+        mcqAnswers,
+        mcqScore,
+        mcqMaxScore,
+        essayAnswers,
+        essayMaxScore,
+        status: hasEssays ? 'pending_grading' : 'graded',
+      });
+    } else {
+      await apiFetch(`/api/assignments/${doingAssignment.id}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({ mcqAnswers, essayAnswers }),
+      });
+    }
+    setDoingAssignment(null);
+    setNotice('Đã nộp bài! Phần trắc nghiệm được chấm tự động, phần tự luận đã gửi giáo viên chấm.');
+    await loadAll();
+  };
+
+  // Filtered items inside currently selected grade
+  const normalizedQuery = search.trim().toLowerCase();
+
+  const currentGradeClasses: TeacherClassItem[] = selectedGrade
+    ? classesByGrade[selectedGrade] || []
+    : [];
+
+  const filteredGradeAssignments = useMemo(() => {
+    if (!selectedGrade) return [];
+    return assignments.filter((a) => {
+      if (a.grade !== selectedGrade) return false;
+      if (
+        selectedClassFilter !== 'all' &&
+        normalizeClassName(a.className) !== normalizeClassName(selectedClassFilter)
+      ) {
+        return false;
+      }
+      if (normalizedQuery) {
+        const hay = `${a.title} ${a.description} ${a.className} ${a.createdByName}`.toLowerCase();
+        if (!hay.includes(normalizedQuery)) return false;
+      }
+      return true;
+    });
+  }, [assignments, selectedGrade, selectedClassFilter, normalizedQuery]);
+
+  // Global search when on top-level 3-grade view
+  const globalSearchAssignments = useMemo(() => {
+    if (selectedGrade || !normalizedQuery) return [];
+    return assignments.filter((a) => {
+      const hay = `${a.title} ${a.description} ${a.className} khối ${a.grade}`.toLowerCase();
+      return hay.includes(normalizedQuery);
+    });
+  }, [selectedGrade, normalizedQuery, assignments]);
+
+  // Modal filtered options for the currently selected grade in modal
+  const modalGradeClasses = classesByGrade[grade] || [];
+  const modalGradeExams = useMemo(
+    () => availableExams.filter((ex) => ex.grade === grade),
+    [availableExams, grade]
+  );
+  const modalFilteredQuestions = useMemo(() => {
+    if (showAllGradesQuestions) return bankQuestions;
+    const sameGrade = bankQuestions.filter((q) => q.grade === grade);
+    return sameGrade.length > 0 ? sameGrade : bankQuestions;
+  }, [bankQuestions, grade, showAllGradesQuestions]);
+
+  const renderAssignmentCard = (a: EnrichedAssignment) => {
+    const canDelete =
+      isTeacher &&
+      !a.id.startsWith('assign_0') &&
+      (isAdmin || a.createdBy === auth.currentUser?.uid || a.createdBy === user?.id);
+
+    return (
+      <article
+        key={a.id}
+        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-blue-400 hover:shadow-md transition-all"
+      >
+        <div>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+            <span className="font-semibold text-blue-700 truncate">
+              Lớp {a.className} · Toán {a.grade} · Hạn nộp: {a.dueDate}
+            </span>
+            <span className="tabular-nums shrink-0 text-slate-500">
+              {a.mcqQuestionIds.length} trắc nghiệm · {a.essayPrompts.length} tự luận
+            </span>
+          </div>
+          <h3 className="mt-2 font-bold text-slate-900 text-base leading-snug">{a.title}</h3>
+          <p className="mt-1.5 text-xs text-slate-600 leading-relaxed line-clamp-3">
+            {a.description}
+          </p>
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          {isTeacher ? (
+            <>
+              <div className="text-xs text-slate-600 tabular-nums">
+                Đã nộp: <strong className="text-slate-900">{a.submissionCount}</strong> · Chờ chấm
+                tự luận: <strong className="text-amber-700">{a.pendingCount}</strong>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleCopyShareNotice(a)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-teal-400 hover:text-teal-700 whitespace-nowrap shrink-0"
+                  title="Sao chép hướng dẫn & link để gửi nhóm Zalo lớp"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  Gửi HS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openTeacherInspect(a)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap shrink-0"
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  Kiểm tra &amp; Chấm bài
+                </button>
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteAssignment(a)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                    title="Gỡ bài đã giao"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="text-xs">
+                {a.mySubmission ? (
+                  a.mySubmission.status === 'graded' ? (
+                    <span className="font-semibold text-emerald-700 tabular-nums">
+                      Đã chấm: {a.mySubmission.totalScore} / {a.mySubmission.maxTotalScore} điểm
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-amber-700 tabular-nums">
+                      Trắc nghiệm: {a.mySubmission.mcqScore}/{a.mySubmission.mcqMaxScore} · Tự luận
+                      chờ GV chấm
+                    </span>
+                  )
+                ) : (
+                  <span className="text-slate-500 inline-flex items-center gap-1">
+                    <Clock className="h-3.5 w-3.5" /> Chưa hoàn thành
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!user) {
+                    onOpenAuth('register', 'student');
+                    return;
+                  }
+                  setDoingAssignment(a);
+                  setMcqAnswers(a.mySubmission?.mcqAnswers ?? {});
+                  setEssayAnswers(a.mySubmission?.essayAnswers ?? {});
+                }}
+                className="rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+              >
+                {a.mySubmission ? 'Xem / Làm lại bài' : 'Làm bài tập'}
+              </button>
+            </>
+          )}
+        </div>
+      </article>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Quick Grade Switcher */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2.5">
+              <ClipboardCheck className="h-5 w-5 text-teal-600 shrink-0" />
+              Lớp Học Số — Giao Đề &amp; Bài Tập Theo Khối Lớp
+            </h1>
+            <p className="mt-1 text-xs text-slate-600">
+              Chia thành 3 khối Khối 10, Khối 11, Khối 12 — chọn đề hoặc bài tập rồi giao ngay cho các lớp đã tạo từ đầu năm học.
+            </p>
+          </div>
+
+          {isTeacher && (
+            <button
+              type="button"
+              onClick={() => openAssignModalForGrade(selectedGrade || '12', selectedClassFilter)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700 shadow-xs whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4" />
+              {selectedGrade ? `Giao đề / bài tập Khối ${selectedGrade}` : 'Giao đề / bài tập mới'}
+            </button>
+          )}
+        </div>
+
+        {/* 1-Click Grade Switcher + Search */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedGrade(null);
+                setSelectedClassFilter('all');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                selectedGrade === null
+                  ? 'bg-[#0F2D7A] text-white shadow-xs'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              Tất cả 3 khối
+            </button>
+
+            {GRADE_SECTIONS.map((gs) => {
+              const active = selectedGrade === gs.grade;
+              const classCount = (classesByGrade[gs.grade] || []).length;
+              const assignCount = gradeStats[gs.grade].assignmentCount;
+              return (
+                <button
+                  key={gs.grade}
+                  type="button"
+                  onClick={() => enterGrade(gs.grade, 'all')}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-teal-600 text-white shadow-xs'
+                      : 'border border-slate-200 bg-white text-slate-700 hover:border-teal-300 hover:text-teal-700'
+                  }`}
+                >
+                  <span>{gs.title}</span>
+                  <span
+                    className={`tabular-nums text-[11px] ${
+                      active ? 'text-teal-100' : 'text-slate-400'
+                    }`}
+                  >
+                    ({classCount} lớp · {assignCount} bài)
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative flex-1 min-w-[210px] max-w-sm">
+            <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={
+                selectedGrade
+                  ? `Tìm đề, bài tập hoặc lớp Khối ${selectedGrade}...`
+                  : 'Tìm nhanh bài tập, đề thi hoặc tên lớp...'
+              }
+              className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-8 py-2 text-xs sm:text-sm text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs sm:text-sm text-emerald-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+            <span>{notice}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {publishedReviewPath && onOpenMaterials && (
+              <button
+                type="button"
+                onClick={onOpenMaterials}
+                className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-700 whitespace-nowrap"
+              >
+                Xem trong Kho học liệu
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setNotice('')}
+              className="text-emerald-700 hover:text-emerald-950"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* LEVEL 1: 3 GRADE SUB-SECTIONS (KHỐI 10, KHỐI 11, KHỐI 12) */}
+      {selectedGrade === null && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            {GRADE_SECTIONS.map((gs) => {
+              const gradeClasses = classesByGrade[gs.grade] || [];
+              const stats = gradeStats[gs.grade];
+              const isStudentGrade = studentOwnGrade === gs.grade;
+
+              return (
+                <div
+                  key={gs.grade}
+                  className={`rounded-2xl border bg-white p-5 shadow-xs transition-all flex flex-col justify-between gap-4 ${
+                    isStudentGrade
+                      ? 'border-teal-500 ring-2 ring-teal-100'
+                      : `border-slate-200 ${gs.accentBorder} hover:shadow-md`
+                  }`}
+                >
+                  <div className="space-y-4">
+                    <button
+                      type="button"
+                      onClick={() => enterGrade(gs.grade, 'all')}
+                      className="w-full text-left group"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div
+                          className={`flex h-12 w-12 items-center justify-center rounded-xl ${gs.accentBg} ${gs.accentIcon} shrink-0`}
+                        >
+                          <FolderOpen className="h-6 w-6" />
+                        </div>
+                        {isStudentGrade && (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-teal-700">
+                            <GraduationCap className="h-4 w-4" />
+                            Khối của em
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-4 flex items-center justify-between gap-2">
+                        <h2 className="text-xl font-extrabold text-slate-900 group-hover:text-teal-700 transition-colors">
+                          {gs.title}
+                        </h2>
+                        <ChevronRight className="h-5 w-5 text-slate-400 group-hover:text-teal-600 group-hover:translate-x-0.5 transition-all" />
+                      </div>
+                      <p className="mt-1 text-xs text-slate-600">{gs.subtitle}</p>
+                    </button>
+
+                    {/* Summary stats line (Zero-Pill) */}
+                    <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums pt-2 border-t border-slate-100">
+                      <span className="font-semibold text-slate-800">
+                        {gradeClasses.length} lớp học
+                      </span>
+                      <span>·</span>
+                      <span>{stats.assignmentCount} bài đã giao</span>
+                      {isTeacher && stats.pendingGradingCount > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="font-semibold text-amber-700">
+                            {stats.pendingGradingCount} chờ chấm
+                          </span>
+                        </>
+                      )}
+                      {!isTeacher && stats.studentTodoCount > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="font-semibold text-blue-700">
+                            {stats.studentTodoCount} chưa làm
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Teacher's created classes in this grade — clickable for instant entry */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-500 flex items-center gap-1">
+                        <School className="h-3.5 w-3.5" />
+                        Các lớp {gs.title} đã tạo:
+                      </div>
+                      {gradeClasses.length === 0 ? (
+                        <div className="text-xs text-slate-400 italic">
+                          Chưa có lớp nào trong {gs.title} — bấm vào khối để thêm lớp.
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {gradeClasses.map((cls) => (
+                            <button
+                              key={cls.name}
+                              type="button"
+                              onClick={() => enterGrade(gs.grade, cls.name)}
+                              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-800 hover:border-teal-400 hover:bg-teal-50 hover:text-teal-800 transition-colors"
+                              title={`Xem bài giao của lớp ${cls.name} (${cls.sourceLabel})`}
+                            >
+                              {cls.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Direct action footer on Grade Card */}
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => enterGrade(gs.grade, 'all')}
+                      className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                    >
+                      Mở thư mục {gs.title}
+                    </button>
+                    {isTeacher && (
+                      <button
+                        type="button"
+                        onClick={() => openAssignModalForGrade(gs.grade)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-700 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Giao bài {gs.title}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Instant Search Results across all 3 grades */}
+          {normalizedQuery && (
+            <div className="space-y-3">
+              <h2 className="text-sm font-bold text-slate-900">
+                Kết quả tìm kiếm cho &ldquo;{search.trim()}&rdquo; (
+                <span className="tabular-nums">{globalSearchAssignments.length}</span> bài)
+              </h2>
+              {globalSearchAssignments.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
+                  Không tìm thấy bài tập hoặc đề giao nào khớp từ khóa.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {globalSearchAssignments.map((a) => renderAssignmentCard(a))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* LEVEL 2: INSIDE SELECTED GRADE (KHỐI 10 / KHỐI 11 / KHỐI 12) */}
+      {selectedGrade !== null && (
+        <div className="space-y-5">
+          {/* Breadcrumb */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-slate-600">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedGrade(null);
+                  setSelectedClassFilter('all');
+                }}
+                className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:underline"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Lớp học số
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+              <span className="font-bold text-slate-900">Khối {selectedGrade}</span>
+              {selectedClassFilter !== 'all' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                  <span className="font-semibold text-teal-700">Lớp {selectedClassFilter}</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Teacher's Classes Bar for this Grade */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <School className="h-4 w-4 text-teal-600" />
+                <span>
+                  Các lớp Khối {selectedGrade} đã tạo từ đầu năm học (
+                  <span className="tabular-nums">{currentGradeClasses.length}</span> lớp)
+                </span>
+              </div>
+
+              {isTeacher && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddClassBox((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-teal-400 hover:text-teal-700 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Thêm lớp Khối {selectedGrade}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openAssignModalForGrade(selectedGrade, selectedClassFilter)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-teal-700 whitespace-nowrap shrink-0"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Giao đề / bài tập ngay
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {showAddClassBox && isTeacher && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-teal-200 bg-teal-50/60 p-3">
+                <input
+                  type="text"
+                  value={newClassInput}
+                  onChange={(e) => setNewClassInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleQuickCreateClass(selectedGrade, newClassInput, false);
+                    }
+                  }}
+                  placeholder={`Nhập tên lớp Khối ${selectedGrade} (VD: ${selectedGrade}A1, ${selectedGrade}A2...)`}
+                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-teal-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={addingClass || newClassInput.trim().length < 2}
+                  onClick={() => handleQuickCreateClass(selectedGrade, newClassInput, false)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {addingClass ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  Lưu lớp vào Khối {selectedGrade}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddClassBox(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                >
+                  Hủy
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedClassFilter('all')}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                  selectedClassFilter === 'all'
+                    ? 'border-teal-600 bg-teal-50 text-teal-900'
+                    : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300'
+                }`}
+              >
+                Tất cả lớp Khối {selectedGrade} (
+                <span className="tabular-nums">
+                  {assignments.filter((a) => a.grade === selectedGrade).length}
+                </span>
+                )
+              </button>
+
+              {currentGradeClasses.map((cls) => {
+                const active =
+                  selectedClassFilter !== 'all' &&
+                  normalizeClassName(selectedClassFilter) === cls.name;
+                const count = assignments.filter(
+                  (a) => a.grade === selectedGrade && normalizeClassName(a.className) === cls.name
+                ).length;
+
+                return (
+                  <button
+                    key={cls.name}
+                    type="button"
+                    onClick={() => setSelectedClassFilter(cls.name)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'border-blue-600 bg-blue-50 text-blue-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300'
+                    }`}
+                    title={`${cls.name} · Nguồn: ${cls.sourceLabel}`}
+                  >
+                    <span>Lớp {cls.name}</span>
+                    <span className="tabular-nums text-[11px] text-slate-400">({count})</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Assignments List for Selected Grade / Class */}
+          {loading ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {[1, 2].map((i) => (
+                <div
+                  key={i}
+                  className="h-44 rounded-2xl border border-slate-200 bg-white/80 animate-pulse"
+                />
+              ))}
+            </div>
+          ) : filteredGradeAssignments.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center space-y-3">
+              <div className="text-sm font-semibold text-slate-700">
+                {selectedClassFilter === 'all'
+                  ? `Chưa có đề hoặc bài tập nào được giao trong Khối ${selectedGrade}.`
+                  : `Chưa có đề hoặc bài tập nào giao cho Lớp ${selectedClassFilter}.`}
+              </div>
+              {isTeacher && (
+                <button
+                  type="button"
+                  onClick={() => openAssignModalForGrade(selectedGrade, selectedClassFilter)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700"
+                >
+                  <Plus className="h-4 w-4" />
+                  Giao đề / bài tập cho{' '}
+                  {selectedClassFilter === 'all'
+                    ? `các lớp Khối ${selectedGrade}`
+                    : `Lớp ${selectedClassFilter}`}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredGradeAssignments.map((a) => renderAssignmentCard(a))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Teacher: Unified Assign Exam or Custom Homework to Multiple Grade Classes Modal */}
+      {showCreate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleCreateAssignment}
+            className="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-blue-200 bg-white p-6 shadow-2xl space-y-5"
+          >
+            <button
+              type="button"
+              onClick={() => setShowCreate(false)}
+              className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-5 w-5" />
+            </button>
+
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">
+                Giao Đề Thi / Bài Tập — Khối {grade}
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Chọn đề kiểm tra có sẵn hoặc soạn bài tập, sau đó tích chọn các lớp trong Khối {grade} để giao cùng lúc.
+              </p>
+            </div>
+
+            {/* Grade Selector + Due Date */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Khối lớp giao bài
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(['10', '11', '12'] as GradeLevel[]).map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() => handleModalGradeChange(g)}
+                      className={`rounded-xl border py-2 text-xs font-bold transition-colors ${
+                        grade === g
+                          ? 'border-teal-600 bg-teal-600 text-white'
+                          : 'border-slate-300 bg-white text-slate-700 hover:border-teal-400'
+                      }`}
+                    >
+                      Khối {g}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Hạn nộp bài</label>
+                <input
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* STEP 1: Choose Source (Existing Exam vs Custom Assignment) */}
+            <div className="space-y-3">
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 w-full sm:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setAssignMode('exam')}
+                  className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                    assignMode === 'exam'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Chọn Đề có sẵn Khối {grade} ({modalGradeExams.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAssignMode('custom')}
+                  className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+                    assignMode === 'custom'
+                      ? 'bg-white text-blue-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <BookOpen className="h-3.5 w-3.5" />
+                  Tạo Bài tập chọn câu hỏi
+                </button>
+              </div>
+
+              {assignMode === 'exam' ? (
+                <div className="space-y-2">
+                  {modalGradeExams.length === 0 ? (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Chưa có đề kiểm tra nào trong ngân hàng cho Khối {grade}. Thầy/cô có thể chuyển sang tab Tạo bài tập chọn câu hỏi.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAssignMode('custom')}
+                        className="rounded-lg bg-amber-400 px-3 py-1 font-bold text-slate-950 hover:bg-amber-300"
+                      >
+                        Chọn câu hỏi thủ công
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="max-h-48 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5">
+                      {modalGradeExams.map((ex) => {
+                        const isPicked = selectedExamId === ex.id;
+                        const qCount = ex.questions?.length ?? ex.questionIds?.length ?? 0;
+                        return (
+                          <button
+                            key={ex.id}
+                            type="button"
+                            onClick={() => handleSelectExamInModal(ex)}
+                            className={`w-full text-left rounded-xl border p-3 transition-all flex items-center justify-between gap-3 ${
+                              isPicked
+                                ? 'border-teal-600 bg-teal-50/90 shadow-2xs'
+                                : 'border-slate-200 bg-white hover:border-teal-300'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 truncate">
+                                {ex.title}
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                                Toán {ex.grade} · {qCount} câu hỏi · {ex.durationMinutes} phút
+                              </div>
+                            </div>
+                            <span
+                              className={`text-xs font-bold shrink-0 ${
+                                isPicked ? 'text-teal-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {isPicked ? 'Đã chọn ✓' : 'Chọn đề'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs font-semibold text-blue-700">
+                        Chọn câu hỏi trắc nghiệm Khối {grade} (chấm tự động) — Đã chọn{' '}
+                        <span className="tabular-nums">{selectedMcqIds.length}</span>:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllGradesQuestions((prev) => !prev)}
+                        className="text-[11px] font-semibold text-slate-600 hover:text-blue-700 underline"
+                      >
+                        {showAllGradesQuestions ? `Chỉ hiện Khối ${grade}` : 'Hiện tất cả 3 khối'}
+                      </button>
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                      {modalFilteredQuestions.map((q) => {
+                        const checked = selectedMcqIds.includes(q.id);
+                        return (
+                          <label
+                            key={q.id}
+                            className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedMcqIds((prev) =>
+                                  checked ? prev.filter((id) => id !== q.id) : [...prev, q.id]
+                                )
+                              }
+                              className="mt-1"
+                            />
+                            <span className="line-clamp-1">
+                              [Toán {q.grade}] {q.content}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-semibold text-amber-700">
+                        Câu hỏi tự luận (giáo viên tự chấm)
+                      </label>
+                      <div className="flex items-center gap-2 text-xs text-slate-600">
+                        <span>Điểm tối đa:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={essayMaxPoints}
+                          onChange={(e) => setEssayMaxPoints(Number(e.target.value))}
+                          className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={essayPromptText}
+                      onChange={(e) => setEssayPromptText(e.target.value)}
+                      placeholder="Nhập đề bài tự luận (có thể dùng $...$ cho công thức toán)..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Title & Instructions */}
+            <div className="grid grid-cols-1 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Tiêu đề bài / đề giao
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder={`VD: Bài tập ôn tập chương I — Toán ${grade}`}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Hướng dẫn làm bài cho học sinh
+                </label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Ghi chú yêu cầu, thời gian hoàn thành..."
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* STEP 2: Multi-Select Teacher's Created Classes in this Grade */}
+            <div className="rounded-2xl border border-teal-200 bg-teal-50/50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-teal-950 flex items-center gap-1.5">
+                  <School className="h-4 w-4 text-teal-700" />
+                  Chọn các lớp Khối {grade} cần giao (Đã chọn{' '}
+                  <span className="tabular-nums text-teal-700">{selectedTargetClasses.length}</span>{' '}
+                  lớp)
+                </div>
+
+                {modalGradeClasses.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedTargetClasses.length === modalGradeClasses.length) {
+                        setSelectedTargetClasses([]);
+                      } else {
+                        setSelectedTargetClasses(modalGradeClasses.map((c) => c.name));
+                      }
+                    }}
+                    className="text-xs font-semibold text-teal-800 hover:underline"
+                  >
+                    {selectedTargetClasses.length === modalGradeClasses.length
+                      ? 'Bỏ chọn tất cả'
+                      : `Chọn tất cả ${modalGradeClasses.length} lớp Khối ${grade}`}
+                  </button>
+                )}
+              </div>
+
+              {modalGradeClasses.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {modalGradeClasses.map((cls) => {
+                    const checked = selectedTargetClasses.includes(cls.name);
+                    return (
+                      <button
+                        key={cls.name}
+                        type="button"
+                        onClick={() => toggleTargetClass(cls.name)}
+                        className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold transition-all ${
+                          checked
+                            ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
+                            : 'border-slate-300 bg-white text-slate-700 hover:border-teal-400'
+                        }`}
+                      >
+                        {checked ? (
+                          <CheckSquare className="h-4 w-4 shrink-0" />
+                        ) : (
+                          <Square className="h-4 w-4 shrink-0 text-slate-400" />
+                        )}
+                        <span>Lớp {cls.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-600">
+                  Chưa có lớp nào được tạo trong Khối {grade}. Nhập tên lớp bên dưới để thêm và chọn giao ngay:
+                </div>
+              )}
+
+              {/* Quick Add Missing Class right inside modal */}
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="text"
+                  value={modalNewClassInput}
+                  onChange={(e) => setModalNewClassInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleQuickCreateClass(grade, modalNewClassInput, true);
+                    }
+                  }}
+                  placeholder={`+ Thêm nhanh lớp Khối ${grade} (VD: ${grade}A1, ${grade}A2...)`}
+                  className="flex-1 min-w-[180px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={addingClass || modalNewClassInput.trim().length < 2}
+                  onClick={() => handleQuickCreateClass(grade, modalNewClassInput, true)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-teal-600 bg-white px-3 py-1.5 text-xs font-bold text-teal-800 hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {addingClass ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                  Thêm &amp; chọn
+                </button>
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoPublishReview}
+                onChange={(e) => setAutoPublishReview(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              <span className="text-xs font-medium text-slate-800 leading-snug">
+                Đồng thời lưu 1 bản vào Kho Học Liệu (Khối {grade}) để học sinh ôn tập lại sau này
+              </span>
+            </label>
+
+            {assignError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                {assignError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowCreate(false)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={submittingAssign || selectedTargetClasses.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-5 py-2 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"
+              >
+                {submittingAssign ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {submittingAssign
+                  ? 'Đang giao bài...'
+                  : `Giao ngay cho ${selectedTargetClasses.length} lớp Khối ${grade}`}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Teacher: Inspect Completion & Grade Modal */}
+      {inspecting && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+          <div className="relative w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-2xl border border-blue-200 bg-white p-6 shadow-2xl space-y-5">
+            <button
+              type="button"
+              onClick={() => {
+                setInspecting(null);
+                setGradingSub(null);
+              }}
+              className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-5 w-5" />
+            </button>
+
+            <div>
+              <div className="text-xs font-semibold text-blue-700">
+                Lớp {inspecting.assignment.className} · Khối {inspecting.assignment.grade} · Hạn nộp:{' '}
+                {inspecting.assignment.dueDate}
+              </div>
+              <h2 className="text-lg font-bold text-slate-900 mt-0.5">
+                {inspecting.assignment.title}
+              </h2>
+              <p className="text-xs text-slate-500">
+                Quản lý tiến độ hoàn thành &amp; chấm bài tự luận
+              </p>
+            </div>
+
+            {/* Completion summary strip */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-slate-700">
+                <span>
+                  Đã nộp:{' '}
+                  <strong className="text-emerald-700">{inspecting.submissions.length}</strong>
+                  {inspecting.rosterCount > 0 ? ` / ${inspecting.rosterCount} HS` : ' HS'}
+                </span>
+                {inspecting.rosterCount > 0 && (
+                  <>
+                    <span>
+                      Chưa nộp:{' '}
+                      <strong className="text-rose-700">{inspecting.pendingStudents.length} HS</strong>
+                    </span>
+                    <span>
+                      Tỉ lệ hoàn thành:{' '}
+                      <strong className="text-blue-700">
+                        {Math.min(
+                          100,
+                          Math.round((inspecting.submissions.length / inspecting.rosterCount) * 100)
+                        )}
+                        %
+                      </strong>
+                    </span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopyShareNotice(inspecting.assignment)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-teal-400 hover:text-teal-700 whitespace-nowrap"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+                Copy thông báo gửi Zalo lớp
+              </button>
+            </div>
+
+            {/* Completion status split */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2">
+                <div className="text-xs font-bold text-emerald-800">
+                  Học sinh ĐÃ hoàn thành (
+                  <span className="tabular-nums">{inspecting.submissions.length}</span>)
+                </div>
+                {inspecting.submissions.length === 0 ? (
+                  <div className="text-xs text-slate-500">Chưa có học sinh nào nộp bài.</div>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {inspecting.submissions.map((s) => (
+                      <div
+                        key={s.id}
+                        className="rounded-xl border border-emerald-100 bg-white p-3 flex items-center justify-between gap-2 shadow-2xs"
+                      >
+                        <div>
+                          <div className="text-sm font-semibold text-slate-900">
+                            {s.studentName} ({s.studentClass})
+                          </div>
+                          <div className="text-xs text-slate-600 tabular-nums">
+                            Trắc nghiệm: {s.mcqScore}/{s.mcqMaxScore} · Tổng: {s.totalScore}/
+                            {s.maxTotalScore} ·{' '}
+                            <span
+                              className={
+                                s.status === 'graded'
+                                  ? 'text-emerald-700 font-semibold'
+                                  : 'text-amber-700 font-semibold'
+                              }
+                            >
+                              {s.status === 'graded' ? 'Đã chấm xong' : 'Chờ chấm tự luận'}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGradingSub(s);
+                            setEssayScoresInput(s.essayScores);
+                            setEssayFeedbackInput(s.essayFeedback);
+                          }}
+                          className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300 shrink-0"
+                        >
+                          Chấm tự luận
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-rose-800">
+                    Học sinh CHƯA hoàn thành (
+                    <span className="tabular-nums">{inspecting.pendingStudents.length}</span>)
+                  </div>
+                  {inspecting.pendingStudents.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleCopyPendingList}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy DS chưa nộp
+                    </button>
+                  )}
+                </div>
+                {inspecting.rosterCount === 0 ? (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 leading-relaxed">
+                    Lớp <strong>{inspecting.assignment.className}</strong> chưa có danh sách học sinh để đối chiếu. Thầy/cô hãy nhập danh sách học sinh tại mục <strong>Sổ điểm GVBM</strong> hoặc <strong>Quản lý lớp chủ nhiệm</strong> (chỉ cần nhập 1 lần từ đầu năm) để hệ thống tự động lọc rõ tên từng em chưa làm bài.
+                  </div>
+                ) : inspecting.pendingStudents.length === 0 ? (
+                  <div className="text-xs text-emerald-700 font-medium">
+                    100% học sinh trong danh sách lớp {inspecting.assignment.className} đã nộp bài!
+                  </div>
+                ) : (
+                  <ul className="space-y-1.5 text-xs text-slate-700 max-h-72 overflow-y-auto">
+                    {inspecting.pendingStudents.map((st, idx) => (
+                      <li
+                        key={st.id}
+                        className="rounded-lg border border-rose-100 bg-white px-3 py-2 flex items-center justify-between"
+                      >
+                        <span className="font-medium">
+                          {idx + 1}. {st.name}
+                        </span>
+                        <span className="text-slate-500">Lớp {st.className}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+
+            {/* Essay Grading Box */}
+            {gradingSub && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50/50 p-5 space-y-4">
+                <div className="font-bold text-amber-900 text-sm">
+                  Chấm bài tự luận của {gradingSub.studentName} (Trắc nghiệm đã chấm tự động:{' '}
+                  {gradingSub.mcqScore}/{gradingSub.mcqMaxScore} điểm)
+                </div>
+                {inspecting.assignment.essayPrompts.map((ep, idx) => (
+                  <div
+                    key={ep.id}
+                    className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
+                  >
+                    <div className="text-xs font-semibold text-blue-700">
+                      Câu tự luận {idx + 1} (Tối đa {ep.maxPoints} điểm):
+                    </div>
+                    <div className="text-xs text-slate-700 whitespace-pre-wrap">
+                      <MathText text={ep.prompt} />
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 whitespace-pre-wrap">
+                      {gradingSub.essayAnswers[ep.id] || '(Học sinh bỏ trống)'}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <label className="text-xs font-medium text-slate-700">Điểm tự luận:</label>
+                      <input
+                        type="number"
+                        step="0.25"
+                        min={0}
+                        max={ep.maxPoints}
+                        value={essayScoresInput[ep.id] ?? 0}
+                        onChange={(e) =>
+                          setEssayScoresInput((prev) => ({
+                            ...prev,
+                            [ep.id]: Number(e.target.value),
+                          }))
+                        }
+                        className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                ))}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Lời phê / Nhận xét của giáo viên
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={essayFeedbackInput}
+                    onChange={(e) => setEssayFeedbackInput(e.target.value)}
+                    placeholder="Nhập nhận xét chi tiết cho học sinh..."
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGradingSub(null)}
+                    className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+                  >
+                    Đóng
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveGrade}
+                    className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                  >
+                    Lưu điểm &amp; Gửi kết quả
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Student: Solve Assignment Modal */}
+      {doingAssignment && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleStudentSubmit}
+            className="relative w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-blue-200 bg-white p-6 shadow-2xl space-y-5"
+          >
+            <button
+              type="button"
+              onClick={() => setDoingAssignment(null)}
+              className="absolute right-4 top-4 rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-5 w-5" />
+            </button>
+
+            <div>
+              <div className="text-xs font-semibold text-blue-700">
+                Lớp {doingAssignment.className} · Toán {doingAssignment.grade} · Hạn nộp:{' '}
+                {doingAssignment.dueDate}
+              </div>
+              <h2 className="text-lg font-bold text-slate-900 pr-8 mt-0.5">
+                {doingAssignment.title}
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">{doingAssignment.description}</p>
+            </div>
+
+            {doingAssignment.mySubmission?.essayFeedback && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-800">
+                <strong>Nhận xét của Giáo viên: </strong>
+                {doingAssignment.mySubmission.essayFeedback}
+              </div>
+            )}
+
+            {doingAssignment.mcqQuestions.length > 0 && (
+              <div className="space-y-3">
+                <div className="text-xs font-bold text-blue-700">
+                  PHẦN I. TRẮC NGHIỆM (CHẤM TỰ ĐỘNG)
+                </div>
+                {doingAssignment.mcqQuestions.map((q, idx) => (
+                  <div
+                    key={q.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5"
+                  >
+                    <div className="text-sm font-semibold text-slate-900">
+                      Câu {idx + 1}: <MathText text={q.content} className="inline" />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      {q.options.map((opt, oIdx) => (
+                        <button
+                          key={oIdx}
+                          type="button"
+                          onClick={() => setMcqAnswers((prev) => ({ ...prev, [q.id]: oIdx }))}
+                          className={`text-left rounded-xl border px-3 py-2 transition-colors ${
+                            mcqAnswers[q.id] === oIdx
+                              ? 'border-blue-600 bg-blue-50 text-blue-900 font-semibold'
+                              : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400'
+                          }`}
+                        >
+                          <span className="font-bold mr-1.5">{['A', 'B', 'C', 'D'][oIdx]}.</span>
+                          <MathText text={opt} className="inline" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {doingAssignment.essayPrompts.length > 0 && (
+              <div className="space-y-3">
+                <div className="text-xs font-bold text-amber-700">
+                  PHẦN II. TỰ LUẬN &amp; TRẢ LỜI (GIÁO VIÊN CHẤM)
+                </div>
+                {doingAssignment.essayPrompts.map((ep, idx) => (
+                  <div
+                    key={ep.id}
+                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5"
+                  >
+                    <div className="text-sm text-slate-900 whitespace-pre-wrap">
+                      <strong>Bài {idx + 1} ({ep.maxPoints} điểm): </strong>
+                      <MathText text={ep.prompt} className="inline" />
+                    </div>
+                    <textarea
+                      rows={4}
+                      required
+                      value={essayAnswers[ep.id] || ''}
+                      onChange={(e) =>
+                        setEssayAnswers((prev) => ({ ...prev, [ep.id]: e.target.value }))
+                      }
+                      placeholder="Nhập bài làm của em..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDoingAssignment(null)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Đóng
+              </button>
+              <button
+                type="submit"
+                className="flex items-center gap-1.5 rounded-xl bg-blue-600 px-5 py-2 text-xs font-bold text-white hover:bg-blue-700"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Nộp bài tập
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

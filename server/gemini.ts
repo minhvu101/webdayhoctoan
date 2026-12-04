@@ -1,0 +1,3682 @@
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from '@google/genai';
+import { buildMasterSystemInstruction } from './aiPersona.ts';
+import type {
+  DifficultyLevel,
+  GradeLevel,
+  HomeroomCommentType,
+  LessonPlanData,
+  MaterialCategory,
+  MatrixRow,
+  MatrixSubItem,
+  MoetRating,
+  Question,
+  QuestionType,
+  SlideDeckData,
+  SlideHighlightCard,
+  SlideItem,
+  SlideVisualSpec,
+  SlideVisualStyle,
+  TrueFalseStatement,
+} from '../src/types.ts';
+
+function getClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Chưa cấu hình GEMINI_API_KEY trên máy chủ.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getRawErrorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = getRawErrorText(err).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('502') ||
+    msg.includes('500') ||
+    msg.includes('429') ||
+    msg.includes('unavailable') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('temporarily') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network')
+  );
+}
+
+export function formatFriendlyGeminiError(err: unknown): string {
+  const raw = getRawErrorText(err);
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return 'Máy chủ AI đang quá tải tạm thời do lượng truy cập cao. Hệ thống đã tự động thử lại và chuyển mô hình dự phòng nhưng máy chủ vẫn bận — thầy/cô vui lòng bấm thử lại sau 10–15 giây nhé!';
+  }
+  if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+    return 'Hệ thống AI đang chạm giới hạn lượt gọi tạm thời. Thầy/cô vui lòng đợi ít giây rồi thử lại (hoặc kiểm tra hạn mức API key trong Settings > Secrets).';
+  }
+  if (
+    lower.includes('403') ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid')
+  ) {
+    return 'Khóa kết nối AI chưa hợp lệ hoặc thiếu quyền truy cập. Thầy/cô vui lòng kiểm tra lại API key trong mục Settings > Secrets.';
+  }
+  if (lower.includes('504') || lower.includes('etimedout') || lower.includes('timeout')) {
+    return 'Yêu cầu xử lý quá thời gian chờ. Nếu đang tạo 40–50 slide hoặc đính kèm tệp lớn, thầy/cô vui lòng thử lại hoặc giảm nhẹ số slide.';
+  }
+  if (
+    lower.includes('unterminated string') ||
+    lower.includes('unexpected end of json') ||
+    lower.includes('unexpected token') ||
+    lower.includes('json') ||
+    lower.includes('max_tokens') ||
+    lower.includes('runaway')
+  ) {
+    return 'Nội dung AI sinh ra bị vượt quá độ dài cho phép khiến dữ liệu bị ngắt giữa chừng. Hệ thống đã tự động thử lại nhưng chưa hoàn tất — thầy/cô vui lòng bấm tạo lại hoặc rút gọn bớt ghi chú mở rộng nhé!';
+  }
+
+  // Extract inner message if raw is JSON from SDK
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: string }; message?: string };
+      const inner = parsed.error?.message || parsed.message;
+      if (inner) return `Không thể kết nối AI lúc này: ${inner}`;
+    } catch {
+      // Fall through
+    }
+  }
+
+  return raw || 'Đã xảy ra lỗi khi gọi AI, thầy/cô vui lòng thử lại.';
+}
+
+function cleanRawJsonText(rawText: string | undefined): string {
+  return (rawText ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+/**
+ * Repairs common LLM JSON syntax glitches inside math content:
+ * - Unescaped LaTeX backslashes inside strings (e.g. \vec, \alpha, \Delta, \varphi, \cos)
+ * - Raw literal newlines/tabs inside JSON string literals
+ * - Trailing commas before `]` or `}`
+ */
+export function repairMalformedJson(raw: string): string {
+  let out = '';
+  let inString = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inString) {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    if (ch === '\n') {
+      out += '\\n';
+      continue;
+    }
+    if (ch === '\r') {
+      continue;
+    }
+    if (ch === '\t' || ch.charCodeAt(0) < 0x20) {
+      out += ' ';
+      continue;
+    }
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (!next) {
+        out += '\\\\';
+        continue;
+      }
+      const isValidEscape =
+        next === '"' ||
+        next === '\\' ||
+        next === '/' ||
+        next === 'b' ||
+        next === 'f' ||
+        next === 'n' ||
+        next === 'r' ||
+        next === 't' ||
+        (next === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6)));
+      if (isValidEscape) {
+        out += ch + next;
+        i += 1;
+      } else {
+        // Escape stray LaTeX backslash like \vec, \alpha, \Delta, \sin, \cos
+        out += '\\\\' + next;
+        i += 1;
+      }
+      continue;
+    }
+
+    out += ch;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+export function parseJsonResponse<T>(rawText: string | undefined, fallback: T): T {
+  const cleaned = cleanRawJsonText(rawText);
+  if (!cleaned) return fallback;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch (firstErr) {
+    try {
+      return JSON.parse(repairMalformedJson(cleaned)) as T;
+    } catch {
+      throw firstErr;
+    }
+  }
+}
+
+/**
+ * Detects malformed/degenerated LLM output inside parsed JSON:
+ * - Any single string exceeding maxFieldLen characters
+ * - 80+ consecutive identical characters (e.g., whitespace/symbol flood)
+ * - Short phrase repeated 25+ times consecutively (token repetition loop)
+ */
+export function hasRunawayString(value: unknown, maxFieldLen = 18000): boolean {
+  if (typeof value === 'string') {
+    if (value.length > maxFieldLen) return true;
+    if (/(.)\1{79,}/.test(value)) return true;
+    if (/(\S.{0,15})\1{24,}/.test(value)) return true;
+    return false;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasRunawayString(item, maxFieldLen)) return true;
+    }
+    return false;
+  }
+  if (value && typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      if (hasRunawayString(v, maxFieldLen)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Brace-depth JSON scanner that salvages all complete top-level `{ ... }` objects
+ * inside a truncated JSON array (respecting string literals and escape sequences).
+ */
+export function salvageJsonArray<T>(rawText: string | undefined, maxFieldLen = 12000): T[] {
+  const cleaned = cleanRawJsonText(rawText);
+  if (!cleaned) return [];
+
+  const arrayStart = cleaned.indexOf('[');
+  if (arrayStart === -1) return [];
+
+  const results: T[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let objStart = -1;
+
+  for (let i = arrayStart + 1; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && objStart !== -1) {
+          const slice = cleaned.slice(objStart, i + 1);
+          try {
+            const parsed = JSON.parse(slice) as T;
+            if (!hasRunawayString(parsed, maxFieldLen)) {
+              results.push(parsed);
+            }
+          } catch {
+            // Skip malformed object slice
+          }
+          objStart = -1;
+        }
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+
+  return results;
+}
+
+function salvageObjectArrayField<T>(
+  rawText: string | undefined,
+  arrayKey: string,
+  maxFieldLen = 12000
+): T[] {
+  const cleaned = cleanRawJsonText(rawText);
+  if (!cleaned) return [];
+  const keyMatch = new RegExp(`"${arrayKey}"\\s*:\\s*\\[`).exec(cleaned);
+  if (!keyMatch) return [];
+  const sub = cleaned.slice(keyMatch.index + keyMatch[0].length - 1);
+  return salvageJsonArray<T>(sub, maxFieldLen);
+}
+
+const JSON_RETRY_REINFORCEMENT =
+  '\n\n[LƯU Ý BẮT BUỘC KHI TẠO LẠI]: Phản hồi trước bị quá dài hoặc đứt chuỗi JSON. Hãy trả về JSON thuần CỰC KỲ GỌN NHẸ, đúng schema, TUYỆT ĐỐI KHÔNG viết mã HTML/SVG/CSS/JavaScript/ASCII art, KHÔNG lặp ký tự, giữ mỗi chuỗi ngắn gọn súc tích.';
+
+function appendRetryNoteToRequest(request: GenerateRequestParams): GenerateRequestParams {
+  const contents = request.contents;
+  if (typeof contents === 'string') {
+    return {
+      ...request,
+      contents: `${contents}${JSON_RETRY_REINFORCEMENT}`,
+    };
+  }
+  if (
+    contents &&
+    typeof contents === 'object' &&
+    !Array.isArray(contents) &&
+    'parts' in contents &&
+    Array.isArray((contents as { parts?: unknown[] }).parts)
+  ) {
+    const existingParts = (contents as { parts: Array<Record<string, unknown>> }).parts;
+    return {
+      ...request,
+      contents: {
+        ...contents,
+        parts: [...existingParts, { text: JSON_RETRY_REINFORCEMENT }],
+      } as GenerateRequestParams['contents'],
+    };
+  }
+  return request;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  const runWorker = async (workerId: number) => {
+    if (workerId > 0) {
+      await sleep(workerId * 250);
+    }
+    while (true) {
+      const current = nextIdx;
+      nextIdx += 1;
+      if (current >= items.length) break;
+      results[current] = await worker(items[current], current);
+    }
+  };
+
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: count }, (_, idx) => runWorker(idx)));
+  return results;
+}
+
+type GenerateRequestParams = Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>;
+
+interface ModelStage {
+  model: string;
+  maxAttempts: number;
+  stripThinking: boolean;
+  baseDelayMs: number;
+}
+
+// Soft cooldown tracker: if a model returns 503/overloaded, prefer the healthy alternate model first
+// for 45 seconds so multi-chunk requests (slides, exam matrix) don't repeatedly slam an overloaded endpoint.
+const modelOverloadedUntil: Record<string, number> = {};
+const MODEL_COOLDOWN_MS = 45_000;
+
+function markModelOverloaded(model: string): void {
+  modelOverloadedUntil[model] = Date.now() + MODEL_COOLDOWN_MS;
+}
+
+function clearModelOverloaded(model: string): void {
+  delete modelOverloadedUntil[model];
+}
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelOverloadedUntil[model];
+  if (!until) return false;
+  if (Date.now() >= until) {
+    delete modelOverloadedUntil[model];
+    return false;
+  }
+  return true;
+}
+
+function isOverloadOrRateLimitError(err: unknown): boolean {
+  const msg = getRawErrorText(err).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('unavailable') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded')
+  );
+}
+
+export function getGeminiErrorStatus(err: unknown): number {
+  const lower = getRawErrorText(err).toLowerCase();
+  if (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('quá tải tạm thời')
+  ) {
+    return 503;
+  }
+  if (
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('giới hạn lượt gọi')
+  ) {
+    return 429;
+  }
+  if (
+    lower.includes('403') ||
+    lower.includes('permission_denied') ||
+    lower.includes('api_key_invalid')
+  ) {
+    return 403;
+  }
+  if (lower.includes('504') || lower.includes('etimedout') || lower.includes('timeout')) {
+    return 504;
+  }
+  return 500;
+}
+
+function buildAdaptiveModelPlan(): ModelStage[] {
+  const primaryHot = isModelInCooldown(PRIMARY_MODEL);
+  const fallbackHot = isModelInCooldown(FALLBACK_MODEL);
+
+  if (primaryHot && !fallbackHot) {
+    return [
+      { model: FALLBACK_MODEL, maxAttempts: 3, stripThinking: true, baseDelayMs: 1600 },
+      { model: PRIMARY_MODEL, maxAttempts: 2, stripThinking: false, baseDelayMs: 2200 },
+      { model: FALLBACK_MODEL, maxAttempts: 1, stripThinking: true, baseDelayMs: 3200 },
+    ];
+  }
+
+  return [
+    { model: PRIMARY_MODEL, maxAttempts: 2, stripThinking: false, baseDelayMs: 1600 },
+    { model: FALLBACK_MODEL, maxAttempts: 3, stripThinking: true, baseDelayMs: 1800 },
+    { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 3500 },
+    { model: FALLBACK_MODEL, maxAttempts: 1, stripThinking: true, baseDelayMs: 3000 },
+  ];
+}
+
+async function generateContentResilient(
+  ai: GoogleGenAI,
+  request: GenerateRequestParams
+): Promise<GenerateContentResponse> {
+  let lastError: unknown = null;
+  const plan = buildAdaptiveModelPlan();
+
+  for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
+    const stage = plan[stageIdx];
+    for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
+      try {
+        const configCopy = request.config ? { ...request.config } : undefined;
+        if (stage.stripThinking && configCopy && 'thinkingConfig' in configCopy) {
+          delete (configCopy as Record<string, unknown>).thinkingConfig;
+        }
+        const res = await ai.models.generateContent({
+          ...request,
+          model: stage.model,
+          ...(configCopy ? { config: configCopy } : {}),
+        });
+        clearModelOverloaded(stage.model);
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (isOverloadOrRateLimitError(err)) {
+          markModelOverloaded(stage.model);
+        }
+        if (!isTransientGeminiError(err)) {
+          throw new Error(formatFriendlyGeminiError(err));
+        }
+        const isLastOverall = stageIdx === plan.length - 1 && attempt === stage.maxAttempts;
+        if (isLastOverall) break;
+        const isLastAttemptOfStage = attempt === stage.maxAttempts;
+        const delayMs = isLastAttemptOfStage
+          ? Math.min(2400, Math.round(stage.baseDelayMs * 0.75)) + Math.floor(Math.random() * 500)
+          : Math.min(5200, Math.round(stage.baseDelayMs * Math.pow(1.65, attempt - 1))) +
+            Math.floor(Math.random() * 600);
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  throw new Error(formatFriendlyGeminiError(lastError));
+}
+
+export async function generateJsonResilient<T>(
+  ai: GoogleGenAI,
+  request: GenerateRequestParams,
+  options: {
+    fallback: T;
+    maxFieldLen?: number;
+    salvageArray?: boolean;
+    salvageObjectArrayKey?: string;
+    minSalvageCount?: number;
+  }
+): Promise<T> {
+  const maxFieldLen = options.maxFieldLen ?? 18000;
+  let lastError: unknown = null;
+  let previousJsonFailure = false;
+  let bestSalvageRaw = '';
+  const plan = buildAdaptiveModelPlan();
+
+  for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
+    const stage = plan[stageIdx];
+    for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
+      const effectiveRequest = previousJsonFailure ? appendRetryNoteToRequest(request) : request;
+      const configCopy = effectiveRequest.config ? { ...effectiveRequest.config } : undefined;
+      if (stage.stripThinking && configCopy && 'thinkingConfig' in configCopy) {
+        delete (configCopy as Record<string, unknown>).thinkingConfig;
+      }
+
+      try {
+        const response = await ai.models.generateContent({
+          ...effectiveRequest,
+          model: stage.model,
+          ...(configCopy ? { config: configCopy } : {}),
+        });
+
+        clearModelOverloaded(stage.model);
+
+        const rawText = response.text ?? '';
+        if (rawText.length > bestSalvageRaw.length) {
+          bestSalvageRaw = rawText;
+        }
+
+        const parsed = parseJsonResponse<T>(rawText, options.fallback);
+        if (hasRunawayString(parsed, maxFieldLen)) {
+          throw new Error('RUNAWAY_JSON_STRING');
+        }
+        return parsed;
+      } catch (err) {
+        lastError = err;
+        if (isOverloadOrRateLimitError(err)) {
+          markModelOverloaded(stage.model);
+        }
+        const errText = getRawErrorText(err).toLowerCase();
+        const isJsonOrRunawayFailure =
+          err instanceof SyntaxError ||
+          errText.includes('runaway_json_string') ||
+          errText.includes('unterminated string') ||
+          errText.includes('unexpected end of json') ||
+          errText.includes('unexpected token') ||
+          errText.includes('json');
+
+        if (isJsonOrRunawayFailure) {
+          previousJsonFailure = true;
+        } else if (!isTransientGeminiError(err)) {
+          throw new Error(formatFriendlyGeminiError(err));
+        }
+
+        const isLastOverall = stageIdx === plan.length - 1 && attempt === stage.maxAttempts;
+        if (isLastOverall) break;
+        const isLastAttemptOfStage = attempt === stage.maxAttempts;
+        const delayMs = isLastAttemptOfStage
+          ? Math.min(2200, Math.round(stage.baseDelayMs * 0.7)) + Math.floor(Math.random() * 450)
+          : Math.min(5000, Math.round(stage.baseDelayMs * Math.pow(1.6, attempt - 1))) +
+            Math.floor(Math.random() * 550);
+        await sleep(delayMs);
+      }
+    }
+  }
+
+  // Final recovery: salvage complete items from a truncated JSON array if enabled
+  const minSalvage = options.minSalvageCount ?? 1;
+  if (bestSalvageRaw) {
+    if (options.salvageArray) {
+      const salvaged = salvageJsonArray<unknown>(bestSalvageRaw, maxFieldLen);
+      if (salvaged.length >= minSalvage) {
+        return salvaged as unknown as T;
+      }
+    }
+    if (options.salvageObjectArrayKey) {
+      const salvaged = salvageObjectArrayField<unknown>(
+        bestSalvageRaw,
+        options.salvageObjectArrayKey,
+        maxFieldLen
+      );
+      if (salvaged.length >= minSalvage) {
+        return { [options.salvageObjectArrayKey]: salvaged } as unknown as T;
+      }
+    }
+  }
+
+  throw new Error(formatFriendlyGeminiError(lastError));
+}
+
+export async function chatWithMathAI(params: {
+  history: { role: 'user' | 'model'; text: string }[];
+  message: string;
+  userRole: 'teacher' | 'student';
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<string> {
+  const ai = getClient();
+  const systemInstruction =
+    params.userRole === 'teacher'
+      ? buildMasterSystemInstruction(
+          `Trò chuyện chuyên sâu, tư vấn sư phạm, giải toán nhiều cách sáng tạo, xây dựng bài toán thực tế GDPT 2018, gợi ý cấu trúc đề thi Tốt nghiệp THPT mới (Phần I: Trắc nghiệm nhiều lựa chọn, Phần II: Đúng/Sai, Phần III: Trả lời ngắn), thiết kế ý tưởng bài giảng E-learning/PowerPoint tương tác 2 chiều, và chuẩn hóa công thức toán MathType/LaTeX ($...$, $$...$$).`,
+          'teacher'
+        )
+      : buildMasterSystemInstruction(
+          `Hướng dẫn học sinh THPT Bình Long hiểu sâu bản chất kiến thức Toán lớp 10, 11, 12 theo bộ sách Kết nối tri thức với cuộc sống (GDPT 2018), giải bài tập từng bước rõ ràng, gợi ý tư duy tương tác 2 chiều và luyện dạng đề thi Tốt nghiệp THPT mới (Nhiều lựa chọn, Đúng/Sai, Trả lời ngắn). Luôn bọc mọi công thức toán chuẩn LaTeX trong $...$ hoặc $$...$$.`,
+          'student'
+        );
+
+  if (params.imageBase64 && params.imageMimeType) {
+    const response: GenerateContentResponse = await generateContentResilient(ai, {
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: params.imageMimeType,
+              data: params.imageBase64,
+            },
+          },
+          {
+            text: params.message || 'Hãy đọc đề toán trong ảnh và hướng dẫn giải chi tiết từng bước.',
+          },
+        ],
+      },
+      config: { systemInstruction },
+    });
+    return response.text ?? 'AI chưa thể đọc rõ nội dung ảnh, vui lòng thử lại.';
+  }
+
+  const recentContext = params.history
+    .slice(-8)
+    .map((m) => `${m.role === 'user' ? 'Người dùng' : 'Trợ lý AI'}: ${m.text}`)
+    .join('\n\n');
+
+  const fullPrompt = recentContext
+    ? `Lịch sử trao đổi gần đây:\n${recentContext}\n\nCâu hỏi hiện tại:\n${params.message}`
+    : params.message;
+
+  const response: GenerateContentResponse = await generateContentResilient(ai, {
+    contents: fullPrompt,
+    config: { systemInstruction },
+  });
+
+  return response.text ?? 'Không nhận được phản hồi từ AI.';
+}
+
+export async function generateLessonPlanAI(params: {
+  topic: string;
+  grade: GradeLevel;
+  duration: string;
+  textbook: string;
+  extraNotes?: string;
+  referenceText?: string;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceNames?: string[];
+  strictFollowDocs?: boolean;
+}): Promise<LessonPlanData> {
+  const ai = getClient();
+  const hasReferences = Boolean(
+    (params.referenceText && params.referenceText.trim()) ||
+      (params.referenceFiles && params.referenceFiles.length > 0)
+  );
+
+  const groundingGuidance = hasReferences
+    ? `
+TÀI LIỆU THAM KHẢO GIÁO VIÊN ĐÃ TẢI LÊN (${(params.referenceNames || []).join(', ') || 'Văn bản đính kèm'}):
+- ${
+        params.strictFollowDocs !== false
+          ? 'BẮT BUỘC BÁM SÁT CHẶT CHẼ nội dung kiến thức, định nghĩa, định lý, ký hiệu, ví dụ minh họa và bài tập có trong tài liệu đính kèm để đảm bảo chuẩn xác 100%.'
+          : 'Tham khảo nội dung, thuật ngữ, ví dụ và cấu trúc kiến thức từ tài liệu đính kèm kết hợp chuẩn chương trình GDPT 2018.'
+      }
+- Tuyệt đối không bịa đặt công thức hay kiến thức mâu thuẫn với tài liệu tham khảo.`
+    : '';
+
+  const textPrompt = `Hãy soạn Kế hoạch bài dạy (Giáo án) môn Toán lớp ${params.grade} theo Công văn 5512 của Bộ Giáo dục & Đào tạo Việt Nam.
+Chủ đề/Tên bài dạy: "${params.topic}"
+Bộ sách giáo khoa: ${params.textbook}
+Thời lượng: ${params.duration}
+Yêu cầu bổ sung: ${params.extraNotes || 'Đầy đủ 4 hoạt động: Khởi động, Hình thành kiến thức mới, Luyện tập, Vận dụng. Có ví dụ minh họa và công thức toán chính xác.'}
+${groundingGuidance}
+${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ TÀI LIỆU THAM KHẢO:\n${params.referenceText.trim().slice(0, 35000)}` : ''}
+
+QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
+- Mọi biểu thức toán học, biến số ($x$, $y$, $m$), phân số ($\\frac{a}{b}$), tích phân ($\\int_a^b f(x)\\,dx$), căn thức ($\\sqrt{...}$), vectơ ($\\vec{AB}$) PHẢI đặt trong cặp dấu $...$ chuẩn LaTeX để xuất sang Word OMML không bị lỗi.`;
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+  if (params.referenceFiles && params.referenceFiles.length > 0) {
+    for (const file of params.referenceFiles) {
+      parts.push({
+        text: `Tài liệu đính kèm "${file.fileName}" — hãy đọc kỹ toàn bộ nội dung, công thức, ví dụ và bài tập trong tài liệu này:`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: file.mimeType,
+          data: file.dataBase64,
+        },
+      });
+    }
+  }
+
+  parts.push({ text: textPrompt });
+
+  const parsed = await generateJsonResilient<LessonPlanData>(
+    ai,
+    {
+      contents: { parts },
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Soạn Kế hoạch bài dạy (KHBD) chuẩn Công văn 5512 xuất tệp Word (.docx), bám sát bộ sách giáo khoa "${params.textbook}" (ưu tiên Kết nối tri thức với cuộc sống).
+- Lồng ghép ít nhất 1 bài toán thực tế / tình huống mô hình hóa Toán học sinh động trong Hoạt động Khởi động hoặc Vận dụng.
+- Mọi ký hiệu, biến số và công thức Toán học PHẢI chuẩn xác 100% cú pháp LaTeX đặt trong $...$ để chuyển đổi sang phương trình MathType/OMML trong Word tuyệt đối không lỗi.
+- Đối chiếu chặt chẽ tài liệu giáo viên đính kèm (nếu có) và trả về JSON đúng schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            grade: { type: Type.STRING },
+            duration: { type: Type.STRING },
+            textbook: { type: Type.STRING },
+            objectives: {
+              type: Type.OBJECT,
+              properties: {
+                knowledge: { type: Type.ARRAY, items: { type: Type.STRING } },
+                competencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+                qualities: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['knowledge', 'competencies', 'qualities'],
+            },
+            equipment: { type: Type.ARRAY, items: { type: Type.STRING } },
+            activities: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  objective: { type: Type.STRING },
+                  content: { type: Type.STRING },
+                  product: { type: Type.STRING },
+                  implementation: { type: Type.STRING },
+                },
+                required: ['name', 'objective', 'content', 'product', 'implementation'],
+              },
+            },
+            homework: { type: Type.STRING },
+          },
+          required: ['title', 'grade', 'duration', 'textbook', 'objectives', 'equipment', 'activities', 'homework'],
+        },
+      },
+    },
+    { fallback: {} as LessonPlanData, maxFieldLen: 22000 }
+  );
+  return {
+    ...parsed,
+    title: parsed.title?.trim() || params.topic,
+    grade: params.grade,
+    duration: parsed.duration?.trim() || params.duration,
+    textbook: parsed.textbook?.trim() || params.textbook,
+    objectives: {
+      knowledge: Array.isArray(parsed.objectives?.knowledge) ? parsed.objectives.knowledge : [],
+      competencies: Array.isArray(parsed.objectives?.competencies) ? parsed.objectives.competencies : [],
+      qualities: Array.isArray(parsed.objectives?.qualities) ? parsed.objectives.qualities : [],
+    },
+    equipment: Array.isArray(parsed.equipment) ? parsed.equipment : [],
+    activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+    homework: parsed.homework?.trim() || 'Ôn tập lý thuyết trọng tâm và hoàn thành bài tập trong SGK.',
+    referencedSources: params.referenceNames?.length ? params.referenceNames : undefined,
+  };
+}
+
+const VALID_LAYOUTS = new Set(['title', 'concept', 'example', 'quiz', 'summary']);
+
+function sanitizeSlideText(text: string | undefined, maxLen: number): string {
+  if (!text) return '';
+  return text
+    .replace(/<(?:svg|script|style|canvas|iframe)[\s\S]*?<\/(?:svg|script|style|canvas|iframe)>/gi, '')
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+const VALID_VISUAL_KINDS = new Set([
+  'coordinate_graph',
+  'geometry_2d',
+  'geometry_3d',
+  'number_line',
+  'flow_diagram',
+  'roadmap_stages',
+  'mind_map',
+]);
+
+const VALID_VISUAL_STYLES = new Set<SlideVisualStyle>([
+  'bento_cards',
+  'story_journey',
+  'step_solution',
+  'formula_spotlight',
+  'split_visual',
+  'quiz_arena',
+  'summary_pillars',
+]);
+
+function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const v = raw as Partial<SlideVisualSpec>;
+  if (!v.kind || !VALID_VISUAL_KINDS.has(v.kind)) return undefined;
+
+  const caption = sanitizeSlideText(v.caption, 120) || 'Hình minh họa Toán học';
+  const points = Array.isArray(v.points)
+    ? v.points
+        .filter((p) => p && typeof p.label === 'string' && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+        .slice(0, 12)
+        .map((p) => ({
+          label: sanitizeSlideText(p.label, 14),
+          x: Number(p.x),
+          y: Number(p.y),
+        }))
+    : undefined;
+
+  const segments = Array.isArray(v.segments)
+    ? v.segments
+        .filter((s) => s && typeof s.from === 'string' && typeof s.to === 'string')
+        .slice(0, 18)
+        .map((s) => ({
+          from: sanitizeSlideText(s.from, 14),
+          to: sanitizeSlideText(s.to, 14),
+          dashed: Boolean(s.dashed),
+          arrow: Boolean(s.arrow),
+          color: s.color ? sanitizeSlideText(s.color, 20) : undefined,
+          label: s.label ? sanitizeSlideText(s.label, 20) : undefined,
+        }))
+    : undefined;
+
+  const circles = Array.isArray(v.circles)
+    ? v.circles
+        .filter(
+          (c) =>
+            c &&
+            Number.isFinite(Number(c.cx)) &&
+            Number.isFinite(Number(c.cy)) &&
+            Number.isFinite(Number(c.r)) &&
+            Number(c.r) > 0
+        )
+        .slice(0, 4)
+        .map((c) => ({
+          cx: Number(c.cx),
+          cy: Number(c.cy),
+          r: Number(c.r),
+          dashed: Boolean(c.dashed),
+          label: c.label ? sanitizeSlideText(c.label, 24) : undefined,
+        }))
+    : undefined;
+
+  const curves = Array.isArray(v.curves)
+    ? v.curves
+        .filter((c) => c && typeof c.expr === 'string' && c.expr.trim().length > 0)
+        .slice(0, 3)
+        .map((c) => ({
+          expr: sanitizeSlideText(c.expr, 90),
+          label: c.label ? sanitizeSlideText(c.label, 36) : undefined,
+          color: c.color ? sanitizeSlideText(c.color, 20) : undefined,
+        }))
+    : undefined;
+
+  const marks = Array.isArray(v.marks)
+    ? v.marks.map((m) => sanitizeSlideText(String(m), 18)).filter(Boolean).slice(0, 6)
+    : undefined;
+  const signs = Array.isArray(v.signs)
+    ? v.signs.map((s) => sanitizeSlideText(String(s), 8)).filter(Boolean).slice(0, 7)
+    : undefined;
+  const steps = Array.isArray(v.steps)
+    ? v.steps.map((s) => sanitizeSlideText(String(s), 80)).filter(Boolean).slice(0, 5)
+    : undefined;
+
+  const xRange =
+    Array.isArray(v.xRange) &&
+    v.xRange.length >= 2 &&
+    Number.isFinite(Number(v.xRange[0])) &&
+    Number.isFinite(Number(v.xRange[1])) &&
+    Number(v.xRange[1]) > Number(v.xRange[0])
+      ? ([Number(v.xRange[0]), Number(v.xRange[1])] as [number, number])
+      : undefined;
+
+  const yRange =
+    Array.isArray(v.yRange) &&
+    v.yRange.length >= 2 &&
+    Number.isFinite(Number(v.yRange[0])) &&
+    Number.isFinite(Number(v.yRange[1])) &&
+    Number(v.yRange[1]) > Number(v.yRange[0])
+      ? ([Number(v.yRange[0]), Number(v.yRange[1])] as [number, number])
+      : undefined;
+
+  // Reject empty visual specs that have no drawable payload
+  const hasPayload = Boolean(
+    (curves && curves.length > 0) ||
+      (points && points.length > 0) ||
+      (circles && circles.length > 0) ||
+      (marks && marks.length > 0) ||
+      (steps && steps.length > 0)
+  );
+  if (!hasPayload) return undefined;
+
+  return {
+    kind: v.kind,
+    caption,
+    ...(xRange ? { xRange } : {}),
+    ...(yRange ? { yRange } : {}),
+    ...(curves && curves.length > 0 ? { curves } : {}),
+    ...(points && points.length > 0 ? { points } : {}),
+    ...(segments && segments.length > 0 ? { segments } : {}),
+    ...(circles && circles.length > 0 ? { circles } : {}),
+    ...(marks && marks.length > 0 ? { marks } : {}),
+    ...(signs && signs.length > 0 ? { signs } : {}),
+    ...(steps && steps.length > 0 ? { steps } : {}),
+  };
+}
+
+function normalizeSlideItem(raw: Partial<SlideItem>, fallbackNumber: number): SlideItem {
+  const layout = VALID_LAYOUTS.has(raw.layout || '')
+    ? (raw.layout as SlideItem['layout'])
+    : fallbackNumber === 1
+      ? 'title'
+      : 'concept';
+
+  const iq =
+    raw.interactiveQuestion &&
+    raw.interactiveQuestion.question &&
+    Array.isArray(raw.interactiveQuestion.options) &&
+    raw.interactiveQuestion.options.length >= 2
+      ? {
+          question: sanitizeSlideText(raw.interactiveQuestion.question, 600),
+          options: [
+            sanitizeSlideText(raw.interactiveQuestion.options[0], 260) || 'Đáp án A',
+            sanitizeSlideText(raw.interactiveQuestion.options[1], 260) || 'Đáp án B',
+            sanitizeSlideText(raw.interactiveQuestion.options[2], 260) || 'Đáp án C',
+            sanitizeSlideText(raw.interactiveQuestion.options[3], 260) || 'Đáp án D',
+          ],
+          correctIndex: Math.min(Math.max(Number(raw.interactiveQuestion.correctIndex ?? 0), 0), 3),
+          explanation:
+            sanitizeSlideText(raw.interactiveQuestion.explanation, 700) ||
+            'Đáp án chuẩn theo kiến thức bài học.',
+        }
+      : undefined;
+
+  const cleanBullets = Array.isArray(raw.bulletPoints)
+    ? raw.bulletPoints
+        .map((b) => sanitizeSlideText(String(b ?? ''), 400))
+        .filter(Boolean)
+        .slice(0, 6)
+    : [];
+
+  const cleanCards: SlideHighlightCard[] = Array.isArray(raw.highlightCards)
+    ? raw.highlightCards
+        .filter((c) => c && (typeof c.heading === 'string' || typeof c.body === 'string'))
+        .slice(0, 4)
+        .map((c) => ({
+          heading: sanitizeSlideText(String(c.heading ?? ''), 80) || 'Điểm nhấn',
+          body: sanitizeSlideText(String(c.body ?? ''), 220) || '',
+          ...(c.tag ? { tag: sanitizeSlideText(String(c.tag), 28) } : {}),
+        }))
+        .filter((c) => c.heading || c.body)
+    : [];
+
+  const cleanCallout = sanitizeSlideText(raw.callout, 220) || undefined;
+  const cleanFormula = sanitizeSlideText(raw.mathFormula, 280).replace(/^\$+|\$+$/g, '').trim();
+  const cleanSourceImageId = sanitizeSlideText(raw.sourceImageId, 80) || undefined;
+  const cleanImageCaption = sanitizeSlideText(raw.imageCaption, 140) || undefined;
+  const cleanVisualSpec = !cleanSourceImageId ? normalizeVisualSpec(raw.visualSpec) : undefined;
+
+  let visualStyle: SlideVisualStyle | undefined =
+    raw.visualStyle && VALID_VISUAL_STYLES.has(raw.visualStyle)
+      ? raw.visualStyle
+      : undefined;
+
+  if (!visualStyle && layout !== 'title') {
+    if (iq || layout === 'quiz') {
+      visualStyle = 'quiz_arena';
+    } else if (layout === 'summary') {
+      visualStyle = 'summary_pillars';
+    } else if (cleanVisualSpec?.kind === 'roadmap_stages') {
+      visualStyle = 'story_journey';
+    } else if (layout === 'example') {
+      visualStyle = cleanVisualSpec || cleanSourceImageId ? 'split_visual' : 'step_solution';
+    } else if (cleanVisualSpec || cleanSourceImageId) {
+      visualStyle = 'split_visual';
+    } else if (cleanFormula && cleanCards.length >= 2) {
+      visualStyle = 'formula_spotlight';
+    } else {
+      visualStyle = fallbackNumber % 3 === 0 && cleanFormula ? 'formula_spotlight' : 'bento_cards';
+    }
+  }
+
+  return {
+    slideNumber: fallbackNumber,
+    title: sanitizeSlideText(raw.title, 180) || `Slide ${fallbackNumber}`,
+    layout,
+    ...(visualStyle ? { visualStyle } : {}),
+    bulletPoints: cleanBullets.length > 0 ? cleanBullets : ['Nội dung trọng tâm của bài giảng'],
+    ...(cleanCards.length > 0 ? { highlightCards: cleanCards } : {}),
+    ...(cleanCallout ? { callout: cleanCallout } : {}),
+    mathFormula: cleanFormula || undefined,
+    interactiveQuestion: iq,
+    ...(cleanSourceImageId ? { sourceImageId: cleanSourceImageId } : {}),
+    ...(cleanImageCaption ? { imageCaption: cleanImageCaption } : {}),
+    ...(cleanVisualSpec ? { visualSpec: cleanVisualSpec } : {}),
+    speakerNotes:
+      sanitizeSlideText(raw.speakerNotes, 600) ||
+      'Giáo viên trình bày trọng tâm và đặt câu hỏi gợi mở tương tác cùng học sinh.',
+  };
+}
+
+const SLIDE_VISUAL_SPEC_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    kind: { type: Type.STRING },
+    caption: { type: Type.STRING },
+    xRange: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+    yRange: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+    curves: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          expr: { type: Type.STRING },
+          label: { type: Type.STRING },
+          color: { type: Type.STRING },
+        },
+        required: ['expr'],
+      },
+    },
+    points: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING },
+          x: { type: Type.NUMBER },
+          y: { type: Type.NUMBER },
+        },
+        required: ['label', 'x', 'y'],
+      },
+    },
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          from: { type: Type.STRING },
+          to: { type: Type.STRING },
+          dashed: { type: Type.BOOLEAN },
+          arrow: { type: Type.BOOLEAN },
+          color: { type: Type.STRING },
+          label: { type: Type.STRING },
+        },
+        required: ['from', 'to'],
+      },
+    },
+    circles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          cx: { type: Type.NUMBER },
+          cy: { type: Type.NUMBER },
+          r: { type: Type.NUMBER },
+          dashed: { type: Type.BOOLEAN },
+          label: { type: Type.STRING },
+        },
+        required: ['cx', 'cy', 'r'],
+      },
+    },
+    marks: { type: Type.ARRAY, items: { type: Type.STRING } },
+    signs: { type: Type.ARRAY, items: { type: Type.STRING } },
+    steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+  },
+  required: ['kind', 'caption'],
+};
+
+const SLIDE_ITEM_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    slideNumber: { type: Type.INTEGER },
+    title: { type: Type.STRING },
+    layout: { type: Type.STRING },
+    visualStyle: { type: Type.STRING },
+    bulletPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+    highlightCards: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          tag: { type: Type.STRING },
+          heading: { type: Type.STRING },
+          body: { type: Type.STRING },
+        },
+        required: ['heading', 'body'],
+      },
+    },
+    callout: { type: Type.STRING },
+    mathFormula: { type: Type.STRING },
+    sourceImageId: { type: Type.STRING },
+    imageCaption: { type: Type.STRING },
+    visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+    interactiveQuestion: {
+      type: Type.OBJECT,
+      properties: {
+        question: { type: Type.STRING },
+        options: { type: Type.ARRAY, items: { type: Type.STRING } },
+        correctIndex: { type: Type.INTEGER },
+        explanation: { type: Type.STRING },
+      },
+    },
+    speakerNotes: { type: Type.STRING },
+  },
+  required: ['slideNumber', 'title', 'layout', 'bulletPoints', 'speakerNotes'],
+};
+
+const SLIDE_JSON_CONCISENESS_RULES = `QUY TẮC THIẾT KẾ SLIDE SINH ĐỘNG, ĐA BỐ CỤC & CHỐNG TRỐNG TRẢI (BẮT BUỘC):
+- TUYỆT ĐỐI KHÔNG chèn mã HTML, SVG, CSS, JavaScript, Base64 hay ký tự ASCII vào bất kỳ trường nào.
+- TUYỆT ĐỐI KHÔNG tạo slide đơn điệu chỉ có 1 dòng chữ trơ trọi! MỌI slide (kể cả slide dẫn nhập/kịch bản/trò chơi) PHẢI giàu nội dung trực quan, đầy đặn trên màn chiếu 16:9:
+  1. "bulletPoints": luôn có 3–4 ý cô đọng, súc tích (mỗi ý 8–22 từ, rõ số liệu/công thức/ví dụ).
+  2. "highlightCards" (RẤT QUAN TRỌNG để biến slide thành infographic sinh động thay vì liệt kê gạch đầu dòng nhàm chán): tạo 2–4 thẻ trực quan (mỗi thẻ có "tag" ngắn như "Cửa ải 1" / "Bước 1" / "Tính chất 1" / "Lỗi cần tránh", "heading" ≤ 8 từ, "body" ≤ 22 từ) cho các slide khởi động, kịch bản hành trình, khái niệm, phương pháp giải, tổng kết!
+  3. "callout": 1 câu tương tác ngắn (≤ 22 từ) khơi gợi học sinh ngay dưới slide (VD: "Thử thách 30 giây: Em hãy tính nhanh...", "Mẹo nhớ vàng: ...", "Ứng dụng thực tế: ...").
+  4. "visualStyle": BẮT BUỘC thay đổi linh hoạt giữa các slide liền kề để học sinh hứng thú, chọn đúng 1 trong 7 phong cách:
+     * "story_journey": slide kịch bản/hành trình/nhiệm vụ nhiều chặng (kèm highlightCards 3–4 chặng và/hoặc visualSpec kind="roadmap_stages").
+     * "bento_cards": slide lý thuyết/tính chất/so sánh chia 3–4 thẻ infographic nổi bật (kèm highlightCards 3–4 thẻ).
+     * "formula_spotlight": slide công thức/định lý vàng nổi bật ở trung tâm kèm 2–3 thẻ ứng dụng/lưu ý (bắt buộc có mathFormula + highlightCards).
+     * "step_solution": slide ví dụ giải mẫu chia Đề bài + 3–4 bước giải rõ ràng (highlightCards gồm các bước giải + callout đáp số/lưu ý).
+     * "split_visual": slide chia đôi trực quan (trái là kiến thức/công thức, phải là đồ thị/hình học/ảnh thật qua visualSpec hoặc sourceImageId).
+     * "quiz_arena": slide sân khấu câu hỏi tương tác / trò chơi củng cố (bắt buộc có interactiveQuestion 4 phương án A/B/C/D).
+     * "summary_pillars": slide tổng kết 3 trụ cột kiến thức + nhiệm vụ về nhà (kèm 3 highlightCards + callout bài tập tự học).
+- HÌNH VẼ MINH HỌA TRỰC QUAN ("sourceImageId" hoặc "visualSpec"):
+  + Nếu có danh sách ảnh trích xuất từ tệp cũ (sourceImageId), ưu tiên gán đúng "sourceImageId" + "imageCaption" (≤ 12 từ).
+  + Với các slide "concept", "example", "summary" CHƯA có sourceImageId, tạo "visualSpec" gọn nhẹ:
+    * Đồ thị / tọa độ Oxy: kind="coordinate_graph", xRange:[-4,4], yRange:[-3,5], curves:[{expr:"x^2-2*x-1", label:"y = x^2 - 2x - 1"}], points:[{label:"I(1;-2)",x:1,y:-2}].
+    * Hình học phẳng / Vector / Phép biến hình: kind="geometry_2d", points:[...], segments:[...], circles:[...].
+    * Hình học không gian: kind="geometry_3d", points:[...], segments:[...].
+    * Xét dấu / Bất phương trình: kind="number_line", marks:["-1","2"], signs:["+","-","+"].
+    * Sơ đồ hành trình / Kịch bản trò chơi / Lộ trình bài học: kind="roadmap_stages", steps:["Cửa ải 1: ...","Cửa ải 2: ...","Cửa ải 3: ...","Cửa ải 4: ..."].
+    * Sơ đồ tư duy hệ thống kiến thức: kind="mind_map", steps:["Nhánh 1","Nhánh 2","Nhánh 3","Nhánh 4"].
+    * Quy trình giải toán: kind="flow_diagram", steps:["Bước 1: ...","Bước 2: ...","Bước 3: ..."].
+  + Không đặt visualSpec lên slide layout="quiz" (vì sân khấu đã dành toàn bộ cho 4 ô đáp án trò chơi A/B/C/D).
+- TRÒ CHƠI CỦNG CỐ CUỐI BÀI (nếu giáo viên yêu cầu): thiết kế 2–4 slide có layout="quiz", visualStyle="quiz_arena", tiêu đề hấp dẫn, interactiveQuestion đủ 4 lựa chọn A/B/C/D, correctIndex (0..3) và explanation ngắn gọn.
+- Giới hạn an toàn: title ≤ 14 từ; mathFormula ≤ 120 ký tự (không kèm dấu $); speakerNotes ≤ 40 từ; explanation ≤ 45 từ.`;
+
+function sampleReferenceText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const partSize = Math.floor(maxChars / 3);
+  const head = trimmed.slice(0, partSize);
+  const midStart = Math.max(partSize, Math.floor((trimmed.length - partSize) / 2));
+  const mid = trimmed.slice(midStart, midStart + partSize);
+  const tail = trimmed.slice(-partSize);
+  return `${head}\n\n[... phần giữa tài liệu ...]\n\n${mid}\n\n[... phần cuối tài liệu ...]\n\n${tail}`;
+}
+
+function sliceReferenceForChunk(
+  text: string | undefined,
+  chunkIndex: number,
+  totalChunks: number,
+  maxChars = 5500
+): string {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= maxChars) return trimmed;
+  const ratio = totalChunks > 1 ? chunkIndex / (totalChunks - 1) : 0;
+  const maxStart = Math.max(0, trimmed.length - maxChars);
+  const start = Math.floor(ratio * maxStart);
+  return trimmed.slice(start, start + maxChars);
+}
+
+/**
+ * Guarantees that real images extracted from an uploaded PPTX/DOCX are preserved
+ * across concept/example slides even if the model omitted some sourceImageIds.
+ */
+export function ensureExtractedImagesPlaced(
+  slides: SlideItem[],
+  availableImages?: Array<{ id: string; hint: string; slideHint?: number }>
+): SlideItem[] {
+  if (!availableImages || availableImages.length === 0) return slides;
+
+  const validIds = new Set(availableImages.map((img) => img.id));
+  const usedIds = new Set<string>();
+
+  // Clean up any hallucinated sourceImageId not in availableImages
+  const cleaned = slides.map((s) => {
+    if (s.sourceImageId && validIds.has(s.sourceImageId) && !usedIds.has(s.sourceImageId)) {
+      usedIds.add(s.sourceImageId);
+      const matched = availableImages.find((img) => img.id === s.sourceImageId);
+      return {
+        ...s,
+        imageCaption: s.imageCaption || matched?.hint,
+        visualSpec: undefined,
+      };
+    }
+    if (s.sourceImageId && !validIds.has(s.sourceImageId)) {
+      return { ...s, sourceImageId: undefined };
+    }
+    return s;
+  });
+
+  const unplaced = availableImages.filter((img) => !usedIds.has(img.id));
+  if (unplaced.length === 0) return cleaned;
+
+  // Candidate slides that can host real figures from the uploaded file
+  const candidateIndexes = cleaned
+    .map((s, idx) => ({ s, idx }))
+    .filter(({ s }) => !s.sourceImageId && !s.interactiveQuestion && (s.layout === 'concept' || s.layout === 'example'))
+    .map(({ idx }) => idx);
+
+  if (candidateIndexes.length === 0) return cleaned;
+
+  const result = [...cleaned];
+  const step = Math.max(1, Math.floor(candidateIndexes.length / unplaced.length));
+  let cursor = 0;
+
+  for (const img of unplaced) {
+    if (cursor >= candidateIndexes.length) break;
+    const targetIdx = candidateIndexes[cursor];
+    result[targetIdx] = {
+      ...result[targetIdx],
+      sourceImageId: img.id,
+      imageCaption: img.hint,
+      visualSpec: undefined,
+    };
+    cursor += step;
+  }
+
+  return result;
+}
+
+export interface SlideOutlineItem {
+  slideNumber: number;
+  layout: SlideItem['layout'];
+  title: string;
+  keyFocus: string;
+}
+
+export interface SlideOutlineResult {
+  topic: string;
+  grade: GradeLevel;
+  subtitle: string;
+  optimizationSummary?: string;
+  referencedSources?: string[];
+  pdfDigest?: string;
+  outline: SlideOutlineItem[];
+}
+
+function buildAvailableImagesBlock(
+  availableImages?: Array<{ id: string; hint: string; slideHint?: number }>
+): string {
+  if (!availableImages || availableImages.length === 0) return '';
+  return `\nDANH SÁCH HÌNH ẢNH MINH HỌA THẬT TRÍCH XUẤT TỪ TỆP GIÁO VIÊN TẢI LÊN (hãy gán đúng "sourceImageId" cho các slide phù hợp để giữ nguyên hình minh họa đẹp):
+${availableImages.map((img) => `- id="${img.id}": ${img.hint}`).join('\n')}`;
+}
+
+export async function generateSlideOutlineAI(params: {
+  topic: string;
+  grade: GradeLevel;
+  slideCount: number;
+  extraNotes?: string;
+  referenceText?: string;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceNames?: string[];
+  availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
+  optimizeMode?: boolean;
+}): Promise<SlideOutlineResult> {
+  const ai = getClient();
+  const count = Math.min(Math.max(Math.round(params.slideCount || 8), 4), 50);
+
+  const hasBinaryFiles = Boolean(params.referenceFiles && params.referenceFiles.length > 0);
+  const hasReferences = Boolean((params.referenceText && params.referenceText.trim()) || hasBinaryFiles);
+  const availableImagesBlock = buildAvailableImagesBlock(params.availableImages);
+
+  const referenceBlock = hasReferences
+    ? `
+NGUỒN TÀI LIỆU / SLIDE PPTX CŨ GIÁO VIÊN TẢI LÊN (${(params.referenceNames || []).join(', ')}):
+- ${
+        params.optimizeMode !== false
+          ? 'PHÂN TÍCH KỸ cấu trúc, kiến thức, định nghĩa, ví dụ và bài tập trong tài liệu/PPTX cũ. Tái thiết kế thành bố cục hiện đại, cô đọng ý (không nhồi chữ), giữ/bổ sung hình vẽ minh họa trực quan, làm nổi bật công thức trọng tâm và thêm câu hỏi trắc nghiệm tương tác tại lớp.'
+          : 'Bám sát chính xác kiến thức, ký hiệu và ví dụ từ tài liệu đính kèm.'
+      }
+${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(params.referenceText, 14000)}` : ''}`
+    : '';
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  if (hasBinaryFiles && params.referenceFiles) {
+    for (const file of params.referenceFiles) {
+      parts.push({
+        text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để lập dàn ý bài giảng chuẩn xác:`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: file.mimeType,
+          data: file.dataBase64,
+        },
+      });
+    }
+  }
+
+  const outlinePrompt = `Lập dàn ý ngắn gọn cho bộ bài giảng tương tác Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm ĐÚNG ${count} slide (từ slide 1 đến slide ${count}).
+${params.extraNotes?.trim() ? `Yêu cầu sư phạm thêm (BẮT BUỘC phân bổ vào các slide phù hợp, đặc biệt nếu có yêu cầu trò chơi cuối bài hoặc hình vẽ minh họa): ${params.extraNotes.trim()}` : ''}
+${referenceBlock}${availableImagesBlock}
+
+Phân bổ sư phạm hợp lý cho ${count} slide:
+- Slide 1: layout = "title" (Trang bìa & Mục tiêu bài học)
+- Khoảng 25% slide là khởi động & hình thành khái niệm/định lý/hình vẽ minh họa ("concept")
+- Khoảng 35% slide là ví dụ minh họa phân dạng từ cơ bản đến nâng cao ("example")
+- Khoảng 25–30% slide là câu hỏi trắc nghiệm tương tác / trò chơi củng cố cuối bài ("quiz")
+- Slide ${count}: layout = "summary" (Tổng kết trọng tâm & Tự học)
+
+YÊU CẦU NGẮN GỌN:
+- Mỗi mục outline có title ≤ 14 từ và keyFocus ≤ 24 từ (mô tả cụ thể định lý/dạng toán/ví dụ trọng tâm của slide, tuyệt đối không viết đoạn dài hay mã HTML/SVG).
+${hasBinaryFiles ? '- Trường pdfDigest: tóm tắt ngắn gọn (≤ 1200 ký tự) các công thức, định lý, ví dụ và bài tập cốt lõi đọc được từ tệp PDF/ảnh đính kèm để dùng khi biên soạn chi tiết từng slide.' : ''}
+- Trả về JSON gồm subtitle (≤ 18 từ), optimizationSummary (1–2 câu nếu có tài liệu đính kèm),${hasBinaryFiles ? ' pdfDigest,' : ''} và mảng outline có ĐÚNG ${count} phần tử đánh số slideNumber từ 1 đến ${count}.`;
+
+  parts.push({ text: outlinePrompt });
+
+  const outlineJson = await generateJsonResilient<{
+    subtitle?: string;
+    optimizationSummary?: string;
+    pdfDigest?: string;
+    outline?: Array<{ slideNumber: number; layout: string; title: string; keyFocus: string }>;
+  }>(
+    ai,
+    {
+      contents: { parts },
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Thiết kế khung kịch bản tổng thể cô đọng cho bộ bài giảng PowerPoint (.pptx) từ 4 đến 50 slide mạch lạc, có nhịp tương tác 2 chiều đều đặn và không trùng lặp nội dung. Trả về JSON thuần ngắn gọn đúng schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            subtitle: { type: Type.STRING },
+            optimizationSummary: { type: Type.STRING },
+            pdfDigest: { type: Type.STRING },
+            outline: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  slideNumber: { type: Type.INTEGER },
+                  layout: { type: Type.STRING },
+                  title: { type: Type.STRING },
+                  keyFocus: { type: Type.STRING },
+                },
+                required: ['slideNumber', 'layout', 'title', 'keyFocus'],
+              },
+            },
+          },
+          required: ['subtitle', 'outline'],
+        },
+      },
+    },
+    {
+      fallback: {},
+      maxFieldLen: 3000,
+      salvageObjectArrayKey: 'outline',
+    }
+  );
+
+  const rawOutline = (outlineJson.outline || []).slice(0, count);
+  while (rawOutline.length < count) {
+    const n = rawOutline.length + 1;
+    rawOutline.push({
+      slideNumber: n,
+      layout: n === count ? 'summary' : n % 4 === 0 ? 'quiz' : n % 2 === 0 ? 'example' : 'concept',
+      title: n === count ? 'Tổng kết & Hướng dẫn tự học' : `${params.topic} — Phần ${n}`,
+      keyFocus: 'Củng cố kiến thức và bài tập luyện tập trọng tâm.',
+    });
+  }
+
+  const normalizedOutline: SlideOutlineItem[] = rawOutline.map((item, idx) => ({
+    slideNumber: idx + 1,
+    title: sanitizeSlideText(item.title, 150) || `${params.topic} — Slide ${idx + 1}`,
+    keyFocus: sanitizeSlideText(item.keyFocus, 260) || 'Kiến thức trọng tâm của bài học.',
+    layout: (
+      idx === 0
+        ? 'title'
+        : idx === count - 1
+          ? 'summary'
+          : VALID_LAYOUTS.has(item.layout)
+            ? item.layout
+            : 'concept'
+    ) as SlideItem['layout'],
+  }));
+
+  return {
+    topic: params.topic,
+    grade: params.grade,
+    subtitle:
+      sanitizeSlideText(outlineJson.subtitle, 160) ||
+      `Bài giảng Toán ${params.grade} (${count} slide) — THPT Bình Long`,
+    optimizationSummary: sanitizeSlideText(outlineJson.optimizationSummary, 400) || undefined,
+    referencedSources: params.referenceNames?.length ? params.referenceNames : undefined,
+    pdfDigest: sanitizeSlideText(outlineJson.pdfDigest, 2200) || undefined,
+    outline: normalizedOutline,
+  };
+}
+
+export async function generateSlideChunkAI(params: {
+  topic: string;
+  grade: GradeLevel;
+  totalSlides: number;
+  chunk: SlideOutlineItem[];
+  extraNotes?: string;
+  referenceSlice?: string;
+  availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
+}): Promise<SlideItem[]> {
+  const ai = getClient();
+  const safeChunk = (params.chunk || []).slice(0, 6);
+  if (safeChunk.length === 0) return [];
+
+  const availableImagesBlock = buildAvailableImagesBlock(params.availableImages);
+  const extraNotesBlock = params.extraNotes?.trim()
+    ? `\nYêu cầu thiết kế đặc biệt từ giáo viên (lồng ghép ngắn gọn đúng vào các slide liên quan trong nhóm này): ${params.extraNotes.trim().slice(0, 600)}`
+    : '';
+
+  const buildFallbackSlides = (subChunk: SlideOutlineItem[]): SlideItem[] =>
+    subChunk.map((spec) =>
+      normalizeSlideItem(
+        {
+          slideNumber: spec.slideNumber,
+          title: spec.title,
+          layout: spec.layout,
+          visualStyle:
+            spec.layout === 'summary'
+              ? 'summary_pillars'
+              : spec.layout === 'example'
+                ? 'step_solution'
+                : 'bento_cards',
+          bulletPoints: [
+            spec.keyFocus,
+            `Mục tiêu trọng tâm: Nắm vững bản chất và áp dụng chính xác vào bài toán ${params.topic}.`,
+            'Thảo luận nhóm 2 phút: So sánh cách làm nhanh và phát hiện các lỗi sai thường gặp.',
+          ],
+          highlightCards: [
+            { tag: 'Trọng tâm', heading: 'Kiến thức cốt lõi', body: spec.keyFocus },
+            {
+              tag: 'Phương pháp',
+              heading: 'Tư duy giải nhanh',
+              body: `Xác định đúng giả thiết, chọn công thức phù hợp trong chuyên đề ${params.topic}.`,
+            },
+            {
+              tag: 'Tương tác',
+              heading: 'Thử thách tại lớp',
+              body: 'Học sinh nêu ví dụ tương tự và kiểm chứng kết quả cùng cả lớp.',
+            },
+          ],
+          callout: `Câu hỏi nhanh: Em hãy chỉ ra bước quan trọng nhất trong nội dung "${spec.title}"?`,
+          speakerNotes: 'Giáo viên dẫn dắt trực quan, đặt câu hỏi gợi mở và gọi 2 học sinh tương tác.',
+        },
+        spec.slideNumber
+      )
+    );
+
+  const isSparseSlide = (s: SlideItem): boolean =>
+    s.layout !== 'title' &&
+    !s.interactiveQuestion &&
+    s.bulletPoints.length < 2 &&
+    (!s.highlightCards || s.highlightCards.length < 2);
+
+  const runSubChunk = async (subChunk: SlideOutlineItem[], includeRef: boolean): Promise<SlideItem[]> => {
+    const startNum = subChunk[0].slideNumber;
+    const endNum = subChunk[subChunk.length - 1].slideNumber;
+    const refExcerpt =
+      includeRef && params.referenceSlice?.trim()
+        ? `\nTrích đoạn tài liệu/PPTX tham khảo liên quan:\n${params.referenceSlice.trim().slice(0, 4800)}`
+        : '';
+
+    const chunkPrompt = `Soạn nội dung CHI TIẾT, SINH ĐỘNG, ĐA BỐ CỤC (tuyệt đối KHÔNG đơn điệu hay chỉ có 1 gạch đầu dòng!) cho các slide từ ${startNum} đến ${endNum} (thuộc bộ ${params.totalSlides} slide Toán lớp ${params.grade}, chủ đề "${params.topic}").${extraNotesBlock}${refExcerpt}${availableImagesBlock}
+
+DANH SÁCH SLIDE CẦN SOẠN TRONG NHÓM NÀY:
+${subChunk.map((c) => `- Slide ${c.slideNumber} [${c.layout}]: "${c.title}" — Trọng tâm: ${c.keyFocus}`).join('\n')}
+
+Quy tắc bắt buộc:
+- Trả về ĐÚNG ${subChunk.length} slide theo đúng thứ tự slideNumber từ ${startNum} đến ${endNum}.
+- Mỗi slide phải có 3–4 bulletPoints giàu thông tin, kèm 2–4 highlightCards (hoặc visualSpec sinh động) và 1 callout tương tác kích thích hứng thú học sinh!
+- Luân phiên visualStyle khác nhau giữa các slide ("story_journey", "bento_cards", "formula_spotlight", "step_solution", "split_visual", "quiz_arena", "summary_pillars").
+- Công thức toán trong bulletPoints, highlightCards, callout và interactiveQuestion đặt trong $...$; trường mathFormula ghi biểu thức LaTeX thuần nổi bật (không kèm dấu $).
+- Nếu layout = "quiz" (hoặc slide trò chơi / kiểm tra nhanh), BẮT BUỘC đặt visualStyle="quiz_arena" và có interactiveQuestion đủ 4 lựa chọn A/B/C/D, correctIndex (0..3) và explanation ngắn gọn.
+
+${SLIDE_JSON_CONCISENESS_RULES}`;
+
+    const arr = await generateJsonResilient<Array<Partial<SlideItem>>>(
+      ai,
+      {
+        contents: chunkPrompt,
+        config: {
+          systemInstruction: buildMasterSystemInstruction(
+            `Thiết kế từng nhóm slide bài giảng PowerPoint (.pptx) đẳng cấp như Canva/Keynote: bố cục đa dạng, thẻ infographic sinh động (highlightCards), hình minh họa Toán học & bản đồ hành trình (visualSpec), câu hỏi tương tác 2 chiều giàu cảm hứng cho học sinh THPT, chuẩn GDPT 2018 và chính xác 100% LaTeX. Trả về JSON array thuần đúng schema.`,
+            'teacher',
+            { compactForJson: true }
+          ),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: SLIDE_ITEM_SCHEMA,
+          },
+        },
+      },
+      {
+        fallback: [],
+        maxFieldLen: 5000,
+        salvageArray: true,
+      }
+    );
+
+    const normalized = subChunk.map((spec, idx) => {
+      const candidate = arr.find((x) => Number(x?.slideNumber) === spec.slideNumber) || arr[idx];
+      if (!candidate) {
+        return buildFallbackSlides([spec])[0];
+      }
+      return normalizeSlideItem(candidate, spec.slideNumber);
+    });
+
+    return normalized;
+  };
+
+  let slides: SlideItem[];
+  try {
+    slides = await runSubChunk(safeChunk, true);
+  } catch {
+    if (safeChunk.length > 2) {
+      const mid = Math.ceil(safeChunk.length / 2);
+      const firstHalf = await runSubChunk(safeChunk.slice(0, mid), false).catch(() =>
+        buildFallbackSlides(safeChunk.slice(0, mid))
+      );
+      const secondHalf = await runSubChunk(safeChunk.slice(mid), false).catch(() =>
+        buildFallbackSlides(safeChunk.slice(mid))
+      );
+      slides = [...firstHalf, ...secondHalf];
+    } else {
+      slides = await runSubChunk(safeChunk, false).catch(() => buildFallbackSlides(safeChunk));
+    }
+  }
+
+  // Anti-sparse quality guard: if any slide came back thin (<2 bullets & no cards), auto-enrich once!
+  const sparseIndexes = slides
+    .map((s, idx) => ({ s, idx }))
+    .filter(({ s }) => isSparseSlide(s));
+
+  if (sparseIndexes.length > 0 && sparseIndexes.length <= 2) {
+    await Promise.all(
+      sparseIndexes.map(async ({ s, idx }) => {
+        try {
+          const enriched = await enrichSingleSlideAI({
+            slide: s,
+            topic: params.topic,
+            grade: params.grade,
+            extraNotes: params.extraNotes,
+            goal: 'auto',
+          });
+          slides[idx] = enriched;
+        } catch {
+          // keep fallback enriched slide
+        }
+      })
+    );
+  }
+
+  return slides;
+}
+
+export async function enrichSingleSlideAI(params: {
+  slide: SlideItem;
+  topic: string;
+  grade: GradeLevel;
+  extraNotes?: string;
+  goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example';
+}): Promise<SlideItem> {
+  const ai = getClient();
+  const goalInstructions: Record<NonNullable<typeof params.goal>, string> = {
+    auto: 'Làm giàu toàn diện: biến slide hiện tại thành một slide infographic cực kỳ lôi cuốn gồm 3–4 thẻ highlightCards rõ nét, 3–4 bulletPoints súc tích, 1 callout tương tác, công thức toán nổi bật (nếu phù hợp) và 1 hình minh họa visualSpec (roadmap_stages / mind_map / coordinate_graph / geometry_2d / flow_diagram) phù hợp nhất.',
+    more_visual:
+      'Ưu tiên tối đa tính trực quan: bổ sung hình minh họa visualSpec thật đẹp (đồ thị, hình học, sơ đồ tư duy mind_map hoặc bản đồ hành trình roadmap_stages) + 3 thẻ highlightCards cô đọng.',
+    gamify:
+      'Biến slide này thành hoạt động trò chơi / thử thách tương tác hấp dẫn học sinh (nếu là slide kịch bản thì thiết kế visualStyle="story_journey" với 4 cửa ải/chặng + roadmap_stages; nếu là câu hỏi thì thiết kế visualStyle="quiz_arena" với interactiveQuestion 4 đáp án A/B/C/D kịch tính).',
+    add_example:
+      'Chuyển thành slide ví dụ minh họa giải từng bước trực quan (visualStyle="step_solution"): nêu rõ Đề bài, 3–4 thẻ highlightCards tương ứng từng bước giải ngắn gọn, công thức chốt mathFormula và callout lưu ý tránh sai lầm.',
+  };
+
+  const goalText = goalInstructions[params.goal || 'auto'];
+  const prompt = `NÂNG CẤP CHẤT LƯỢNG TỐI ĐA CHO 1 SLIDE BÀI GIẢNG TOÁN LỚP ${params.grade} — CHỦ ĐỀ "${params.topic}":
+
+SLIDE HIỆN TẠI (đang quá đơn điệu/ít nội dung, cần lột xác sinh động):
+- Số slide: ${params.slide.slideNumber}
+- Tiêu đề: "${params.slide.title}"
+- Loại layout: "${params.slide.layout}"
+- Nội dung hiện có: ${JSON.stringify(params.slide.bulletPoints)}
+${params.slide.mathFormula ? `- Công thức hiện có: ${params.slide.mathFormula}` : ''}
+${params.extraNotes?.trim() ? `- Bối cảnh/yêu cầu giáo viên: ${params.extraNotes.trim().slice(0, 400)}` : ''}
+
+MỤC TIÊU NÂNG CẤP:
+${goalText}
+
+${SLIDE_JSON_CONCISENESS_RULES}
+
+Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber = ${params.slide.slideNumber}).`;
+
+  const upgraded = await generateJsonResilient<Partial<SlideItem>>(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Chuyên gia thiết kế bài giảng PowerPoint THPT đạt giải Nhất giáo viên dạy giỏi cấp Quốc gia. Lột xác 1 slide đơn điệu thành slide tương tác trực quan, sinh động, lôi cuốn học sinh với thẻ infographic (highlightCards), sơ đồ/đồ thị (visualSpec), câu hỏi kích thích tư duy (callout) và công thức LaTeX chuẩn 100%. Trả về JSON đúng schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: SLIDE_ITEM_SCHEMA,
+      },
+    },
+    { fallback: params.slide, maxFieldLen: 5000 }
+  );
+
+  const normalized = normalizeSlideItem(
+    {
+      ...upgraded,
+      slideNumber: params.slide.slideNumber,
+    },
+    params.slide.slideNumber
+  );
+
+  // Preserve custom uploaded image if teacher had one and didn't switch to quiz
+  if (params.slide.imageDataUrl && !normalized.interactiveQuestion && !normalized.visualSpec) {
+    normalized.imageDataUrl = params.slide.imageDataUrl;
+    normalized.imageCaption = params.slide.imageCaption;
+  }
+
+  return normalized;
+}
+
+export async function generateInteractiveSlidesAI(params: {
+  topic: string;
+  grade: GradeLevel;
+  slideCount: number;
+  extraNotes?: string;
+  referenceText?: string;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceNames?: string[];
+  availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
+  optimizeMode?: boolean;
+}): Promise<SlideDeckData> {
+  const ai = getClient();
+  const count = Math.min(Math.max(Math.round(params.slideCount || 8), 4), 50);
+
+  const hasReferences = Boolean(
+    (params.referenceText && params.referenceText.trim()) ||
+      (params.referenceFiles && params.referenceFiles.length > 0)
+  );
+  const availableImagesBlock = buildAvailableImagesBlock(params.availableImages);
+
+  const buildReferenceBlock = (maxChars: number) =>
+    hasReferences
+      ? `
+NGUỒN TÀI LIỆU / SLIDE PPTX CŨ GIÁO VIÊN TẢI LÊN (${(params.referenceNames || []).join(', ')}):
+- ${
+          params.optimizeMode !== false
+            ? 'PHÂN TÍCH KỸ cấu trúc, kiến thức, định nghĩa, ví dụ và bài tập trong tài liệu/PPTX cũ. Tái thiết kế thành bố cục hiện đại, cô đọng ý (không nhồi chữ), giữ/bổ sung hình vẽ minh họa trực quan, làm nổi bật công thức trọng tâm và thêm câu hỏi trắc nghiệm tương tác tại lớp.'
+            : 'Bám sát chính xác kiến thức, ký hiệu và ví dụ từ tài liệu đính kèm.'
+        }
+${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(params.referenceText, maxChars)}` : ''}`
+      : '';
+
+  // Single-pass generation for compact decks (<= 6 slides)
+  if (count <= 6) {
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    if (params.referenceFiles && params.referenceFiles.length > 0) {
+      for (const file of params.referenceFiles) {
+        parts.push({
+          text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để thiết kế slide chuẩn xác:`,
+        });
+        parts.push({
+          inlineData: {
+            mimeType: file.mimeType,
+            data: file.dataBase64,
+          },
+        });
+      }
+    }
+
+    const prompt = `Thiết kế bộ slide bài giảng tương tác môn Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm đúng ${count} slide.
+${params.extraNotes?.trim() ? `Yêu cầu sư phạm thêm: ${params.extraNotes.trim()}` : ''}
+${buildReferenceBlock(12000)}${availableImagesBlock}
+
+Yêu cầu cấu trúc:
+- Slide 1: layout = "title" (giới thiệu bài học, mục tiêu ngắn gọn).
+- Xen kẽ hợp lý các slide lý thuyết ("concept"), ví dụ ("example"), câu hỏi tương tác/trò chơi ("quiz" có interactiveQuestion đủ 4 đáp án A/B/C/D và giải thích), và Slide ${count} là tổng kết & dặn dò ("summary").
+- Đặt công thức toán trong bulletPoints và interactiveQuestion trong cặp $...$.
+- Nếu có tài liệu/PPTX cũ tải lên, tóm tắt ngắn (1–2 câu) điểm tối ưu hóa trong trường optimizationSummary.
+
+${SLIDE_JSON_CONCISENESS_RULES}`;
+
+    parts.push({ text: prompt });
+
+    const parsed = await generateJsonResilient<SlideDeckData>(
+      ai,
+      {
+        contents: { parts },
+        config: {
+          systemInstruction: buildMasterSystemInstruction(
+            `Thiết kế bộ bài giảng PowerPoint (.pptx) trực quan, cô đọng, có hình vẽ minh họa Toán học chuẩn xác (qua sourceImageId hoặc visualSpec) và tương tác 2 chiều với học sinh. Công thức toán chuẩn 100% LaTeX. Luôn trả về JSON thuần gọn nhẹ đúng schema.`,
+            'teacher',
+            { compactForJson: true }
+          ),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              topic: { type: Type.STRING },
+              grade: { type: Type.STRING },
+              subtitle: { type: Type.STRING },
+              optimizationSummary: { type: Type.STRING },
+              slides: {
+                type: Type.ARRAY,
+                items: SLIDE_ITEM_SCHEMA,
+              },
+            },
+            required: ['topic', 'grade', 'subtitle', 'slides'],
+          },
+        },
+      },
+      {
+        fallback: {} as SlideDeckData,
+        maxFieldLen: 4000,
+        salvageObjectArrayKey: 'slides',
+      }
+    );
+
+    const normalizedSlides = ensureExtractedImagesPlaced(
+      (parsed.slides || []).map((s, idx) => normalizeSlideItem(s, idx + 1)),
+      params.availableImages
+    );
+    return {
+      topic: parsed.topic || params.topic,
+      grade: params.grade,
+      subtitle: parsed.subtitle || `Bài giảng Toán ${params.grade} — THPT Bình Long`,
+      optimizationSummary: parsed.optimizationSummary || undefined,
+      referencedSources: params.referenceNames?.length ? params.referenceNames : undefined,
+      slides: normalizedSlides,
+    };
+  }
+
+  // Multi-batch generation for medium & large decks (7 to 50 slides)
+  const outlineData = await generateSlideOutlineAI(params);
+  const CHUNK_SIZE = 4;
+  const chunks: SlideOutlineItem[][] = [];
+  for (let i = 0; i < outlineData.outline.length; i += CHUNK_SIZE) {
+    chunks.push(outlineData.outline.slice(i, i + CHUNK_SIZE));
+  }
+
+  const combinedRef = [outlineData.pdfDigest, params.referenceText]
+    .filter((s) => Boolean(s && s.trim()))
+    .join('\n\n');
+
+  const chunkSlidesArrays = await mapWithConcurrency(chunks, 2, async (chunk, chunkIdx) => {
+    const refSlice = sliceReferenceForChunk(combinedRef, chunkIdx, chunks.length, 4800);
+    return generateSlideChunkAI({
+      topic: params.topic,
+      grade: params.grade,
+      totalSlides: count,
+      chunk,
+      extraNotes: params.extraNotes,
+      referenceSlice: refSlice,
+      availableImages: params.availableImages,
+    });
+  });
+
+  const allSlides = ensureExtractedImagesPlaced(
+    chunkSlidesArrays.flat().map((s, idx) => ({
+      ...s,
+      slideNumber: idx + 1,
+    })),
+    params.availableImages
+  );
+
+  return {
+    topic: params.topic,
+    grade: params.grade,
+    subtitle: outlineData.subtitle,
+    optimizationSummary: outlineData.optimizationSummary,
+    referencedSources: outlineData.referencedSources,
+    slides: allSlides,
+  };
+}
+
+export function getDefaultPointsForQuestionType(qType: QuestionType): number {
+  switch (qType) {
+    case 'mcq':
+      return 0.25;
+    case 'true_false':
+      return 1.0;
+    case 'short_answer':
+      return 0.5;
+    case 'essay':
+      return 1.5;
+  }
+}
+
+export async function generateQuestionsAI(params: {
+  grade: GradeLevel;
+  chapter: string;
+  topic: string;
+  specification?: string;
+  difficulty: DifficultyLevel;
+  count: number;
+  questionType?: QuestionType;
+  pointsPerQuestion?: number;
+  subItems?: MatrixSubItem[];
+  includeVisuals?: boolean;
+}): Promise<
+  Array<{
+    grade: GradeLevel;
+    chapter: string;
+    topic: string;
+    difficulty: DifficultyLevel;
+    questionType: QuestionType;
+    content: string;
+    options: [string, string, string, string];
+    correctIndex: number;
+    trueFalseItems?: [
+      TrueFalseStatement,
+      TrueFalseStatement,
+      TrueFalseStatement,
+      TrueFalseStatement,
+    ];
+    shortAnswer?: string;
+    points: number;
+    explanation: string;
+    solutionVisualSpec?: SlideVisualSpec;
+  }>
+> {
+  const ai = getClient();
+  const targetCount = Math.min(Math.max(Math.round(params.count || 3), 1), 20);
+  const questionType: QuestionType = params.questionType || 'mcq';
+  const includeVisuals = params.includeVisuals !== false;
+  const points =
+    typeof params.pointsPerQuestion === 'number' && params.pointsPerQuestion > 0
+      ? Number(params.pointsPerQuestion.toFixed(2))
+      : getDefaultPointsForQuestionType(questionType);
+  const specText = params.specification?.trim();
+  const specClause = specText
+    ? `\nYÊU CẦU CẦN ĐẠT / ĐẶC TẢ BẮT BUỘC (phải bám sát 100%): "${specText}"`
+    : '';
+  const chapterLabel = (params.chapter || params.topic || 'Tổng hợp').trim();
+  const topicLabel = (params.topic || params.chapter || 'Tổng hợp').trim();
+
+  const visualGuidelineForEssay = includeVisuals
+    ? `
+- "solutionVisualSpec" (QUAN TRỌNG — HÌNH VẼ MINH HỌA TRONG ĐÁP ÁN TỰ LUẬN):
+  + BẮT BUỘC tạo "solutionVisualSpec" chuẩn xác nếu bài toán thuộc Hình học không gian (hình chóp S.ABCD, S.ABC, lăng trụ, góc, khoảng cách), Hình học phẳng / Tọa độ Oxy / Oxyz (tam giác, đường tròn, elip, parabol, vectơ, tiếp tuyến), Khảo sát đồ thị hàm số / Tích phân diện tích, hoặc Bất phương trình / Xét dấu đạo hàm (trục xét dấu).
+  + Chọn "kind" phù hợp nhất:
+    * "geometry_3d": dùng tọa độ 2D chiếu phối cảnh đẹp (x trong [0..10], y trong [0..8]), đánh nhãn rõ đỉnh S, A, B, C, D, H, M..., nét khuất dùng dashed:true, đường cao/khoảng cách tô màu nổi bật (color:"#DC2626" hoặc "#0D9488").
+    * "geometry_2d": dùng tọa độ Oxy cân đối, kèm "points", "segments" (arrow:true cho vectơ, dashed:true cho đường phụ/đường cao), "circles" (nếu có đường tròn).
+    * "coordinate_graph": đặt xRange, yRange hợp lý, "curves" dùng biểu thức đại số thuần (ví dụ "x^3 - 3*x + 1", "(2*x - 1)/(x - 1)", "x^2 - 4*x + 3"), đánh dấu điểm cực trị / giao điểm / đỉnh trong "points" và đường tiệm cận / tiếp tuyến trong "segments".
+    * "number_line": dùng "marks" (các nghiệm tăng dần) và "signs" ("+", "-") cho bài xét dấu / bất phương trình.
+  + Với bài thuần đại số/xác suất/tổ hợp không có hình học hay đồ thị, có thể tạo "flow_diagram" gồm 3–4 bước giải trọng tâm trong "steps" hoặc bỏ qua trường này.`
+    : '';
+
+  type GeneratedItem = {
+    grade: GradeLevel;
+    chapter: string;
+    topic: string;
+    difficulty: DifficultyLevel;
+    questionType: QuestionType;
+    content: string;
+    options: [string, string, string, string];
+    correctIndex: number;
+    trueFalseItems?: [
+      TrueFalseStatement,
+      TrueFalseStatement,
+      TrueFalseStatement,
+      TrueFalseStatement,
+    ];
+    shortAnswer?: string;
+    points: number;
+    explanation: string;
+    solutionVisualSpec?: SlideVisualSpec;
+  };
+
+  const generateBatch = async (batchCount: number): Promise<GeneratedItem[]> => {
+    if (questionType === 'true_false') {
+      const tfSubItemsClause =
+        Array.isArray(params.subItems) && params.subItems.length > 0
+          ? `\nPHÂN BỔ BẮT BUỘC 4 Ý ĐÚNG/SAI TỪ MA TRẬN & BẢN ĐẶC TẢ (phải khớp đúng nội dung và mức độ từng ý a, b, c, d):\n${params.subItems
+              .slice(0, 4)
+              .map(
+                (si, idx) =>
+                  `  - ${si.label || `Ý ${['a', 'b', 'c', 'd'][idx]}`} [Mức độ: ${si.difficulty}]: ${
+                    si.content || topicLabel
+                  }`
+              )
+              .join('\n')}`
+          : '';
+      const prompt = `Tạo ĐÚNG ${batchCount} câu hỏi TRẮC NGHIỆM ĐÚNG/SAI (Phần II cấu trúc đề thi Toán THPT mới 2025) cho Toán lớp ${params.grade}, chương "${chapterLabel}", nội dung/đơn vị kiến thức "${topicLabel}", mức độ chính "${params.difficulty}".${specClause}${tfSubItemsClause}
+Mỗi câu gồm:
+- "content": đề dẫn bài toán (ngắn gọn, rõ ràng, sát đúng nội dung kiến thức trên; gắn bối cảnh thực tế nếu mức Vận dụng).
+- "trueFalseItems": ĐÚNG 4 mệnh đề tương ứng ý a), b), c), d) bám sát 100% nội dung và mức độ tư duy của từng ý ở trên (nếu có phân bổ từng ý thì bắt buộc khớp 1-1), mỗi mệnh đề có "text" (KHÔNG ghi tiền tố "a)", "b)") và "isTrue" (boolean true/false, trộn hợp lý cả Đúng và Sai).
+- "explanation": hướng dẫn giải và giải thích ngắn gọn vì sao từng ý a), b), c), d) Đúng hay Sai.
+Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          content: string;
+          trueFalseItems: Array<{ text: string; isTrue: boolean }>;
+          explanation: string;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi Trắc nghiệm Đúng/Sai 4 ý (Phần II) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và bản đặc tả được giao. Tự kiểm chứng từng phép tính để 4 mệnh đề a, b, c, d có giá trị Đúng/Sai chính xác 100%, không mơ hồ, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  content: { type: Type.STRING },
+                  trueFalseItems: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        text: { type: Type.STRING },
+                        isTrue: { type: Type.BOOLEAN },
+                      },
+                      required: ['text', 'isTrue'],
+                    },
+                  },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['content', 'trueFalseItems', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+      );
+
+      return arr.map((q) => {
+        const rawItems = Array.isArray(q.trueFalseItems) ? q.trueFalseItems : [];
+        const tfItems: [
+          TrueFalseStatement,
+          TrueFalseStatement,
+          TrueFalseStatement,
+          TrueFalseStatement,
+        ] = [
+          { text: (rawItems[0]?.text || 'Mệnh đề a').trim(), isTrue: Boolean(rawItems[0]?.isTrue) },
+          { text: (rawItems[1]?.text || 'Mệnh đề b').trim(), isTrue: Boolean(rawItems[1]?.isTrue) },
+          { text: (rawItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(rawItems[2]?.isTrue) },
+          { text: (rawItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(rawItems[3]?.isTrue) },
+        ];
+        return {
+          grade: params.grade,
+          chapter: chapterLabel,
+          topic: topicLabel,
+          difficulty: params.difficulty,
+          questionType: 'true_false',
+          content: q.content,
+          options: [tfItems[0].text, tfItems[1].text, tfItems[2].text, tfItems[3].text],
+          correctIndex: 0,
+          trueFalseItems: tfItems,
+          points,
+          explanation: q.explanation,
+        };
+      });
+    }
+
+    if (questionType === 'short_answer') {
+      const prompt = `Tạo ĐÚNG ${batchCount} câu hỏi TRẮC NGHIỆM TRẢ LỜI NGẮN (Phần III cấu trúc đề thi Toán THPT mới 2025) cho Toán lớp ${params.grade}, chương "${chapterLabel}", nội dung/đơn vị kiến thức "${topicLabel}", mức độ "${params.difficulty}".${specClause}
+Mỗi câu gồm:
+- "content": đề bài rõ ràng, sát đúng chuyên đề và yêu cầu cần đạt, có yêu cầu làm tròn cụ thể nếu kết quả là số thập phân (ví dụ: "làm tròn đến hàng phần chục" hoặc "hàng phần trăm").
+- "shortAnswer": ĐÁP SỐ NGẮN GỌN là một con số duy nhất tối đa 4 ký tự tính cả dấu trừ và dấu phẩy thập phân (ví dụ: "12", "-4", "2,5", "0,75") phù hợp tô phiếu trả lời ngắn THPT.
+- "explanation": lời giải chi tiết từng bước dẫn tới đúng đáp số trên.
+Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          content: string;
+          shortAnswer: string;
+          explanation: string;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi Trả lời ngắn (Phần III) Toán THPT chuẩn GDPT 2018. Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Đáp số phải là số ngắn gọn, tính toán kiểm chứng chính xác 100%, lời giải rõ ràng, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  content: { type: Type.STRING },
+                  shortAnswer: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['content', 'shortAnswer', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+      );
+
+      return arr.map((q) => ({
+        grade: params.grade,
+        chapter: chapterLabel,
+        topic: topicLabel,
+        difficulty: params.difficulty,
+        questionType: 'short_answer',
+        content: q.content,
+        options: ['', '', '', ''],
+        correctIndex: 0,
+        shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
+        points,
+        explanation: q.explanation,
+      }));
+    }
+
+    if (questionType === 'essay') {
+      const essaySubItemsClause =
+        Array.isArray(params.subItems) && params.subItems.length > 0
+          ? `\nCẤU TRÚC CÁC Ý TỰ LUẬN BẮT BUỘC TỪ MA TRẬN (đề bài và biểu điểm chấm PHẢI chứa đầy đủ đúng các ý, đúng mức độ và đúng điểm sau):\n${params.subItems
+              .map(
+                (si, idx) =>
+                  `  - ${si.label || `Ý ${String.fromCharCode(97 + idx)}`} [Mức độ: ${si.difficulty}${
+                    typeof si.points === 'number' && si.points > 0 ? ` · ${si.points} điểm` : ''
+                  }]: ${si.content || topicLabel}`
+              )
+              .join('\n')}`
+          : '';
+      const prompt = `Tạo ĐÚNG ${batchCount} câu hỏi TỰ LUẬN (Phần IV đề kiểm tra cuối kỳ Toán THPT) cho Toán lớp ${params.grade}, chương "${chapterLabel}", nội dung/đơn vị kiến thức "${topicLabel}", mức độ "${params.difficulty}", thang điểm ${points} điểm/câu.${specClause}${essaySubItemsClause}
+Mỗi câu gồm:
+- "content": đề bài tự luận chuẩn mực, sát đúng chuyên đề, yêu cầu cần đạt và ĐẦY ĐỦ các ý con đã liệt kê ở trên (nếu không có danh sách ý mà thang điểm >= 1,5 điểm thì chia 2 ý nhỏ a), b) hợp lý; ưu tiên bài toán thực tế sinh động nếu mức Vận dụng / Vận dụng cao).
+- "explanation": ĐÁP ÁN & HƯỚNG DẪN CHẤM CHI TIẾT chia rõ từng ý, từng bước và phân bổ điểm (ví dụ: +0,25đ, +0,5đ...) sao cho tổng bằng đúng ${points} điểm.${visualGuidelineForEssay}
+Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          content: string;
+          explanation: string;
+          solutionVisualSpec?: Partial<SlideVisualSpec>;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi Tự luận (Phần IV) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Tự kiểm chứng 100% lời giải và biểu điểm chi tiết cộng đủ đúng thang điểm yêu cầu, công thức chuẩn LaTeX. Khi bài toán liên quan đến hình học không gian, hình phẳng, tọa độ, đồ thị hàm số hoặc xét dấu, BẮT BUỘC vẽ hình minh họa chính xác qua solutionVisualSpec (đúng tên đỉnh, nét khuất dashed, đường cao, đồ thị). Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  content: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                  ...(includeVisuals ? { solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA } : {}),
+                },
+                required: ['content', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+      );
+
+      return arr.map((q) => {
+        const cleanVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
+        return {
+          grade: params.grade,
+          chapter: chapterLabel,
+          topic: topicLabel,
+          difficulty: params.difficulty,
+          questionType: 'essay',
+          content: q.content,
+          options: ['', '', '', ''],
+          correctIndex: 0,
+          points,
+          explanation: q.explanation,
+          ...(cleanVisual ? { solutionVisualSpec: cleanVisual } : {}),
+        };
+      });
+    }
+
+    // Default: Phần I — Trắc nghiệm nhiều lựa chọn (4 phương án A, B, C, D)
+    const prompt = `Tạo ĐÚNG ${batchCount} câu hỏi trắc nghiệm nhiều lựa chọn (Phần I) Toán THPT lớp ${params.grade}, chương "${chapterLabel}", nội dung/đơn vị kiến thức "${topicLabel}", mức độ "${params.difficulty}".${specClause}
+Mỗi câu có đúng 4 phương án trả lời (KHÔNG ghi tiền tố A., B., C., D.), 1 đáp án đúng (correctIndex từ 0 đến 3) và lời giải chi tiết.
+Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON (các câu khác nhau, không trùng lặp).`;
+
+    const arr = await generateJsonResilient<
+      Array<{
+        content: string;
+        options: string[];
+        correctIndex: number;
+        explanation: string;
+      }>
+    >(
+      ai,
+      {
+        contents: prompt,
+        config: {
+          systemInstruction: buildMasterSystemInstruction(
+            `Biên soạn câu hỏi trắc nghiệm Toán THPT chuẩn GDPT 2018 (bộ sách Kết nối tri thức với cuộc sống) và định hướng đề thi Tốt nghiệp THPT mới.
+- Bám sát 100% chương, nội dung kiến thức và yêu cầu cần đạt của ma trận đề thi.
+- Với mức Vận dụng / Vận dụng cao, ưu tiên lồng ghép bối cảnh bài toán thực tế sinh động khi phù hợp.
+- Tự kiểm chứng toàn bộ phép tính, điều kiện xác định và đảm bảo chỉ có đúng 1 đáp án chính xác 100%, lời giải chi tiết, công thức chuẩn LaTeX/MathType. Trả về JSON đúng schema.`,
+            'teacher',
+            { compactForJson: true }
+          ),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                content: { type: Type.STRING },
+                options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                correctIndex: { type: Type.INTEGER },
+                explanation: { type: Type.STRING },
+              },
+              required: ['content', 'options', 'correctIndex', 'explanation'],
+            },
+          },
+        },
+      },
+      { fallback: [], maxFieldLen: 6000, salvageArray: true }
+    );
+
+    return arr.map((q) => {
+      const opts: [string, string, string, string] = [
+        q.options[0] ?? 'Đáp án A',
+        q.options[1] ?? 'Đáp án B',
+        q.options[2] ?? 'Đáp án C',
+        q.options[3] ?? 'Đáp án D',
+      ];
+      return {
+        grade: params.grade,
+        chapter: chapterLabel,
+        topic: topicLabel,
+        difficulty: params.difficulty,
+        questionType: 'mcq',
+        content: q.content,
+        options: opts,
+        correctIndex: Math.min(Math.max(q.correctIndex ?? 0, 0), 3),
+        points,
+        explanation: q.explanation,
+      };
+    });
+  };
+
+  // Chunk large single-slot requests (>8) and guarantee exact targetCount with up to 1 top-up call
+  const collected: GeneratedItem[] = [];
+  const maxPerCall = 8;
+  let remaining = targetCount;
+  while (remaining > 0) {
+    const chunk = Math.min(remaining, maxPerCall);
+    const batch = await generateBatch(chunk);
+    collected.push(...batch);
+    remaining -= chunk;
+  }
+
+  if (collected.length < targetCount) {
+    const shortfall = targetCount - collected.length;
+    const extra = await generateBatch(shortfall);
+    collected.push(...extra);
+  }
+
+  return collected.slice(0, targetCount);
+}
+
+/**
+ * On-demand AI generator that inspects a math question and its detailed solution
+ * and produces a clean, mathematically accurate SlideVisualSpec diagram (3D geometry,
+ * 2D plane geometry, coordinate function graph, derivative sign line, or step diagram).
+ */
+export async function generateSolutionVisualAI(params: {
+  grade?: GradeLevel;
+  chapter?: string;
+  topic?: string;
+  questionType?: QuestionType;
+  content: string;
+  explanation: string;
+  customHint?: string;
+}): Promise<SlideVisualSpec> {
+  const ai = getClient();
+  const hintClause = params.customHint?.trim()
+    ? `\nYêu cầu bổ sung của giáo viên về hình vẽ: "${params.customHint.trim()}"`
+    : '';
+
+  const prompt = `Hãy phân tích kỹ đề bài Toán THPT lớp ${params.grade || '12'} (chương "${params.chapter || 'Toán THPT'}", chủ đề "${params.topic || ''}") và lời giải chi tiết dưới đây, sau đó thiết kế ĐÚNG 1 hình vẽ minh họa đáp án ("visualSpec") thật chuẩn xác, rõ nét như sách giáo khoa Kết nối tri thức để chèn trực tiếp vào đáp án Word và hiển thị cho học sinh.
+
+ĐỀ BÀI:
+${params.content.slice(0, 2200)}
+
+LỜI GIẢI / ĐÁP ÁN:
+${params.explanation.slice(0, 2600)}${hintClause}
+
+QUY TẮC THIẾT KẾ HÌNH VẼ BẮT BUỘC:
+1. Chọn "kind" sát nhất với bản chất bài toán:
+   - "geometry_3d": cho Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, góc giữa đường & mặt, khoảng cách...). Dùng tọa độ chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), đỉnh S phía trên, đáy là hình bình hành hoặc tam giác lệch nhìn rõ không gian 3D. BẮT BUỘC đặt dashed:true cho các cạnh khuất, đường cao / đoạn vuông góc phụ (như SH, AH, HK) dùng màu nổi bật (color:"#DC2626" hoặc "#0D9488") kèm nhãn tên đỉnh chính xác 100% theo đề bài.
+   - "geometry_2d": cho Hình học phẳng, tọa độ Oxy, tam giác, đường tròn, tiếp tuyến, vectơ (arrow:true), thiết diện. Đặt tọa độ (x, y) đúng tỷ lệ thực tế của bài toán, không để nhãn điểm đè lên nhau.
+   - "coordinate_graph": cho bài khảo sát hàm số, đồ thị parabol/bậc 3/phân thức/mũ-logarit/lượng giác, tương giao, diện tích tích phân. Cung cấp xRange, yRange bao trọn cực trị/giao điểm; "curves" dùng biểu thức đại số thuần (ví dụ "x^3 - 3*x + 1", "(2*x - 1)/(x - 1)", "x^2 - 4*x + 3"); đánh dấu các điểm đặc biệt (đỉnh, cực trị, giao điểm) trong "points" và đường tiệm cận/tiếp tuyến bằng "segments" (dashed:true cho tiệm cận).
+   - "number_line": cho bài xét dấu tam thức/đạo hàm, bất phương trình, khoảng đồng biến/nghịch biến ("marks" là các nghiệm tăng dần, "signs" là mảng dấu "+" / "-").
+   - "flow_diagram": CHỈ dùng khi bài toán thuần đại số/xác suất/tổ hợp hoàn toàn không có hình học hay đồ thị; liệt kê 3–4 bước giải trọng tâm ngắn gọn trong "steps".
+2. "caption": chú thích ngắn gọn tiếng Việt chuẩn mực dưới hình vẽ (ví dụ: "Hình chóp S.ABCD có SA ⊥ (ABCD), góc giữa SC và (ABCD) là ∠SCA").
+Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
+
+  const raw = await generateJsonResilient<Partial<SlideVisualSpec> | null>(
+    ai,
+    {
+      contents: prompt,
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Chuyên gia vẽ hình học và đồ thị Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
+- Đảm bảo 100% khớp tên đỉnh, tọa độ, phương trình hàm số, nét liền/nét đứt (dashed) theo đúng đề bài và lời giải.
+- Hình vẽ phải cân đối, dễ nhìn khi in lên giấy A4 Word (.docx).
+- Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        responseMimeType: 'application/json',
+        responseSchema: SLIDE_VISUAL_SPEC_SCHEMA,
+      },
+    },
+    { fallback: null, maxFieldLen: 6000 }
+  );
+
+  const normalized = normalizeVisualSpec(raw);
+  if (!normalized) {
+    throw new Error('AI chưa thể dựng hình vẽ phù hợp cho câu hỏi này. Thầy/cô thử mô tả thêm gợi ý hình vẽ nhé!');
+  }
+  return normalized;
+}
+
+export interface ParsedMatrixResult {
+  examTitle?: string;
+  grade: GradeLevel;
+  durationMinutes?: number;
+  summaryNote?: string;
+  matrix: MatrixRow[];
+}
+
+export async function parseMatrixDocumentWithAI(params: {
+  structuredText?: string;
+  multimodalFile?: { fileName: string; mimeType: string; dataBase64: string };
+  defaultGrade: GradeLevel;
+}): Promise<ParsedMatrixResult> {
+  const ai = getClient();
+  const promptText = `Bạn là Tổ trưởng Tổ Toán THPT chuyên thẩm định MA TRẬN và BẢN ĐẶC TẢ đề kiểm tra theo Công văn 7991 / GDPT 2018 (bộ sách Kết nối tri thức với cuộc sống).
+
+NHIỆM VỤ: Đọc KỸ TỪNG HÀNG, TỪNG CỘT của bảng Ma trận đề kiểm tra (và Bảng đặc tả đề kiểm tra nếu có kèm trong cùng tài liệu) để chuyển đổi CHÍNH XÁC 100% thành JSON cấu trúc đề thi, KHÔNG bỏ sót bất kỳ chương, nội dung kiến thức, dạng câu hay mức độ nào!
+
+QUY TẮC BẮT BUỘC KHI ĐỌC BẢNG MA TRẬN VIỆT NAM:
+1. Đọc kỹ các dòng tiêu đề nhiều tầng (merged headers):
+   - Nhóm cột 1: "Nhiều lựa chọn" / "Trắc nghiệm khách quan (TNKQ)" / "Phần I" → questionType = "mcq" (chia các cột con Biết / Hiểu / Vận dụng [VDC]).
+   - Nhóm cột 2: "Đúng - Sai" / "Đúng/Sai" / "Phần II" → questionType = "true_false" (chia Biết / Hiểu / VD).
+   - Nhóm cột 3: "Trả lời ngắn" / "TLN" / "Phần III" → questionType = "short_answer" (chia Biết / Hiểu / VD).
+   - Nhóm cột 4: "Tự luận" / "TL" / "Phần IV" → questionType = "essay" (chia Biết / Hiểu / VD / VDC).
+2. QUY TẮC CỰC KỲ QUAN TRỌNG CHO PHẦN II (TRẮC NGHIỆM ĐÚNG/SAI — "true_false") VÀ PHẦN IV (TỰ LUẬN — "essay"):
+   - PHẦN II ("true_false"):
+     * Trong nhiều ma trận theo CV 7991, bảng đếm theo **SỐ Ý (a, b, c, d)** ở từng mức độ (VD: cùng 1 bài/chủ đề có 2 ý Biết + 1 ý Hiểu + 1 ý VD = 4 ý = ĐÚNG 1 CÂU ĐÚNG/SAI = 1,0 điểm; hoặc toàn Phần II có 8 ý = ĐÚNG 2 CÂU ĐÚNG/SAI = 2,0 điểm; hoặc ghi dạng "1(2ý)", "0,5", "C1a, C1b", "C1c, C1d").
+     * BẮT BUỘC đối chiếu với hàng "Tổng số câu" và "Tổng số điểm / Tỉ lệ %" của Phần II ở cuối bảng!
+     * TÁCH MỖI CÂU ĐÚNG/SAI THÀNH 1 DÒNG RIÊNG (count = 1, pointsPerQuestion = 1.0 hoặc theo điểm của ma trận). Ví dụ: Phần II có 2 câu Đúng/Sai → tạo 2 dòng "true_false" riêng biệt (mỗi dòng count = 1). KHÔNG tách 4 ý thành 4 câu riêng!
+     * VỚI MỖI DÒNG "true_false" (count = 1), BẮT BUỘC xuất mảng "subItems" gồm ĐÚNG 4 phần tử tương ứng 4 ý:
+       + label: "Ý a", "Ý b", "Ý c", "Ý d"
+       + content: yêu cầu cần đạt / nội dung cụ thể của đúng ý đó (trích từ Bảng đặc tả nếu có; nếu ma trận chỉ ghi số lượng ý ở cột Biết/Hiểu/VD thì diễn giải ngắn gọn, sát đúng đơn vị kiến thức và mức độ của ý đó).
+       + difficulty: mức độ tư duy CHÍNH XÁC của riêng ý đó ("Nhận biết" | "Thông hiểu" | "Vận dụng" | "Vận dụng cao") khớp 100% số lượng ý ở từng cột Biết / Hiểu / VD của ma trận! (VD: nếu ma trận có 2 Biết, 1 Hiểu, 1 VD cho câu đó → 2 ý là "Nhận biết", 1 ý "Thông hiểu", 1 ý "Vận dụng").
+     * Đồng thời ghi tóm tắt ngắn gọn vào "specification" (VD: "2 NB · 1 TH · 1 VD").
+   - PHẦN IV ("essay"):
+     * Ưu tiên tách MỖI CÂU / BÀI TỰ LUẬN thành 1 dòng riêng (count = 1) kèm đúng "pointsPerQuestion" của câu đó để giáo viên dễ kiểm tra từng bài! (Nếu ma trận gộp nhiều câu cùng một chuyên đề mà không tách được, giữ count = số câu).
+     * VỚI MỖI DÒNG "essay", BẮT BUỘC xuất mảng "subItems" liệt kê đầy đủ từng ý con có trong câu tự luận đó (ví dụ: Câu tự luận có 2 ý a, b → subItems gồm 2 phần tử label "Ý a", "Ý b"; nếu câu chỉ có 1 yêu cầu duy nhất → 1 phần tử "Ý chính" hoặc "Câu 1"; nếu 1 dòng có nhiều câu tự luận con như Câu 1a, 1b, Câu 2 → liệt kê đầy đủ từng ý):
+       + label: "Ý a", "Ý b", "Ý c"... (hoặc "Câu 1a", "Câu 1b"...)
+       + content: nội dung / yêu cầu cần đạt chi tiết của đúng ý tự luận đó
+       + difficulty: mức độ tư duy CHÍNH XÁC của riêng ý đó ("Nhận biết" | "Thông hiểu" | "Vận dụng" | "Vận dụng cao")
+       + points: số điểm của riêng ý đó (VD: 0.5, 0.75, 1.0) sao cho tổng points các subItems khớp pointsPerQuestion * count!
+3. BẢO TOÀN 100% "Chương/Chủ đề" VÀ "Nội dung/Đơn vị kiến thức":
+   - Với MỌI ô có số câu > 0 (thuộc Phần I, II, III, IV và mức độ Biết / Hiểu / VD / VDC), tạo đúng 1 dòng trong mảng "matrix":
+     * "chapter": tên Chương / Chủ đề lớn đầy đủ như trong cột "Chương/Chủ đề" (VD: "Chương VI. Hàm số mũ và hàm số lôgarit").
+     * "topic": tên Nội dung / Đơn vị kiến thức cụ thể như trong cột "Nội dung/Đơn vị kiến thức" (VD: "Phương trình, bất phương trình mũ và lôgarit"). Nếu bảng chỉ có 1 cột chủ đề thì dùng tên đó cho cả chapter và topic.
+     * "specification": Yêu cầu cần đạt / mô tả kỹ năng chi tiết trích từ **Bảng đặc tả** (nếu tài liệu có Bảng đặc tả tương ứng đúng nội dung & mức độ đó) hoặc ghi chú mã câu / phân bổ ý trong ô ma trận. Nếu không có mô tả chi tiết thì để chuỗi rỗng "".
+     * "grade": "10" | "11" | "12" (nhận diện từ tiêu đề hoặc nội dung; nếu không rõ dùng "${params.defaultGrade}").
+     * "difficulty": một trong đúng 4 giá trị ["Nhận biết", "Thông hiểu", "Vận dụng", "Vận dụng cao"] (ánh xạ: Biết/NB → "Nhận biết", Hiểu/TH → "Thông hiểu", VD → "Vận dụng", VDC → "Vận dụng cao").
+     * "questionType": "mcq" | "true_false" | "short_answer" | "essay".
+     * "count": số câu hỏi nguyên dương (>= 1).
+     * "pointsPerQuestion": điểm chính xác của 1 câu ở dòng đó (tính chuẩn theo dòng "Tổng số điểm" / "Tỉ lệ %" trong bảng! VD: Phần I 12 câu = 3đ → 0.25; Phần II 2 câu = 2đ → 1.0; Phần III 4 câu = 2đ → 0.5 [hoặc 0.25 nếu bảng ghi 1đ cho 4 câu]; Phần IV lấy đúng điểm mỗi câu tự luận như 0.5, 1.0, 1.5, 2.0).
+     * "subItems": BẮT BUỘC cho "true_false" (đúng 4 ý a, b, c, d kèm mức độ từng ý) và "essay" (đầy đủ các ý của câu tự luận kèm mức độ và điểm từng ý). Có thể để mảng rỗng [] cho "mcq" và "short_answer".
+4. KIỂM TRA CHÉO BẮT BUỘC TRƯỚC KHI TRẢ KẾT QUẢ:
+   - KHÔNG biến các hàng tổng cộng ("Tổng", "Tổng số câu", "Tổng số điểm", "Tỉ lệ %", "Tỉ lệ chung") thành dòng câu hỏi.
+   - Cộng tổng số câu và tổng điểm của tất cả các dòng trong "matrix": PHẢI khớp chính xác với dòng "Tổng số câu" từng phần và "Tổng số điểm" (thường 10,0 điểm) trong tài liệu gốc!
+   - Sắp xếp các dòng theo đúng thứ tự: Phần I (mcq) → Phần II (true_false) → Phần III (short_answer) → Phần IV (essay), trong mỗi phần giữ đúng thứ tự Chương / Nội dung như trong ma trận gốc.
+5. Trích xuất thông tin chung của đề thi:
+   - "examTitle": tên đề kiểm tra rút từ tiêu đề tài liệu (bỏ chữ "Ma trận", "Bản đặc tả", VD: "Đề kiểm tra cuối học kỳ II - Môn Toán 11").
+   - "grade": "10" | "11" | "12".
+   - "durationMinutes": thời gian làm bài bằng phút nếu có ghi trong tài liệu (mặc định 90).
+   - "summaryNote": 1 câu ngắn tóm tắt cấu trúc nhận diện được (VD: "Nhận diện chuẩn 4 phần: 12 TN (3đ) + 2 Đ/S (2đ) + 4 TLN (2đ) + 3 Tự luận (3đ) = 10đ từ 4 chương, đã khớp Bảng đặc tả.").`;
+
+  const contents = params.multimodalFile
+    ? {
+        parts: [
+          { text: `Tài liệu Ma trận / Bản đặc tả "${params.multimodalFile.fileName}":` },
+          {
+            inlineData: {
+              mimeType: params.multimodalFile.mimeType,
+              data: params.multimodalFile.dataBase64,
+            },
+          },
+          {
+            text: `${promptText}${
+              params.structuredText?.trim()
+                ? `\n\nVĂN BẢN BỔ SUNG:\n${params.structuredText.trim().slice(0, 20000)}`
+                : ''
+            }`,
+          },
+        ],
+      }
+    : `${promptText}\n\nNỘI DUNG TÀI LIỆU MA TRẬN (đã bảo toàn đầy đủ cấu trúc bảng, cột gộp và hàng gộp; giữ mỗi chuỗi content ngắn gọn <= 120 ký tự):\n${(
+        params.structuredText || ''
+      ).slice(0, 32000)}`;
+
+  const parsed = await generateJsonResilient<{
+    examTitle?: string;
+    grade?: string;
+    durationMinutes?: number;
+    summaryNote?: string;
+    matrix?: Array<{
+      chapter?: string;
+      topic?: string;
+      specification?: string;
+      grade?: string;
+      difficulty?: string;
+      questionType?: string;
+      count?: number;
+      pointsPerQuestion?: number;
+      subItems?: Array<{
+        label?: string;
+        content?: string;
+        difficulty?: string;
+        points?: number;
+      }>;
+    }>;
+  }>(
+    ai,
+    {
+      contents,
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Chuyên gia thẩm định Ma trận & Bản đặc tả đề kiểm tra Toán THPT theo Công văn 7991 và Chương trình GDPT 2018. Phân tích chính xác 100% bảng nhiều tầng cột, bảo toàn đầy đủ từng Chương/Chủ đề, từng Đơn vị kiến thức, từng Yêu cầu cần đạt, xuất chi tiết 4 ý (a, b, c, d) kèm mức độ cho mỗi câu Đúng/Sai và đầy đủ từng ý kèm mức độ, điểm cho mỗi câu Tự luận; giữ mô tả từng ý ngắn gọn súc tích; đối chiếu chặt chẽ tổng số câu & tổng điểm từng phần (I, II, III, IV). Trả về JSON đúng schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            examTitle: { type: Type.STRING },
+            grade: { type: Type.STRING },
+            durationMinutes: { type: Type.INTEGER },
+            summaryNote: { type: Type.STRING },
+            matrix: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  chapter: { type: Type.STRING },
+                  topic: { type: Type.STRING },
+                  specification: { type: Type.STRING },
+                  grade: { type: Type.STRING },
+                  difficulty: { type: Type.STRING },
+                  questionType: { type: Type.STRING },
+                  count: { type: Type.INTEGER },
+                  pointsPerQuestion: { type: Type.NUMBER },
+                  subItems: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        label: { type: Type.STRING },
+                        content: { type: Type.STRING },
+                        difficulty: { type: Type.STRING },
+                        points: { type: Type.NUMBER },
+                      },
+                      required: ['label', 'content', 'difficulty'],
+                    },
+                  },
+                },
+                required: ['topic', 'grade', 'difficulty', 'questionType', 'count'],
+              },
+            },
+          },
+          required: ['grade', 'matrix'],
+        },
+      },
+    },
+    { fallback: { grade: params.defaultGrade, matrix: [] }, maxFieldLen: 3000 }
+  );
+
+  const validTypes: QuestionType[] = ['mcq', 'true_false', 'short_answer', 'essay'];
+  const validGrades: GradeLevel[] = ['10', '11', '12'];
+  const detectedGrade: GradeLevel = validGrades.includes(parsed.grade as GradeLevel)
+    ? (parsed.grade as GradeLevel)
+    : params.defaultGrade;
+
+  const normalizeDifficulty = (raw?: string): DifficultyLevel => {
+    const d = (raw || '').trim().toLowerCase();
+    if (d.includes('nhận biết') || d === 'biết' || d === 'nb') return 'Nhận biết';
+    if (d.includes('thông hiểu') || d === 'hiểu' || d === 'th') return 'Thông hiểu';
+    if (d.includes('vận dụng cao') || d === 'vdc') return 'Vận dụng cao';
+    if (d.includes('vận dụng') || d === 'vd') return 'Vận dụng';
+    return 'Thông hiểu';
+  };
+
+  const diffShortTag = (d: DifficultyLevel): string => {
+    if (d === 'Nhận biết') return 'NB';
+    if (d === 'Thông hiểu') return 'TH';
+    if (d === 'Vận dụng') return 'VD';
+    return 'VDC';
+  };
+
+  const buildDefaultTfSubItems = (
+    topic: string,
+    rawSubItems: Array<{ label?: string; content?: string; difficulty?: string }>
+  ): MatrixSubItem[] => {
+    const defaultDiffs: DifficultyLevel[] = ['Nhận biết', 'Nhận biết', 'Thông hiểu', 'Vận dụng'];
+    const labels = ['Ý a', 'Ý b', 'Ý c', 'Ý d'];
+    return labels.map((lbl, idx) => {
+      const src = rawSubItems[idx];
+      return {
+        label: src?.label?.trim() ? src.label.trim().slice(0, 32) : lbl,
+        content: src?.content?.trim()
+          ? src.content.trim().slice(0, 260)
+          : `${lbl} — ${topic}`,
+        difficulty: src?.difficulty ? normalizeDifficulty(src.difficulty) : defaultDiffs[idx],
+      };
+    });
+  };
+
+  const buildEssaySubItems = (
+    topic: string,
+    count: number,
+    ptsPerQ: number,
+    fallbackDiff: DifficultyLevel,
+    rawSubItems: Array<{ label?: string; content?: string; difficulty?: string; points?: number }>
+  ): MatrixSubItem[] => {
+    const cleaned = rawSubItems
+      .filter((si) => Boolean((si.content || si.label || '').trim()))
+      .slice(0, 12)
+      .map((si, idx) => {
+        const sub: MatrixSubItem = {
+          label: si.label?.trim()
+            ? si.label.trim().slice(0, 32)
+            : `Ý ${String.fromCharCode(97 + idx)}`,
+          content: String(si.content || topic).trim().slice(0, 260),
+          difficulty: si.difficulty ? normalizeDifficulty(si.difficulty) : fallbackDiff,
+        };
+        if (typeof si.points === 'number' && Number.isFinite(si.points) && si.points > 0) {
+          sub.points = Number(si.points.toFixed(2));
+        }
+        return sub;
+      });
+    if (cleaned.length > 0) return cleaned;
+
+    // Synthesize clean default sub-items so every essay row expands cleanly
+    if (count > 1) {
+      return Array.from({ length: Math.min(count, 6) }, (_, idx) => ({
+        label: `Câu ${idx + 1}`,
+        content: `${topic} (Câu ${idx + 1})`,
+        difficulty: fallbackDiff,
+        points: ptsPerQ,
+      }));
+    }
+    if (ptsPerQ >= 1.5) {
+      const p1 = Number((ptsPerQ * 0.4).toFixed(2));
+      const p2 = Number((ptsPerQ - p1).toFixed(2));
+      return [
+        {
+          label: 'Ý a',
+          content: `Yêu cầu cơ bản — ${topic}`,
+          difficulty: fallbackDiff === 'Vận dụng cao' ? 'Vận dụng' : 'Thông hiểu',
+          points: p1,
+        },
+        {
+          label: 'Ý b',
+          content: `Yêu cầu mở rộng / vận dụng — ${topic}`,
+          difficulty: fallbackDiff,
+          points: p2,
+        },
+      ];
+    }
+    return [
+      {
+        label: 'Ý a',
+        content: topic,
+        difficulty: fallbackDiff,
+        points: ptsPerQ,
+      },
+    ];
+  };
+
+  const partOrder: Record<QuestionType, number> = {
+    mcq: 0,
+    true_false: 1,
+    short_answer: 2,
+    essay: 3,
+  };
+
+  const rawRows = Array.isArray(parsed.matrix) ? parsed.matrix : [];
+  const expandedRows: MatrixRow[] = [];
+
+  for (const r of rawRows) {
+    if (!(typeof r.count === 'number' && r.count > 0 && Boolean((r.topic || r.chapter || '').trim()))) {
+      continue;
+    }
+    const qType: QuestionType = validTypes.includes(r.questionType as QuestionType)
+      ? (r.questionType as QuestionType)
+      : 'mcq';
+    const pts =
+      typeof r.pointsPerQuestion === 'number' && r.pointsPerQuestion > 0 && r.pointsPerQuestion <= 10
+        ? Number(r.pointsPerQuestion.toFixed(2))
+        : getDefaultPointsForQuestionType(qType);
+    const cleanTopic = String(r.topic || r.chapter || 'Chuyên đề tổng hợp').trim().slice(0, 200);
+    const cleanChapter = String(r.chapter || '').trim().slice(0, 200);
+    const cleanSpec = String(r.specification || '').trim().slice(0, 400);
+    const rowGrade: GradeLevel = validGrades.includes(r.grade as GradeLevel)
+      ? (r.grade as GradeLevel)
+      : detectedGrade;
+    const rowDiff = normalizeDifficulty(r.difficulty);
+    const rowCount = Math.min(Math.max(Math.round(r.count || 1), 1), 30);
+    const rawSubs = Array.isArray(r.subItems) ? r.subItems : [];
+
+    // Split multi-question True/False rows into 1 row per question so each drops down into 4 crisp sub-items (a, b, c, d)
+    if (qType === 'true_false') {
+      const splitCount = Math.min(rowCount, 8);
+      for (let qIdx = 0; qIdx < splitCount; qIdx++) {
+        const chunk = rawSubs.slice(qIdx * 4, qIdx * 4 + 4);
+        const subItems = buildDefaultTfSubItems(cleanTopic, chunk);
+        const autoSpec =
+          cleanSpec ||
+          subItems.map((si) => `${si.label} [${diffShortTag(si.difficulty)}]`).join(' · ');
+        const row: MatrixRow = {
+          topic: splitCount > 1 ? `${cleanTopic} (Câu ${qIdx + 1})` : cleanTopic,
+          grade: rowGrade,
+          difficulty: rowDiff,
+          questionType: 'true_false',
+          count: 1,
+          pointsPerQuestion: pts,
+          subItems,
+        };
+        if (cleanChapter) row.chapter = cleanChapter;
+        if (autoSpec) row.specification = autoSpec.slice(0, 400);
+        expandedRows.push(row);
+      }
+      continue;
+    }
+
+    if (qType === 'essay') {
+      const subItems = buildEssaySubItems(cleanTopic, rowCount, pts, rowDiff, rawSubs);
+      const autoSpec =
+        cleanSpec ||
+        subItems
+          .map(
+            (si) =>
+              `${si.label} [${diffShortTag(si.difficulty)}${si.points ? ` · ${si.points}đ` : ''}]`
+          )
+          .join(' · ');
+      const row: MatrixRow = {
+        topic: cleanTopic,
+        grade: rowGrade,
+        difficulty: rowDiff,
+        questionType: 'essay',
+        count: rowCount,
+        pointsPerQuestion: pts,
+        subItems,
+      };
+      if (cleanChapter) row.chapter = cleanChapter;
+      if (autoSpec) row.specification = autoSpec.slice(0, 400);
+      expandedRows.push(row);
+      continue;
+    }
+
+    const row: MatrixRow = {
+      topic: cleanTopic,
+      grade: rowGrade,
+      difficulty: rowDiff,
+      questionType: qType,
+      count: rowCount,
+      pointsPerQuestion: pts,
+    };
+    if (cleanChapter) row.chapter = cleanChapter;
+    if (cleanSpec) row.specification = cleanSpec;
+    expandedRows.push(row);
+  }
+
+  const normalizedRows: MatrixRow[] = expandedRows.sort(
+    (a, b) => partOrder[a.questionType || 'mcq'] - partOrder[b.questionType || 'mcq']
+  );
+
+  const duration =
+    typeof parsed.durationMinutes === 'number' &&
+    parsed.durationMinutes >= 15 &&
+    parsed.durationMinutes <= 180
+      ? Math.round(parsed.durationMinutes)
+      : undefined;
+
+  return {
+    examTitle: parsed.examTitle?.trim() ? parsed.examTitle.trim().slice(0, 200) : undefined,
+    grade: detectedGrade,
+    durationMinutes: duration,
+    summaryNote: parsed.summaryNote?.trim() ? parsed.summaryNote.trim().slice(0, 300) : undefined,
+    matrix: normalizedRows,
+  };
+}
+
+export async function parseMatrixTextWithAI(rawText: string, defaultGrade: GradeLevel): Promise<MatrixRow[]> {
+  const result = await parseMatrixDocumentWithAI({
+    structuredText: rawText,
+    defaultGrade,
+  });
+  return result.matrix;
+}
+
+export interface ExtractedQuestionDraft {
+  grade: GradeLevel;
+  chapter: string;
+  topic: string;
+  difficulty: DifficultyLevel;
+  content: string;
+  options: [string, string, string, string];
+  correctIndex: number;
+  explanation: string;
+}
+
+function normalizeExtractedQuestions(
+  arr: Array<{
+    grade?: string;
+    chapter?: string;
+    topic?: string;
+    difficulty?: string;
+    content?: string;
+    options?: string[];
+    correctIndex?: number;
+    explanation?: string;
+  }>,
+  defaultGrade: GradeLevel,
+  defaultChapter?: string,
+  defaultTopic?: string
+): ExtractedQuestionDraft[] {
+  const validResults: ExtractedQuestionDraft[] = [];
+  for (const q of arr) {
+    const content = (q.content || '').trim();
+    if (!content) continue;
+    const opts = Array.isArray(q.options) ? q.options : [];
+    validResults.push({
+      grade: (['10', '11', '12'].includes(q.grade || '') ? q.grade : defaultGrade) as GradeLevel,
+      chapter: (q.chapter || defaultChapter || 'Chuyên đề tổng hợp').trim(),
+      topic: (q.topic || defaultTopic || 'Tổng hợp').trim(),
+      difficulty: (['Nhận biết', 'Thông hiểu', 'Vận dụng', 'Vận dụng cao'].includes(q.difficulty || '')
+        ? q.difficulty
+        : 'Thông hiểu') as DifficultyLevel,
+      content,
+      options: [
+        (opts[0] ?? 'A').trim() || 'A',
+        (opts[1] ?? 'B').trim() || 'B',
+        (opts[2] ?? 'C').trim() || 'C',
+        (opts[3] ?? 'D').trim() || 'D',
+      ],
+      correctIndex: Math.min(Math.max(Number.isFinite(q.correctIndex) ? Number(q.correctIndex) : 0, 0), 3),
+      explanation: (q.explanation || 'Theo đáp án và kiến thức chuẩn chương trình Toán THPT.').trim(),
+    });
+  }
+  return validResults;
+}
+
+function splitExamTextIntoChunks(rawText: string, maxChunkSize = 11000): string[] {
+  const cleaned = rawText.trim();
+  if (cleaned.length <= maxChunkSize) return [cleaned];
+
+  // Split near question boundaries ("Câu 1:", "Câu 1.", "Bài 1:") so questions are never cut in half
+  const segments = cleaned.split(/(?=(?:^|\n)\s*(?:Câu|Bài)\s+\d+\s*[.:])/i);
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const seg of segments) {
+    if (current.length + seg.length > maxChunkSize && current.trim().length > 0) {
+      chunks.push(current.trim());
+      current = seg;
+    } else {
+      current += seg;
+    }
+  }
+  if (current.trim().length > 0) {
+    chunks.push(current.trim());
+  }
+
+  // Fallback fixed-size slicing if document has no "Câu X" markers
+  if (chunks.length === 1 && chunks[0].length > maxChunkSize + 3000) {
+    const text = chunks[0];
+    const fixed: string[] = [];
+    for (let i = 0; i < text.length; i += maxChunkSize) {
+      fixed.push(text.slice(i, i + maxChunkSize + 600));
+    }
+    return fixed;
+  }
+
+  return chunks;
+}
+
+function extractTrailingAnswerKeyHint(rawText: string): string {
+  if (!rawText || rawText.length < 4000) return '';
+  const tail = rawText.slice(-4500);
+  if (/(?:BẢNG\s*ĐÁP\s*ÁN|ĐÁP\s*ÁN\s*THAM\s*KHẢO|\b1\s*[.:-]?\s*[ABCD]\b.*\b2\s*[.:-]?\s*[ABCD]\b)/is.test(tail)) {
+    return tail;
+  }
+  return '';
+}
+
+const QUESTION_EXTRACT_SCHEMA = {
+  type: Type.ARRAY,
+  items: {
+    type: Type.OBJECT,
+    properties: {
+      grade: { type: Type.STRING },
+      chapter: { type: Type.STRING },
+      topic: { type: Type.STRING },
+      difficulty: { type: Type.STRING },
+      content: { type: Type.STRING },
+      options: { type: Type.ARRAY, items: { type: Type.STRING } },
+      correctIndex: { type: Type.INTEGER },
+      explanation: { type: Type.STRING },
+    },
+    required: ['content', 'options', 'correctIndex'],
+  },
+};
+
+export async function parseExamDocumentsWithAI(params: {
+  rawText?: string;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  answerKeyText?: string;
+  defaultGrade: GradeLevel;
+  defaultChapter?: string;
+  defaultTopic?: string;
+  sourceLabel?: string;
+}): Promise<ExtractedQuestionDraft[]> {
+  const ai = getClient();
+  const answerHint = [
+    params.answerKeyText?.trim(),
+    params.rawText ? extractTrailingAnswerKeyHint(params.rawText) : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const baseInstructions = `Bạn là giáo viên Toán THPT giàu kinh nghiệm số hóa đề thi THPT Quốc gia & tài liệu Toán Việt Nam.
+Nhiệm vụ: Trích xuất TẤT CẢ các câu hỏi trắc nghiệm Toán học (4 lựa chọn A, B, C, D) từ tài liệu đính kèm/văn bản dưới đây.
+
+QUY TẮC BẮT BUỘC:
+1. Bảo toàn chính xác nội dung câu hỏi và 4 phương án A, B, C, D (bỏ tiền tố "A.", "B.", "C.", "D." ở đầu mỗi option nếu có).
+2. MỌI công thức toán, phân số, tích phân, giới hạn, căn thức, lũy thừa, tập hợp, tọa độ... PHẢI bọc chuẩn LaTeX trong $...$ (ví dụ: $\\int_0^1 x^2\\,dx$, $\\frac{x-1}{x+2}$).
+3. Nếu có bảng đáp án kèm theo, đối chiếu ĐÚNG số thứ tự câu hỏi để gán "correctIndex" (0=A, 1=B, 2=C, 3=D). Nếu không có bảng đáp án, tự giải chính xác rồi gán "correctIndex".
+4. Phân loại đúng:
+   - "grade": "10", "11", hoặc "12" (nếu không rõ đặt "${params.defaultGrade}").
+   - "chapter": tên chương sát CTGDPT 2018 (hoặc "${params.defaultChapter || 'Chuyên đề tổng hợp'}").
+   - "topic": dạng toán cụ thể (hoặc "${params.defaultTopic || 'Tổng hợp'}").
+   - "difficulty": một trong ["Nhận biết", "Thông hiểu", "Vận dụng", "Vận dụng cao"].
+   - "explanation": hướng dẫn giải ngắn gọn, rõ bước, có LaTeX chuẩn.
+5. Không bỏ sót câu nào; không trích xuất dòng tiêu đề bảng đáp án thành câu hỏi.
+${params.sourceLabel ? `Nguồn đề: "${params.sourceLabel}"` : ''}
+${answerHint ? `\nBẢNG ĐÁP ÁN / HƯỚNG DẪN ĐỐI CHIẾU KÈM THEO:\n${answerHint.slice(0, 6000)}` : ''}`;
+
+  const collected: ExtractedQuestionDraft[] = [];
+
+  // 1. Process multimodal files (PDF / Image scans)
+  if (params.referenceFiles && params.referenceFiles.length > 0) {
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    for (const file of params.referenceFiles) {
+      parts.push({
+        text: `Tài liệu đề thi / đáp án "${file.fileName}":`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: file.mimeType,
+          data: file.dataBase64,
+        },
+      });
+    }
+    parts.push({
+      text: `${baseInstructions}${params.rawText?.trim() ? `\n\nVĂN BẢN BỔ SUNG:\n${params.rawText.trim().slice(0, 12000)}` : ''}`,
+    });
+
+    const parsed = await generateJsonResilient<Array<Record<string, unknown>>>(
+      ai,
+      {
+        contents: { parts },
+        config: {
+          systemInstruction: buildMasterSystemInstruction(
+            `Số hóa đề thi THPT & tài liệu Toán học với độ chính xác 100% về công thức toán MathType/LaTeX, bảo toàn đầy đủ nội dung câu hỏi, đối chiếu chính xác bảng đáp án (hoặc tự giải kiểm chứng bằng tư duy Giáo sư Toán học) và phân loại chuẩn theo Chương trình Toán 2018. Trả về JSON đúng schema.`,
+            'teacher',
+            { compactForJson: true }
+          ),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: QUESTION_EXTRACT_SCHEMA,
+        },
+      },
+      { fallback: [], maxFieldLen: 6000, salvageArray: true }
+    );
+    collected.push(
+      ...normalizeExtractedQuestions(
+        parsed as never,
+        params.defaultGrade,
+        params.defaultChapter,
+        params.defaultTopic
+      )
+    );
+  } else if (params.rawText?.trim()) {
+    // 2. Process text/docx in controlled-concurrency chunks so full 40-50 question exams are never truncated
+    const chunks = splitExamTextIntoChunks(params.rawText, 11000).slice(0, 6);
+    const chunkResults = await mapWithConcurrency(chunks, 2, async (chunk, idx) => {
+      const prompt = `${baseInstructions}
+
+Phần văn bản ${idx + 1}/${chunks.length}:
+${chunk}`;
+      const parsed = await generateJsonResilient<Array<Record<string, unknown>>>(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Số hóa đề thi THPT & tài liệu Toán học với độ chính xác 100% về công thức toán MathType/LaTeX, đối chiếu chuẩn bảng đáp án hoặc tự giải kiểm chứng chính xác 100%, phân loại theo Chương trình Toán THPT 2018. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: QUESTION_EXTRACT_SCHEMA,
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+      );
+      return normalizeExtractedQuestions(
+        parsed as never,
+        params.defaultGrade,
+        params.defaultChapter,
+        params.defaultTopic
+      );
+    });
+    for (const list of chunkResults) {
+      collected.push(...list);
+    }
+  }
+
+  // Deduplicate by normalized question content
+  const seen = new Set<string>();
+  const deduped: ExtractedQuestionDraft[] = [];
+  for (const item of collected) {
+    const key = item.content.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 140);
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(item);
+    }
+  }
+  return deduped;
+}
+
+export async function parseQuestionsTextWithAI(
+  rawText: string,
+  defaultGrade: GradeLevel
+): Promise<ExtractedQuestionDraft[]> {
+  return parseExamDocumentsWithAI({
+    rawText,
+    defaultGrade,
+  });
+}
+
+export interface IndexedMatrixSlot extends MatrixRow {
+  rowIndex: number;
+}
+
+export interface MatchedBankQuestion {
+  question: Question;
+  rowIndex: number;
+}
+
+function normalizeVietnameseTopic(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/^(chương|bài|chủ đề|phần)\s*[ivxlcdm0-9]+[.:,\-\s]*/i, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function topicsStronglyMatch(rowTopic: string, qTopic: string, qChapter: string): boolean {
+  const rt = normalizeVietnameseTopic(rowTopic);
+  const qt = normalizeVietnameseTopic(qTopic);
+  const qc = normalizeVietnameseTopic(qChapter);
+  if (!rt || rt.length < 3) return false;
+  if (qt === rt || qc === rt) return true;
+  if (rt.length >= 6 && (qt.includes(rt) || rt.includes(qt))) {
+    const shorter = Math.min(rt.length, qt.length);
+    const longer = Math.max(rt.length, qt.length);
+    if (shorter >= 6 && shorter / longer >= 0.45) return true;
+  }
+  const rtTokens = new Set(rt.split(' ').filter((w) => w.length >= 2));
+  const qtTokens = new Set(qt.split(' ').filter((w) => w.length >= 2));
+  if (rtTokens.size === 0 || qtTokens.size === 0) return false;
+  let overlap = 0;
+  for (const w of rtTokens) {
+    if (qtTokens.has(w)) overlap++;
+  }
+  return overlap / Math.max(rtTokens.size, qtTokens.size) >= 0.6;
+}
+
+export function matchQuestionsFromBank(
+  bank: Question[],
+  matrix: MatrixRow[],
+  options?: { strictMatrixMode?: boolean }
+): {
+  matched: Question[];
+  matchedWithIndex: MatchedBankQuestion[];
+  missingSlots: IndexedMatrixSlot[];
+} {
+  const usedIds = new Set<string>();
+  const matched: Question[] = [];
+  const matchedWithIndex: MatchedBankQuestion[] = [];
+  const missingSlots: IndexedMatrixSlot[] = [];
+
+  matrix.forEach((row, rowIndex) => {
+    const rowType: QuestionType = row.questionType || 'mcq';
+    const rowPoints =
+      typeof row.pointsPerQuestion === 'number' && row.pointsPerQuestion > 0
+        ? row.pointsPerQuestion
+        : getDefaultPointsForQuestionType(rowType);
+    const hasDetailedSpec = Boolean(row.specification && row.specification.trim().length > 0);
+    const hasSubItems = Array.isArray(row.subItems) && row.subItems.length > 0;
+
+    // In strictMatrixMode or when the matrix row carries a detailed Bản đặc tả / subItems breakdown,
+    // skip generic bank reuse so AI crafts questions 100% faithful to the uploaded matrix!
+    if (options?.strictMatrixMode || hasDetailedSpec || hasSubItems) {
+      missingSlots.push({
+        ...row,
+        questionType: rowType,
+        pointsPerQuestion: rowPoints,
+        count: Math.max(1, Math.round(row.count || 1)),
+        rowIndex,
+      });
+      return;
+    }
+
+    const candidates = bank.filter(
+      (q) =>
+        !usedIds.has(q.id) &&
+        (q.questionType || 'mcq') === rowType &&
+        q.grade === row.grade &&
+        q.difficulty === row.difficulty &&
+        topicsStronglyMatch(row.topic, q.topic, q.chapter)
+    );
+
+    const take = candidates.slice(0, row.count);
+    for (const q of take) {
+      usedIds.add(q.id);
+      const enriched: Question = {
+        ...q,
+        questionType: rowType,
+        points: rowPoints,
+      };
+      matched.push(enriched);
+      matchedWithIndex.push({ question: enriched, rowIndex });
+    }
+
+    const remaining = row.count - take.length;
+    if (remaining > 0) {
+      missingSlots.push({
+        ...row,
+        questionType: rowType,
+        pointsPerQuestion: rowPoints,
+        count: remaining,
+        rowIndex,
+      });
+    }
+  });
+
+  return { matched, matchedWithIndex, missingSlots };
+}
+
+export async function formatMaterialFromUploadAI(params: {
+  titleHint?: string;
+  grade?: GradeLevel;
+  category?: MaterialCategory;
+  referenceText?: string;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+}): Promise<{
+  title: string;
+  grade: GradeLevel;
+  chapter: string;
+  category: MaterialCategory;
+  description: string;
+  durationMinutes: number;
+  contentMarkdown: string;
+  slides: SlideItem[];
+}> {
+  const ai = getClient();
+  const defaultGrade = params.grade || '12';
+  const defaultCat = params.category || 'Bài giảng số';
+
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  if (params.referenceFiles && params.referenceFiles.length > 0) {
+    for (const file of params.referenceFiles) {
+      parts.push({
+        text: `Tài liệu bài giảng "${file.fileName}" — hãy đọc kỹ toàn bộ nội dung, công thức, ví dụ và bài tập bên trong:`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: file.mimeType,
+          data: file.dataBase64,
+        },
+      });
+    }
+  }
+
+  const prompt = `Hãy phân tích tài liệu bài giảng/học liệu Toán THPT mà giáo viên vừa tải lên và biên tập thành một BÀI GIẢNG SỐ HOÀN CHỈNH, ĐẸP MẮT, CHUẨN KIẾN THỨC để đăng lên Kho Bài Giảng Số cho học sinh tự học.
+${params.titleHint?.trim() ? `Gợi ý tiêu đề từ giáo viên: "${params.titleHint.trim()}"` : ''}
+Khối lớp mặc định nếu tài liệu không ghi rõ: Lớp ${defaultGrade}
+Phân loại mặc định: ${defaultCat}
+${params.referenceText?.trim() ? `\nNỘI DUNG TÀI LIỆU TẢI LÊN:\n${params.referenceText.trim().slice(0, 35000)}` : ''}
+
+YÊU CẦU BIÊN TẬP:
+1. Trích xuất & đặt tên bài giảng chuẩn xác (title), chương/chuyên đề (chapter), khối lớp ("10"|"11"|"12"), phân loại ("Bài giảng số"|"Học liệu số"|"Bài giảng tự học"), mô tả ngắn hấp dẫn (description) và thời lượng tự học ước tính (durationMinutes: 15-90).
+2. Trường contentMarkdown trình bày mạch lạc bằng Markdown tiếng Việt gồm đủ các phần:
+   - ### I. Mục tiêu bài học
+   - ### II. Kiến thức trọng tâm & Công thức cần nhớ
+   - ### III. Ví dụ minh họa có lời giải chi tiết
+   - ### IV. Bài tập tự luyện (kèm đáp án gợi ý)
+   MỌI công thức toán học phải chuẩn LaTeX đặt trong $...$ (inline) hoặc $$...$$ (display), tuyệt đối không lỗi ký hiệu.
+3. Tạo thêm 4–6 slide tóm tắt cô đọng trong mảng slides (có thể kèm 1–2 câu hỏi tương tác nhanh để học sinh tự kiểm tra).`;
+
+  parts.push({ text: prompt });
+
+  const parsed = await generateJsonResilient<{
+    title?: string;
+    grade?: string;
+    chapter?: string;
+    category?: string;
+    description?: string;
+    durationMinutes?: number;
+    contentMarkdown?: string;
+    slides?: Array<Partial<SlideItem>>;
+  }>(
+    ai,
+    {
+      contents: { parts },
+      config: {
+        systemInstruction: buildMasterSystemInstruction(
+          `Biên tập tài liệu tải lên thành bài giảng E-learning / học liệu số Toán THPT sinh động, cô đọng, trực quan, tương tác 2 chiều cao (có câu hỏi tương tác nhanh trong slide tóm tắt), bám sát bộ sách Kết nối tri thức với cuộc sống (GDPT 2018) và chuẩn xác 100% công thức toán MathType/LaTeX. Trả về JSON thuần đúng schema.`,
+          'teacher',
+          { compactForJson: true }
+        ),
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            grade: { type: Type.STRING },
+            chapter: { type: Type.STRING },
+            category: { type: Type.STRING },
+            description: { type: Type.STRING },
+            durationMinutes: { type: Type.INTEGER },
+            contentMarkdown: { type: Type.STRING },
+            slides: {
+              type: Type.ARRAY,
+              items: SLIDE_ITEM_SCHEMA,
+            },
+          },
+          required: [
+            'title',
+            'grade',
+            'chapter',
+            'category',
+            'description',
+            'durationMinutes',
+            'contentMarkdown',
+            'slides',
+          ],
+        },
+      },
+    },
+    { fallback: {}, maxFieldLen: 25000 }
+  );
+
+  const validGrades: GradeLevel[] = ['10', '11', '12'];
+  const validCats: MaterialCategory[] = ['Bài giảng số', 'Học liệu số', 'Bài giảng tự học'];
+
+  return {
+    title: parsed.title?.trim() || params.titleHint?.trim() || 'Bài giảng Toán THPT',
+    grade: validGrades.includes(parsed.grade as GradeLevel) ? (parsed.grade as GradeLevel) : defaultGrade,
+    chapter: parsed.chapter?.trim() || 'Chuyên đề Toán THPT',
+    category: validCats.includes(parsed.category as MaterialCategory)
+      ? (parsed.category as MaterialCategory)
+      : defaultCat,
+    description: parsed.description?.trim() || 'Bài giảng số chuẩn hóa từ tài liệu chuyên môn THPT Bình Long.',
+    durationMinutes: Math.max(10, Math.min(180, Number(parsed.durationMinutes || 35))),
+    contentMarkdown: parsed.contentMarkdown?.trim() || 'Nội dung bài giảng đang được cập nhật.',
+    slides: (parsed.slides || []).slice(0, 12).map((s, idx) => normalizeSlideItem(s, idx + 1)),
+  };
+}
+
+export interface GradebookCommentInputStudent {
+  id: string;
+  fullName: string;
+  txScores: number[];
+  gk: number | null;
+  ck: number | null;
+  hk1Avg: number | null;
+  finalAvg: number;
+  rating: string;
+}
+
+export async function generateGradebookCommentsAI(params: {
+  className: string;
+  subjectName: string;
+  term: 'HK1' | 'HK2' | 'CN';
+  style: 'concise_vnedu' | 'detailed_encouraging' | 'competency_2018';
+  students: GradebookCommentInputStudent[];
+}): Promise<Record<string, string>> {
+  const ai = getClient();
+  const termLabel =
+    params.term === 'HK1'
+      ? 'Học kỳ I'
+      : params.term === 'HK2'
+      ? 'Học kỳ II'
+      : 'Cả năm học';
+
+  const styleGuide =
+    params.style === 'concise_vnedu'
+      ? 'Viết NGẮN GỌN, SÚC TÍCH (1–2 câu, khoảng 15–32 từ), chuẩn văn phong nhận xét học bạ/vnEdu Thông tư 22, không dùng dấu xuống dòng, không nhắc lại tên học sinh hoặc con số điểm thô cứng.'
+      : params.style === 'detailed_encouraging'
+      ? 'Viết CHI TIẾT, ẤM ÁP, ĐỘNG VIÊN (2–3 câu, khoảng 30–50 từ): ghi nhận điểm mạnh cụ thể theo diễn biến điểm TX–GK–CK và nêu gợi ý rèn luyện thiết thực.'
+      : 'Viết theo hướng ĐÁNH GIÁ NĂNG LỰC GDPT 2018 (2 câu, khoảng 25–45 từ): nêu rõ mức độ tư duy lập luận, mô hình hóa/giải quyết vấn đề môn học và hướng phát triển năng lực tiếp theo.';
+
+  const systemInstruction = buildMasterSystemInstruction(
+    `Bạn là Giáo viên Bộ môn ${params.subjectName} giàu tâm huyết tại Trường THPT Bình Long. Hãy viết nhận xét cuối ${termLabel} chuẩn Thông tư 22/2021/TT-BGDĐT cho từng học sinh dựa chính xác vào toàn bộ điểm thành phần (Thường xuyên TX, Giữa kỳ GK, Cuối kỳ CK, và Điểm HK1 nếu là Cả năm).
+
+NGUYÊN TẮC BẮT BUỘC:
+1. ${styleGuide}
+2. PHÂN TÍCH DIỄN BIẾN ĐIỂM THÀNH PHẦN CHÍNH XÁC:
+   - Nếu điểm CK tăng rõ rệt so với TX/GK → ghi nhận sự tiến bộ vượt bậc, bứt phá cuối kỳ.
+   - Nếu điểm TX tốt nhưng GK hoặc CK giảm → ghi nhận sự chăm chỉ thường xuyên, nhắc rèn kỹ năng làm bài kiểm tra định kỳ/tâm lý phòng thi và kiểm tra kỹ phép tính.
+   - Nếu toàn bộ TX, GK, CK đều cao ổn định (≥ 8.5) → khen ngợi nền tảng vững vàng, tư duy sắc bén, khuyến khích phát huy ở các bài toán vận dụng cao/thực tế.
+   - Nếu mức Khá (6.5–7.9) → ghi nhận nắm vững kiến thức cơ bản, động viên rèn thêm dạng vận dụng để vươn lên mức Tốt.
+   - Nếu mức Đạt (5.0–6.4) → khích lệ cố gắng, nhắc củng cố kiến thức trọng tâm và chăm luyện tập đều đặn hơn.
+   - Nếu mức Chưa đạt (< 5.0) → nhận xét nhân văn, tránh chê bai nặng nề, chỉ rõ cần ôn lại kiến thức nền tảng và chủ động trao đổi với giáo viên để cải thiện.
+3. TUYỆT ĐỐI ĐA DẠNG CÂU CHỮ: Mỗi học sinh trong danh sách phải có cách diễn đạt tự nhiên, linh hoạt khác nhau, KHÔNG lặp lại rập khuôn cùng một mẫu câu cho nhiều học sinh.
+4. Trả về đúng JSON hợp lệ chứa mảng "items" với mỗi phần tử gồm "id" (giữ nguyên đúng id đầu vào) và "comment" (chuỗi tiếng Việt thuần, không markdown, không dấu ngoặc kép thừa).`,
+    'teacher',
+    { compactForJson: true }
+  );
+
+  const results: Record<string, string> = {};
+  const BATCH_SIZE = 18;
+
+  for (let i = 0; i < params.students.length; i += BATCH_SIZE) {
+    const batch = params.students.slice(i, i + BATCH_SIZE);
+    const lines = batch
+      .map((s, idx) => {
+        const txStr = s.txScores.length > 0 ? s.txScores.join(', ') : 'chưa có';
+        const hk1Part = s.hk1Avg !== null ? ` | ĐTB HK1: ${s.hk1Avg}` : '';
+        return `${idx + 1}. [id=${s.id}] ${s.fullName} — TX: [${txStr}] | GK: ${s.gk ?? '-'} | CK: ${s.ck ?? '-'}${hk1Part} | ĐTB ${termLabel}: ${s.finalAvg} | Mức: ${s.rating}`;
+      })
+      .join('\n');
+
+    const prompt = `Lớp: ${params.className} | Môn: ${params.subjectName} | Kỳ đánh giá: ${termLabel}
+Hãy viết nhận xét riêng biệt, tự nhiên, đúng mức điểm và diễn biến điểm cho từng học sinh sau:
+
+${lines}`;
+
+    const parsed = await generateJsonResilient<{
+      items?: Array<{ id?: string; comment?: string }>;
+    }>(
+      ai,
+      {
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    comment: { type: Type.STRING },
+                  },
+                  required: ['id', 'comment'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      },
+      {
+        fallback: {},
+        maxFieldLen: 2000,
+        salvageObjectArrayKey: 'items',
+      }
+    );
+
+    for (const item of parsed.items ?? []) {
+      if (item.id && item.comment?.trim()) {
+        results[item.id] = item.comment.trim().replace(/^["']|["']$/g, '').slice(0, 800);
+      }
+    }
+  }
+
+  // Enforce 100% distinct wording across the entire class with a targeted rewrite pass if any duplicates occur
+  const collidingIds = findDuplicateOrNearDuplicateIds(results);
+  if (collidingIds.length > 0) {
+    const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
+    const usedSample = Object.values(results).slice(0, 20);
+    const rewritePrompt = `Các nhận xét sau đây của lớp ${params.className} (môn ${params.subjectName}, ${termLabel}) bị trùng hoặc quá giống bạn khác trong lớp.
+Hãy viết lại HOÀN TOÀN MỚI, ĐỘC LẬP, SÚC TÍCH và KHÔNG DÙNG LẠI cấu trúc câu / từ mở đầu của các câu đã dùng dưới đây:
+${usedSample.map((c, idx) => `- Đã dùng ${idx + 1}: "${c}"`).join('\n')}
+
+Danh sách học sinh cần viết lại (mỗi em một cách diễn đạt hoàn toàn khác biệt, chuẩn Thông tư 22, tính sư phạm cao):
+${rewriteTargets
+  .map((s, idx) => {
+    const txStr = s.txScores.length > 0 ? s.txScores.join(', ') : 'chưa có';
+    return `${idx + 1}. [id=${s.id}] ${s.fullName} — TX: [${txStr}] | GK: ${s.gk ?? '-'} | CK: ${s.ck ?? '-'} | ĐTB: ${s.finalAvg} | Mức: ${s.rating}`;
+  })
+  .join('\n')}`;
+
+    const rewritten = await generateJsonResilient<{
+      items?: Array<{ id?: string; comment?: string }>;
+    }>(
+      ai,
+      {
+        contents: rewritePrompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    comment: { type: Type.STRING },
+                  },
+                  required: ['id', 'comment'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      },
+      { fallback: {}, maxFieldLen: 2000, salvageObjectArrayKey: 'items' }
+    );
+
+    for (const item of rewritten.items ?? []) {
+      if (item.id && item.comment?.trim()) {
+        results[item.id] = item.comment.trim().replace(/^["']|["']$/g, '').slice(0, 800);
+      }
+    }
+  }
+
+  return results;
+}
+
+function normalizeCommentForCompare(raw: string): string {
+  return raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function commentWordSet(norm: string): Set<string> {
+  return new Set(norm.split(' ').filter((w) => w.length >= 2));
+}
+
+function commentJaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const w of a) {
+    if (b.has(w)) inter++;
+  }
+  return inter / (a.size + b.size - inter);
+}
+
+function findDuplicateOrNearDuplicateIds(commentMap: Record<string, string>): string[] {
+  const entries = Object.entries(commentMap).filter(([, txt]) => txt.trim().length > 0);
+  const seenExact = new Set<string>();
+  const openingStemCounts = new Map<string, number>();
+  const acceptedSets: Array<{ id: string; words: Set<string> }> = [];
+  const colliding: string[] = [];
+
+  for (const [id, text] of entries) {
+    const norm = normalizeCommentForCompare(text);
+    const words = commentWordSet(norm);
+    const stem = norm.split(' ').slice(0, 5).join(' ');
+    const stemCount = openingStemCounts.get(stem) || 0;
+
+    let isTooSimilar = seenExact.has(norm) || (stem.length > 0 && stemCount >= 2);
+    if (!isTooSimilar) {
+      for (const prev of acceptedSets) {
+        if (commentJaccardSimilarity(words, prev.words) >= 0.72) {
+          isTooSimilar = true;
+          break;
+        }
+      }
+    }
+
+    if (isTooSimilar) {
+      colliding.push(id);
+    } else {
+      seenExact.add(norm);
+      if (stem) openingStemCounts.set(stem, stemCount + 1);
+      acceptedSets.push({ id, words });
+    }
+  }
+
+  return colliding;
+}
+
+export interface HomeroomCommentInputStudent {
+  id: string;
+  studentCode: string;
+  fullName: string;
+  gender: 'Nam' | 'Nữ';
+  academicLevel: MoetRating;
+  conductLevel: MoetRating;
+  mathAvgScore: number;
+  attendanceExcused: number;
+  attendanceUnexcused: number;
+  merits: string;
+  violations: string;
+}
+
+export interface HomeroomGeneratedComments {
+  contactBookComment?: string;
+  comprehensiveConductComment?: string;
+  transcriptComment?: string;
+  gradebookTt22Comment?: string;
+}
+
+const HOMEROOM_DOC_META: Record<
+  HomeroomCommentType,
+  {
+    field: keyof HomeroomGeneratedComments;
+    title: string;
+    guide: string;
+  }
+> = {
+  contact_book: {
+    field: 'contactBookComment',
+    title: 'Sổ liên lạc (gửi phụ huynh)',
+    guide:
+      'Viết ĐÚNG 2 câu súc tích (24–42 từ), giọng văn ấm áp, tinh tế, trân trọng gửi phụ huynh: ghi nhận nét nổi bật trong học tập/rèn luyện/chuyên cần của em và nêu 1 lời nhắn phối hợp nhẹ nhàng với gia đình. Không dùng từ ngữ nặng nề hay liệt kê số liệu khô khan.',
+  },
+  comprehensive_conduct: {
+    field: 'comprehensiveConductComment',
+    title: 'Kết quả rèn luyện toàn diện (Thông tư 22)',
+    guide:
+      'Viết ĐÚNG 2 câu súc tích (22–40 từ), tập trung vào phẩm chất, nề nếp, kỷ luật, chuyên cần, tinh thần tập thể, thái độ với thầy cô/bạn bè và khen thưởng hoặc nhắc nhở rèn luyện theo tiêu chí Rèn luyện của Thông tư 22/2021/TT-BGDĐT.',
+  },
+  transcript: {
+    field: 'transcriptComment',
+    title: 'Học bạ (chuẩn lưu hồ sơ Thông tư 22)',
+    guide:
+      'Viết ĐÚNG 2 câu trang trọng, chuẩn mực sư phạm (24–38 từ), tổng quát cân bằng cả năng lực học tập và phẩm chất rèn luyện trong học kỳ/năm học, ghi nhận thành tích (nếu có) và định hướng phát triển lâu dài; văn phong chững chạc phù hợp in Học bạ chính thức.',
+  },
+  gradebook_tt22: {
+    field: 'gradebookTt22Comment',
+    title: 'Sổ điểm theo Thông tư 22 (vnEdu)',
+    guide:
+      'Viết 1–2 câu CỰC KỲ SÚC TÍCH, ĐỦ Ý (16–30 từ), chuẩn văn phong nhập Sổ điểm/vnEdu theo Thông tư 22/2021/TT-BGDĐT: nêu rõ ý thức học tập, mức độ nắm vững kiến thức trọng tâm và hướng phấn đấu thiết thực.',
+  },
+};
+
+const PEDAGOGICAL_ANGLES = [
+  'nhấn mạnh tinh thần tự chủ và chủ động học tập',
+  'nhấn mạnh thái độ cầu thị, lễ phép và hợp tác tốt',
+  'nhấn mạnh sự cẩn trọng, nề nếp và bền bỉ',
+  'nhấn mạnh tư duy mạch lạc và khả năng tiếp thu nhanh',
+  'nhấn mạnh sự hòa đồng, tích cực đóng góp tập thể',
+  'nhấn mạnh ý thức kỷ luật, chuyên cần và trách nhiệm',
+  'nhấn mạnh sự tiến bộ đều đặn và phương pháp học rõ ràng',
+  'nhấn mạnh sự khiêm tốn, biết lắng nghe và sẵn sàng giúp bạn',
+  'nhấn mạnh tinh thần vượt khó và kiên trì hoàn thiện bản thân',
+  'nhấn mạnh sự tự tin, nghiêm túc trong học tập và sinh hoạt lớp',
+  'nhấn mạnh sự chỉn chu trong rèn luyện tác phong và bài vở',
+  'nhấn mạnh năng lực tự học và khả năng vận dụng kiến thức linh hoạt',
+];
+
+function cleanSingleLineComment(raw?: string): string {
+  return String(raw || '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^["'“”]+|["'“”]+$/g, '')
+    .slice(0, 500);
+}
+
+async function generateSingleDocTypeHomeroomComments(
+  ai: GoogleGenAI,
+  params: {
+    className: string;
+    term: string;
+    docType: HomeroomCommentType;
+    students: HomeroomCommentInputStudent[];
+  }
+): Promise<Record<string, string>> {
+  const meta = HOMEROOM_DOC_META[params.docType];
+  const systemInstruction = buildMasterSystemInstruction(
+    `Bạn là Giáo viên Chủ nhiệm giàu kinh nghiệm và chuẩn mực sư phạm tại Trường THPT Bình Long.
+Hãy viết nhận xét "${meta.title}" cho từng học sinh lớp ${params.className} (${params.term}) theo đúng tinh thần Thông tư 22/2021/TT-BGDĐT.
+
+QUY TẮC VÀNG BẮT BUỘC:
+1. ${meta.guide}
+2. TÍNH SƯ PHẠM CAO & NHÂN VĂN:
+   - Ngôn từ tích cực, khích lệ, chuẩn mực nhà giáo; với học sinh còn hạn chế (Đạt / Chưa đạt, nghỉ không phép hoặc có vi phạm), nhắc nhở khéo léo, tôn trọng nhân phẩm, chỉ rõ hướng khắc phục cụ thể — TUYỆT ĐỐI không phê bình gay gắt hay dán nhãn tiêu cực.
+   - Không mở đầu bằng "Trong Học kỳ..." lặp đi lặp lại; không nhắc lại họ tên học sinh; không chép nguyên con số thô cứng kiểu "(ĐTB 8.5)" trừ khi cần thiết cho Sổ liên lạc.
+   - Phản ánh chính xác hồ sơ từng em (Học lực, Rèn luyện, TB Toán, Nghỉ có phép/không phép, Khen thưởng, Vi phạm).
+3. TUYỆT ĐỐI KHÁC NHAU 100% GIỮA TẤT CẢ HỌC SINH TRONG LỚP:
+   - Mỗi học sinh PHẢI có câu văn, từ mở đầu, cấu trúc ngữ pháp và sắc thái biểu đạt RIÊNG BIỆT hoàn toàn, KHÔNG ĐƯỢC lặp lại rập khuôn hay chỉ thay 1–2 từ giữa hai bạn cùng mức xếp loại.
+   - Bám theo gợi ý [Góc nhìn sư phạm] riêng được gán cho từng học sinh để đa dạng hóa tự nhiên.
+4. SÚC TÍCH, ĐỦ Ý, KHÔNG DÀI DÒNG, KHÔNG XUỐNG DÒNG, KHÔNG MARKDOWN.
+5. Trả về JSON hợp lệ gồm mảng "items", mỗi phần tử có "id" (đúng id đầu vào) và "comment".`,
+    'teacher',
+    { compactForJson: true }
+  );
+
+  const results: Record<string, string> = {};
+  const usedOpenings: string[] = [];
+  const BATCH_SIZE = 15;
+
+  for (let i = 0; i < params.students.length; i += BATCH_SIZE) {
+    const batch = params.students.slice(i, i + BATCH_SIZE);
+    const lines = batch
+      .map((s, idx) => {
+        const globalIdx = i + idx;
+        const angle = PEDAGOGICAL_ANGLES[globalIdx % PEDAGOGICAL_ANGLES.length];
+        const meritsText = s.merits && s.merits !== 'Không' ? s.merits : 'Không';
+        const violText = s.violations && s.violations !== 'Không' ? s.violations : 'Không';
+        return `${globalIdx + 1}. [id=${s.id}] ${s.fullName} (${s.gender}) | Học lực: ${s.academicLevel} | Rèn luyện: ${s.conductLevel} | TB Toán: ${s.mathAvgScore.toFixed(1)} | Nghỉ CP/KP: ${s.attendanceExcused}/${s.attendanceUnexcused} | Khen thưởng: ${meritsText} | Vi phạm: ${violText} | [Góc nhìn sư phạm: ${angle}]`;
+      })
+      .join('\n');
+
+    const avoidClause =
+      usedOpenings.length > 0
+        ? `\nTRÁNH TUYỆT ĐỐI các cụm mở đầu đã dùng ở nhóm trước:\n${usedOpenings
+            .slice(-18)
+            .map((o) => `- "${o}..."`)
+            .join('\n')}\n`
+        : '';
+
+    const prompt = `Lớp chủ nhiệm: ${params.className} | Kỳ: ${params.term} | Loại hồ sơ: ${meta.title}${avoidClause}
+Hãy viết nhận xét riêng biệt 100%, súc tích đủ ý và giàu tính sư phạm cho từng học sinh sau:
+
+${lines}`;
+
+    const parsed = await generateJsonResilient<{
+      items?: Array<{ id?: string; comment?: string }>;
+    }>(
+      ai,
+      {
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    comment: { type: Type.STRING },
+                  },
+                  required: ['id', 'comment'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      },
+      { fallback: {}, maxFieldLen: 1500, salvageObjectArrayKey: 'items' }
+    );
+
+    for (const item of parsed.items ?? []) {
+      const cleaned = cleanSingleLineComment(item.comment);
+      if (item.id && cleaned) {
+        results[item.id] = cleaned;
+        const opening = cleaned.split(' ').slice(0, 6).join(' ');
+        if (opening) usedOpenings.push(opening);
+      }
+    }
+  }
+
+  // Automatic deduplication pass so NO two students in the class share identical or near-identical phrasing
+  const collidingIds = findDuplicateOrNearDuplicateIds(results);
+  if (collidingIds.length > 0) {
+    const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
+    const existingSamples = Object.entries(results)
+      .filter(([id]) => !collidingIds.includes(id))
+      .map(([, c]) => c)
+      .slice(0, 20);
+
+    const rewritePrompt = `Cần viết lại nhận xét "${meta.title}" cho ${rewriteTargets.length} học sinh dưới đây vì câu văn trước bị trùng hoặc quá gần với bạn khác trong lớp ${params.className}.
+YÊU CẦU NGHIÊM NGẶT:
+- Viết lại HOÀN TOÀN MỚI, đổi hẳn cách mở câu, từ vựng và cấu trúc câu so với danh sách đã dùng dưới đây.
+- Giữ đúng độ dài súc tích, đủ ý và tính sư phạm cao theo Thông tư 22.
+
+Các câu đã dùng trong lớp (KHÔNG được lặp lại cấu trúc hay cụm mở đầu):
+${existingSamples.map((c, idx) => `- ${idx + 1}. "${c}"`).join('\n')}
+
+Học sinh cần viết lại:
+${rewriteTargets
+  .map((s, idx) => {
+    const angle = PEDAGOGICAL_ANGLES[(idx * 3 + 5) % PEDAGOGICAL_ANGLES.length];
+    return `${idx + 1}. [id=${s.id}] ${s.fullName} | HL: ${s.academicLevel} | RL: ${s.conductLevel} | TB Toán: ${s.mathAvgScore.toFixed(1)} | Nghỉ CP/KP: ${s.attendanceExcused}/${s.attendanceUnexcused} | KT: ${s.merits || 'Không'} | VP: ${s.violations || 'Không'} | [Góc nhìn mới: ${angle}]`;
+  })
+  .join('\n')}`;
+
+    const rewritten = await generateJsonResilient<{
+      items?: Array<{ id?: string; comment?: string }>;
+    }>(
+      ai,
+      {
+        contents: rewritePrompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              items: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    comment: { type: Type.STRING },
+                  },
+                  required: ['id', 'comment'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      },
+      { fallback: {}, maxFieldLen: 1500, salvageObjectArrayKey: 'items' }
+    );
+
+    for (const item of rewritten.items ?? []) {
+      const cleaned = cleanSingleLineComment(item.comment);
+      if (item.id && cleaned) {
+        results[item.id] = cleaned;
+      }
+    }
+  }
+
+  return results;
+}
+
+export async function generateHomeroomCommentsAI(params: {
+  className: string;
+  term: string;
+  target: HomeroomCommentType | 'all';
+  students: HomeroomCommentInputStudent[];
+}): Promise<Record<string, HomeroomGeneratedComments>> {
+  const ai = getClient();
+  const docTypes: HomeroomCommentType[] =
+    params.target === 'all'
+      ? ['contact_book', 'comprehensive_conduct', 'transcript', 'gradebook_tt22']
+      : [params.target];
+
+  const output: Record<string, HomeroomGeneratedComments> = {};
+  for (const s of params.students) {
+    output[s.id] = {};
+  }
+
+  // Generate up to 2 document types concurrently so "all 4" finishes fast without hitting rate limits
+  const typeMaps = await mapWithConcurrency(docTypes, 2, async (docType) => {
+    const map = await generateSingleDocTypeHomeroomComments(ai, {
+      className: params.className,
+      term: params.term,
+      docType,
+      students: params.students,
+    });
+    return { docType, map };
+  });
+
+  for (const { docType, map } of typeMaps) {
+    const field = HOMEROOM_DOC_META[docType].field;
+    for (const [studentId, comment] of Object.entries(map)) {
+      if (!output[studentId]) output[studentId] = {};
+      output[studentId][field] = comment;
+    }
+  }
+
+  return output;
+}
+
+

@@ -1,0 +1,1257 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Sparkles,
+  Plus,
+  Trash2,
+  Download,
+  Upload,
+  Copy,
+  Check,
+  RefreshCw,
+  Loader2,
+  ClipboardPaste,
+  BookOpenCheck,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
+import { useToast } from './ToastProvider.tsx';
+import type {
+  GradebookCommentStyle,
+  GradebookTerm,
+  MoetRating,
+  SubjectGradebookClass,
+  SubjectGradebookStudent,
+  User,
+} from '../types.ts';
+
+interface SubjectGradebookViewProps {
+  user: User | null;
+  onRequireTeacherLogin: () => void;
+}
+
+const RATING_BADGE: Record<MoetRating, string> = {
+  Tốt: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  Khá: 'bg-blue-50 text-blue-700 border-blue-200',
+  Đạt: 'bg-amber-50 text-amber-800 border-amber-200',
+  'Chưa đạt': 'bg-rose-50 text-rose-700 border-rose-200',
+};
+
+const STYLE_OPTIONS: Array<{ id: GradebookCommentStyle; label: string }> = [
+  { id: 'concise_vnedu', label: 'Ngắn gọn chuẩn vnEdu / Học bạ (1–2 câu)' },
+  { id: 'detailed_encouraging', label: 'Chi tiết & động viên theo diễn biến điểm' },
+  { id: 'competency_2018', label: 'Đánh giá năng lực Toán học (GDPT 2018)' },
+];
+
+const TERM_OPTIONS: Array<{ id: GradebookTerm; label: string }> = [
+  { id: 'HK1', label: 'Học kỳ I' },
+  { id: 'HK2', label: 'Học kỳ II' },
+  { id: 'CN', label: 'Cả năm' },
+];
+
+function parseScoreField(raw: string): number | null {
+  const trimmed = raw.trim().replace(',', '.');
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > 10) return null;
+  return Math.round(n * 100) / 100;
+}
+
+function calcLocalMetrics(
+  st: Pick<SubjectGradebookStudent, 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg'>,
+  term: GradebookTerm
+): {
+  termAvg: number | null;
+  yearAvg: number | null;
+  rating: MoetRating | null;
+  isComplete: boolean;
+} {
+  const txs = [st.tx1, st.tx2, st.tx3, st.tx4, st.tx5].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
+  let termAvg: number | null = null;
+  if (txs.length >= 1 && st.gk !== null && st.ck !== null) {
+    const sum = txs.reduce((a, b) => a + b, 0);
+    termAvg = Math.round(((sum + 2 * st.gk + 3 * st.ck) / (txs.length + 5)) * 10) / 10;
+  }
+  let yearAvg: number | null = null;
+  if (st.hk1Avg !== null && termAvg !== null) {
+    yearAvg = Math.round(((st.hk1Avg + 2 * termAvg) / 3) * 10) / 10;
+  }
+  const effective = term === 'CN' ? yearAvg : termAvg;
+  const isComplete = effective !== null;
+  let rating: MoetRating | null = null;
+  const displayScore = term === 'CN' ? yearAvg ?? termAvg : termAvg;
+  if (displayScore !== null) {
+    if (displayScore >= 8.0) rating = 'Tốt';
+    else if (displayScore >= 6.5) rating = 'Khá';
+    else if (displayScore >= 5.0) rating = 'Đạt';
+    else rating = 'Chưa đạt';
+  }
+  return { termAvg, yearAvg, rating, isComplete };
+}
+
+export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
+  user,
+  onRequireTeacherLogin,
+}) => {
+  const { showToast } = useToast();
+  const isTeacher = user?.role === 'teacher';
+
+  const [classes, setClasses] = useState<SubjectGradebookClass[]>([]);
+  const [selectedClassId, setSelectedClassId] = useState<string>('');
+  const [students, setStudents] = useState<SubjectGradebookStudent[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  // Controls
+  const [commentStyle, setCommentStyle] = useState<GradebookCommentStyle>('concise_vnedu');
+  const [autoAiOnComplete, setAutoAiOnComplete] = useState(true);
+  const [generatingIds, setGeneratingIds] = useState<Record<string, boolean>>({});
+  const [batchGenerating, setBatchGenerating] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [importingExcel, setImportingExcel] = useState(false);
+
+  // Modals
+  const [showNewClassModal, setShowNewClassModal] = useState(false);
+  const [newClassName, setNewClassName] = useState('');
+  const [newSubjectName, setNewSubjectName] = useState('Toán');
+  const [newSchoolYear, setNewSchoolYear] = useState('2025-2026');
+  const [newTerm, setNewTerm] = useState<GradebookTerm>('HK2');
+
+  const [showAddStudent, setShowAddStudent] = useState(false);
+  const [addCode, setAddCode] = useState('');
+  const [addName, setAddName] = useState('');
+
+  const [showPasteModal, setShowPasteModal] = useState(false);
+  const [pasteText, setPasteText] = useState('');
+
+  const excelInputRef = useRef<HTMLInputElement>(null);
+  const debounceTimersRef = useRef<Record<string, number>>({});
+  const autoAiRef = useRef(autoAiOnComplete);
+  const styleRef = useRef(commentStyle);
+  const studentsRef = useRef<SubjectGradebookStudent[]>(students);
+  const [scoreDrafts, setScoreDrafts] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    studentsRef.current = students;
+  }, [students]);
+
+  useEffect(() => {
+    autoAiRef.current = autoAiOnComplete;
+  }, [autoAiOnComplete]);
+
+  useEffect(() => {
+    styleRef.current = commentStyle;
+  }, [commentStyle]);
+
+  const selectedClass = useMemo(
+    () => classes.find((c) => c.id === selectedClassId) ?? null,
+    [classes, selectedClassId]
+  );
+
+  const loadClasses = useCallback(async () => {
+    if (!isTeacher) return;
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes');
+      setClasses(res.classes);
+      setSelectedClassId((prev) =>
+        prev && res.classes.some((c) => c.id === prev) ? prev : res.classes[0]?.id ?? ''
+      );
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể tải Sổ Điểm GVBM',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setLoading(false);
+    }
+  }, [isTeacher, showToast]);
+
+  const loadStudents = useCallback(
+    async (classId: string) => {
+      if (!isTeacher || !classId) return;
+      try {
+        const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
+          `/api/gradebook/classes/${classId}/students`
+        );
+        setStudents(res.students);
+        setScoreDrafts({});
+      } catch (err) {
+        showToast({
+          variant: 'error',
+          title: 'Không thể tải danh sách điểm',
+          description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+        });
+      }
+    },
+    [isTeacher, showToast]
+  );
+
+  useEffect(() => {
+    loadClasses();
+  }, [loadClasses]);
+
+  useEffect(() => {
+    if (selectedClassId) {
+      loadStudents(selectedClassId);
+    } else {
+      setStudents([]);
+    }
+  }, [selectedClassId, loadStudents]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(debounceTimersRef.current).forEach((t) => window.clearTimeout(t));
+    };
+  }, []);
+
+  if (!isTeacher) {
+    return (
+      <div className="rounded-2xl border border-blue-200 bg-white p-8 text-center shadow-sm space-y-3">
+        <BookOpenCheck className="h-10 w-10 text-blue-600 mx-auto" />
+        <h2 className="text-lg font-bold text-slate-900">Sổ Điểm &amp; Nhận Xét AI Dành Cho Giáo Viên Bộ Môn</h2>
+        <p className="text-sm text-slate-600 max-w-md mx-auto">
+          Tính năng này được bảo mật riêng cho từng tài khoản Giáo viên. Vui lòng đăng nhập bằng tài khoản Gmail Giáo viên để nhập điểm và sử dụng AI tự động viết nhận xét.
+        </p>
+        <button
+          type="button"
+          onClick={onRequireTeacherLogin}
+          className="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white hover:bg-blue-700 transition-colors"
+        >
+          Đăng nhập tài khoản Giáo viên
+        </button>
+      </div>
+    );
+  }
+
+  const triggerAiForStudent = async (classId: string, studentId: string) => {
+    setGeneratingIds((prev) => ({ ...prev, [studentId]: true }));
+    try {
+      const res = await apiFetch<{
+        generatedCount: number;
+        updatedStudents: SubjectGradebookStudent[];
+      }>(`/api/gradebook/classes/${classId}/ai-comments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          studentIds: [studentId],
+          style: styleRef.current,
+          overwriteExisting: true,
+        }),
+      });
+      if (res.updatedStudents.length > 0) {
+        const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
+        setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+      }
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'AI chưa thể viết nhận xét',
+        description: err instanceof Error ? err.message : 'Thầy/cô vui lòng thử lại.',
+      });
+    } finally {
+      setGeneratingIds((prev) => {
+        const next = { ...prev };
+        delete next[studentId];
+        return next;
+      });
+    }
+  };
+
+  const handleScoreChange = (
+    studentId: string,
+    field: 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg',
+    rawValue: string
+  ) => {
+    if (!selectedClass) return;
+    const trimmed = rawValue.trim();
+    if (trimmed !== '' && !/^\d{0,2}([.,]\d{0,2})?$/.test(trimmed)) {
+      return;
+    }
+
+    const draftKey = `${studentId}:${field}`;
+    const isTrailingSeparator = trimmed.endsWith('.') || trimmed.endsWith(',');
+    const parsed = parseScoreField(rawValue);
+
+    if (trimmed !== '' && parsed === null && !isTrailingSeparator) {
+      return;
+    }
+
+    setScoreDrafts((prev) => ({ ...prev, [draftKey]: rawValue }));
+
+    if (isTrailingSeparator) {
+      return;
+    }
+
+    const currentStudent = studentsRef.current.find((s) => s.id === studentId);
+    if (!currentStudent) return;
+
+    const updatedLocal: SubjectGradebookStudent = {
+      ...currentStudent,
+      [field]: parsed,
+    };
+    const metrics = calcLocalMetrics(updatedLocal, selectedClass.term);
+    updatedLocal.termAvg = metrics.termAvg;
+    updatedLocal.yearAvg = metrics.yearAvg;
+    updatedLocal.rating = metrics.rating;
+
+    setStudents((prev) => prev.map((s) => (s.id === studentId ? updatedLocal : s)));
+
+    if (debounceTimersRef.current[studentId]) {
+      window.clearTimeout(debounceTimersRef.current[studentId]);
+    }
+
+    const classIdSnapshot = selectedClass.id;
+    const termSnapshot = selectedClass.term;
+
+    debounceTimersRef.current[studentId] = window.setTimeout(async () => {
+      const latestStudent = studentsRef.current.find((s) => s.id === studentId);
+      if (!latestStudent) return;
+      try {
+        const saved = await apiFetch<{ student: SubjectGradebookStudent }>(
+          `/api/gradebook/students/${studentId}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              tx1: latestStudent.tx1,
+              tx2: latestStudent.tx2,
+              tx3: latestStudent.tx3,
+              tx4: latestStudent.tx4,
+              tx5: latestStudent.tx5 ?? null,
+              gk: latestStudent.gk,
+              ck: latestStudent.ck,
+              hk1Avg: latestStudent.hk1Avg,
+            }),
+          }
+        );
+        setStudents((prev) => prev.map((s) => (s.id === studentId ? saved.student : s)));
+
+        const savedMetrics = calcLocalMetrics(saved.student, termSnapshot);
+        if (autoAiRef.current && savedMetrics.isComplete) {
+          await triggerAiForStudent(classIdSnapshot, studentId);
+        }
+      } catch (err) {
+        showToast({
+          variant: 'error',
+          title: 'Lỗi lưu điểm',
+          description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+        });
+      }
+    }, 650);
+  };
+
+  const handleScoreBlur = (
+    studentId: string,
+    field: 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg'
+  ) => {
+    const draftKey = `${studentId}:${field}`;
+    setScoreDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[draftKey];
+      return next;
+    });
+  };
+
+  const handleCommentEdit = (studentId: string, text: string) => {
+    setStudents((prev) =>
+      prev.map((s) => (s.id === studentId ? { ...s, aiComment: text } : s))
+    );
+  };
+
+  const handleCommentBlur = async (student: SubjectGradebookStudent) => {
+    try {
+      await apiFetch(`/api/gradebook/students/${student.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ aiComment: student.aiComment }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleBatchAiComments = async (overwriteExisting: boolean) => {
+    if (!selectedClass) return;
+    setBatchGenerating(true);
+    try {
+      const res = await apiFetch<{
+        generatedCount: number;
+        updatedStudents: SubjectGradebookStudent[];
+      }>(`/api/gradebook/classes/${selectedClass.id}/ai-comments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          style: commentStyle,
+          overwriteExisting,
+        }),
+      });
+      const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
+      setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+      showToast({
+        variant: 'success',
+        title: `AI đã viết xong ${res.generatedCount} nhận xét`,
+        description: `Từng học sinh lớp ${selectedClass.className} đã có nhận xét cá nhân hóa đúng diễn biến điểm thành phần.`,
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Chưa thể viết nhận xét hàng loạt',
+        description: err instanceof Error ? err.message : 'Vui lòng kiểm tra điểm thành phần.',
+      });
+    } finally {
+      setBatchGenerating(false);
+    }
+  };
+
+  const handleTermChange = async (term: GradebookTerm) => {
+    if (!selectedClass || selectedClass.term === term) return;
+    try {
+      const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
+        `/api/gradebook/classes/${selectedClass.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ term }),
+        }
+      );
+      setClasses((prev) =>
+        prev.map((c) => (c.id === selectedClass.id ? res.gradebookClass : c))
+      );
+      await loadStudents(selectedClass.id);
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể đổi học kỳ',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    }
+  };
+
+  const handleCreateClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newClassName.trim()) return;
+    try {
+      const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
+        '/api/gradebook/classes',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            className: newClassName.trim(),
+            subjectName: newSubjectName.trim() || 'Toán',
+            schoolYear: newSchoolYear.trim() || '2025-2026',
+            term: newTerm,
+          }),
+        }
+      );
+      setClasses((prev) => [...prev, res.gradebookClass]);
+      setSelectedClassId(res.gradebookClass.id);
+      setShowNewClassModal(false);
+      setNewClassName('');
+      showToast({
+        variant: 'success',
+        title: `Đã tạo sổ điểm lớp ${res.gradebookClass.className}`,
+        description: 'Thầy/cô có thể thêm học sinh, dán từ Excel hoặc nhập file .xlsx ngay.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể tạo lớp mới',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    }
+  };
+
+  const handleAddStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedClass || !addName.trim()) return;
+    try {
+      const res = await apiFetch<{ student: SubjectGradebookStudent }>(
+        `/api/gradebook/classes/${selectedClass.id}/students`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            studentCode: addCode.trim(),
+            fullName: addName.trim(),
+          }),
+        }
+      );
+      setStudents((prev) => [...prev, res.student]);
+      setAddCode('');
+      setAddName('');
+      setShowAddStudent(false);
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể thêm học sinh',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    }
+  };
+
+  const handleDeleteStudent = async (id: string) => {
+    try {
+      await apiFetch(`/api/gradebook/students/${id}`, { method: 'DELETE' });
+      setStudents((prev) => prev.filter((s) => s.id !== id));
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể xóa học sinh',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    }
+  };
+
+  const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedClass) return;
+    setImportingExcel(true);
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          resolve(result.split(',')[1] || '');
+        };
+        reader.onerror = () => reject(new Error('Không thể đọc tệp Excel.'));
+        reader.readAsDataURL(file);
+      });
+
+      const parsed = await apiFetch<{ rows: Array<Partial<SubjectGradebookStudent>> }>(
+        '/api/gradebook/parse-excel',
+        {
+          method: 'POST',
+          body: JSON.stringify({ fileName: file.name, contentBase64: base64 }),
+        }
+      );
+
+      const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
+        `/api/gradebook/classes/${selectedClass.id}/students/batch`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ students: parsed.rows, replaceExisting: false }),
+        }
+      );
+
+      setStudents((prev) => [...prev, ...saved.students]);
+      showToast({
+        variant: 'success',
+        title: `Đã nhập ${saved.addedCount} học sinh từ Excel`,
+        description: 'Bấm "AI viết nhận xét cả lớp" để tạo nhận xét tự động cho tất cả học sinh đủ điểm.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Lỗi nhập tệp Excel',
+        description: err instanceof Error ? err.message : 'Vui lòng kiểm tra định dạng .xlsx.',
+      });
+    } finally {
+      setImportingExcel(false);
+    }
+  };
+
+  const handlePasteImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedClass || !pasteText.trim()) return;
+    const lines = pasteText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsedRows: Array<Partial<SubjectGradebookStudent>> = [];
+    for (const line of lines) {
+      const cols = line.split('\t').map((c) => c.trim());
+      if (cols.length === 1) {
+        parsedRows.push({ fullName: cols[0] });
+      } else {
+        // Format chuẩn vnEdu môn Toán (5 TX): Họ tên \t TX1 \t TX2 \t TX3 \t TX4 \t TX5 \t GK \t CK [\t HK1]
+        parsedRows.push({
+          fullName: cols[0],
+          tx1: parseScoreField(cols[1] ?? ''),
+          tx2: parseScoreField(cols[2] ?? ''),
+          tx3: parseScoreField(cols[3] ?? ''),
+          tx4: parseScoreField(cols[4] ?? ''),
+          tx5: parseScoreField(cols[5] ?? ''),
+          gk: parseScoreField(cols[6] ?? ''),
+          ck: parseScoreField(cols[7] ?? ''),
+          hk1Avg: parseScoreField(cols[8] ?? ''),
+        });
+      }
+    }
+
+    if (parsedRows.length === 0) return;
+    try {
+      const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
+        `/api/gradebook/classes/${selectedClass.id}/students/batch`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ students: parsedRows, replaceExisting: false }),
+        }
+      );
+      setStudents((prev) => [...prev, ...saved.students]);
+      setPasteText('');
+      setShowPasteModal(false);
+      showToast({
+        variant: 'success',
+        title: `Đã dán thêm ${saved.addedCount} học sinh`,
+        description: 'Thầy/cô có thể bấm "AI viết nhận xét cả lớp" ngay bây giờ.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Lỗi nhập danh sách',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    }
+  };
+
+  const handleExportExcel = async () => {
+    if (!selectedClass) return;
+    setExporting(true);
+    try {
+      await downloadBinaryFile(
+        `/api/gradebook/classes/${selectedClass.id}/export-excel`,
+        `SoDiem-GVBM-${selectedClass.className}-${selectedClass.term}.xlsx`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      showToast({
+        variant: 'success',
+        title: 'Đã xuất file Excel Sổ Điểm GVBM',
+        description: 'File gồm đầy đủ 5 cột TX (TX1–TX5), GK, CK, ĐTB Thông tư 22 và cột Nhận xét AI khớp vnEdu.vn.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Lỗi xuất Excel',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCopyOne = (st: SubjectGradebookStudent) => {
+    if (!st.aiComment.trim()) return;
+    navigator.clipboard.writeText(st.aiComment.trim());
+    setCopiedId(st.id);
+    setTimeout(() => setCopiedId(null), 1600);
+  };
+
+  const handleCopyAllComments = () => {
+    const lines = students.map((s) => s.aiComment.trim() || '');
+    navigator.clipboard.writeText(lines.join('\n'));
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 2000);
+    showToast({
+      variant: 'success',
+      title: 'Đã chép toàn bộ cột Nhận xét',
+      description: 'Thầy/cô chỉ cần bấm Ctrl+V vào ô đầu tiên của cột Nhận xét trên Excel / vnEdu!',
+    });
+  };
+
+  const stats = useMemo(() => {
+    const term = selectedClass?.term ?? 'HK2';
+    let complete = 0;
+    let commented = 0;
+    let tot = 0;
+    let kha = 0;
+    let dat = 0;
+    let chuaDat = 0;
+    students.forEach((s) => {
+      const m = calcLocalMetrics(s, term);
+      if (m.isComplete) complete += 1;
+      if (s.aiComment.trim()) commented += 1;
+      if (m.rating === 'Tốt') tot += 1;
+      else if (m.rating === 'Khá') kha += 1;
+      else if (m.rating === 'Đạt') dat += 1;
+      else if (m.rating === 'Chưa đạt') chuaDat += 1;
+    });
+    return { complete, commented, tot, kha, dat, chuaDat };
+  }, [students, selectedClass]);
+
+  const isYearMode = selectedClass?.term === 'CN';
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Class / Term Switcher */}
+      <section className="rounded-2xl border border-blue-200 bg-white p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
+              Sổ Điểm GVBM &amp; AI Tự Viết Nhận Xét
+            </h1>
+            <p className="mt-1 text-xs sm:text-sm text-slate-600">
+              Nhập đủ điểm thành phần (ít nhất 1 điểm TX + GK + CK{isYearMode ? ' + ĐTB HK1' : ''}) — AI tự động tính ĐTB chuẩn Thông tư 22 và viết nhận xét cá nhân hóa cho từng học sinh.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowNewClassModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 transition-colors"
+            >
+              <Plus className="h-4 w-4" />
+              Thêm lớp dạy
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyAllComments}
+              disabled={students.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:text-blue-700 disabled:opacity-45 transition-colors"
+              title="Sao chép cả cột nhận xét để dán 1 phát vào Excel hoặc vnEdu"
+            >
+              {copiedAll ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+              {copiedAll ? 'Đã chép cột nhận xét' : 'Chép cả cột nhận xét'}
+            </button>
+            <button
+              type="button"
+              disabled={exporting || !selectedClass}
+              onClick={handleExportExcel}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+            >
+              {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              Xuất Excel (.xlsx)
+            </button>
+          </div>
+        </div>
+
+        {/* Class tabs + Term switcher + AI Settings */}
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {classes.map((cls) => (
+              <button
+                key={cls.id}
+                type="button"
+                onClick={() => setSelectedClassId(cls.id)}
+                className={`rounded-xl px-3.5 py-1.5 text-xs font-bold border transition-colors ${
+                  cls.id === selectedClassId
+                    ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-blue-300'
+                }`}
+              >
+                Lớp {cls.className} · {cls.subjectName}
+              </button>
+            ))}
+          </div>
+
+          {selectedClass && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-0.5">
+                {TERM_OPTIONS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => handleTermChange(t.id)}
+                    className={`rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                      selectedClass.term === t.id
+                        ? 'bg-white text-blue-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* AI Control Bar */}
+        <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-bold text-indigo-950">
+              <input
+                type="checkbox"
+                checked={autoAiOnComplete}
+                onChange={(e) => setAutoAiOnComplete(e.target.checked)}
+                className="h-4 w-4 rounded border-indigo-300 text-blue-600 focus:ring-blue-500"
+              />
+              <span>Tự động gọi AI viết nhận xét ngay khi nhập đủ điểm thành phần</span>
+            </label>
+
+            <select
+              value={commentStyle}
+              onChange={(e) => setCommentStyle(e.target.value as GradebookCommentStyle)}
+              className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-blue-500 focus:outline-none"
+            >
+              {STYLE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  Văn phong: {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={batchGenerating || !selectedClass}
+              onClick={() => handleBatchAiComments(false)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:brightness-110 disabled:opacity-50 transition-all"
+            >
+              {batchGenerating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+              )}
+              AI viết nhận xét học sinh chưa có
+            </button>
+            <button
+              type="button"
+              disabled={batchGenerating || !selectedClass}
+              onClick={() => handleBatchAiComments(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300 bg-white px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 transition-colors"
+              title="Viết lại toàn bộ nhận xét cho tất cả học sinh đủ điểm theo văn phong đang chọn"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Viết lại cả lớp
+            </button>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip & Quick Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3 text-slate-600 tabular-nums">
+            <span>
+              Sĩ số: <strong className="text-slate-900">{students.length}</strong>
+            </span>
+            <span>·</span>
+            <span>
+              Đủ điểm: <strong className="text-blue-700">{stats.complete}/{students.length}</strong>
+            </span>
+            <span>·</span>
+            <span>
+              Đã có nhận xét: <strong className="text-emerald-700">{stats.commented}</strong>
+            </span>
+            <span>·</span>
+            <span className="text-emerald-700 font-semibold">Tốt: {stats.tot}</span>
+            <span className="text-blue-700 font-semibold">Khá: {stats.kha}</span>
+            <span className="text-amber-700 font-semibold">Đạt: {stats.dat}</span>
+            <span className="text-rose-700 font-semibold">Chưa đạt: {stats.chuaDat}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={excelInputRef}
+              type="file"
+              accept=".xlsx"
+              onChange={handleExcelUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={importingExcel || !selectedClass}
+              onClick={() => excelInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:text-blue-700 transition-colors"
+            >
+              {importingExcel ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              Nhập từ Excel (.xlsx)
+            </button>
+            <button
+              type="button"
+              disabled={!selectedClass}
+              onClick={() => setShowPasteModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-400 hover:text-blue-700 transition-colors"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              Dán nhanh từ Excel
+            </button>
+            <button
+              type="button"
+              disabled={!selectedClass}
+              onClick={() => setShowAddStudent(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Thêm học sinh
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Gradebook Spreadsheet Table */}
+      <section className="rounded-2xl border border-blue-200 bg-white shadow-sm overflow-hidden">
+        {loading ? (
+          <div className="p-10 text-center text-sm text-slate-500">Đang tải sổ điểm...</div>
+        ) : students.length === 0 ? (
+          <div className="p-10 text-center space-y-2">
+            <div className="text-sm font-semibold text-slate-800">
+              Lớp {selectedClass?.className} chưa có học sinh nào.
+            </div>
+            <p className="text-xs text-slate-500">
+              Thầy/cô có thể bấm <strong>Thêm học sinh</strong>, <strong>Dán nhanh từ Excel</strong> hoặc <strong>Nhập từ Excel (.xlsx)</strong> ở phía trên.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                  <th className="py-3 px-2.5 text-center w-10">STT</th>
+                  <th className="py-3 px-3 min-w-[180px]">Họ và tên học sinh</th>
+                  <th className="py-3 px-1.5 text-center w-14">TX1</th>
+                  <th className="py-3 px-1.5 text-center w-14">TX2</th>
+                  <th className="py-3 px-1.5 text-center w-14">TX3</th>
+                  <th className="py-3 px-1.5 text-center w-14">TX4</th>
+                  <th className="py-3 px-1.5 text-center w-14">TX5</th>
+                  <th className="py-3 px-1.5 text-center w-16 text-blue-700">GK (×2)</th>
+                  <th className="py-3 px-1.5 text-center w-16 text-indigo-700">CK (×3)</th>
+                  {isYearMode && (
+                    <th className="py-3 px-1.5 text-center w-18 text-purple-700">ĐTB HK1</th>
+                  )}
+                  <th className="py-3 px-2 text-center w-20 bg-blue-50/70 text-blue-900">
+                    {isYearMode ? 'ĐTB CN' : 'ĐTB Môn'}
+                  </th>
+                  <th className="py-3 px-2 text-center w-24">Mức TT22</th>
+                  <th className="py-3 px-3 min-w-[330px]">Nhận xét GVBM (AI tự viết theo điểm)</th>
+                  <th className="py-3 px-2 text-center w-12">Xóa</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {students.map((st, idx) => {
+                  const metrics = calcLocalMetrics(st, selectedClass?.term ?? 'HK2');
+                  const finalAvg = isYearMode ? metrics.yearAvg ?? metrics.termAvg : metrics.termAvg;
+                  const isBusy = Boolean(generatingIds[st.id]);
+
+                  const renderScoreInput = (
+                    field: 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg',
+                    highlightClass = ''
+                  ) => {
+                    const draftKey = `${st.id}:${field}`;
+                    const fieldVal = st[field];
+                    const value =
+                      draftKey in scoreDrafts
+                        ? scoreDrafts[draftKey]
+                        : fieldVal !== null && fieldVal !== undefined
+                          ? String(fieldVal)
+                          : '';
+                    return (
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={value}
+                        onChange={(e) => handleScoreChange(st.id, field, e.target.value)}
+                        onBlur={() => handleScoreBlur(st.id, field)}
+                        placeholder="–"
+                        className={`w-13 rounded-lg border border-slate-200 px-1.5 py-1.5 text-center text-xs font-semibold tabular-nums text-slate-900 focus:border-blue-500 focus:bg-blue-50/30 focus:outline-none ${highlightClass}`}
+                      />
+                    );
+                  };
+
+                  return (
+                    <tr key={st.id} className="hover:bg-slate-50/70 transition-colors align-top">
+                      <td className="py-2.5 px-2.5 text-center text-slate-500 font-semibold tabular-nums pt-3.5">
+                        {idx + 1}
+                      </td>
+                      <td className="py-2.5 px-3 pt-3">
+                        <div className="font-bold text-slate-900">{st.fullName}</div>
+                        {st.studentCode && (
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                            {st.studentCode}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-1 text-center">{renderScoreInput('tx1')}</td>
+                      <td className="py-2.5 px-1 text-center">{renderScoreInput('tx2')}</td>
+                      <td className="py-2.5 px-1 text-center">{renderScoreInput('tx3')}</td>
+                      <td className="py-2.5 px-1 text-center">{renderScoreInput('tx4')}</td>
+                      <td className="py-2.5 px-1 text-center">{renderScoreInput('tx5')}</td>
+                      <td className="py-2.5 px-1 text-center">
+                        {renderScoreInput('gk', 'border-blue-200 bg-blue-50/20')}
+                      </td>
+                      <td className="py-2.5 px-1 text-center">
+                        {renderScoreInput('ck', 'border-indigo-200 bg-indigo-50/20')}
+                      </td>
+                      {isYearMode && (
+                        <td className="py-2.5 px-1 text-center">
+                          {renderScoreInput('hk1Avg', 'border-purple-200 bg-purple-50/20')}
+                        </td>
+                      )}
+                      <td className="py-2.5 px-2 text-center bg-blue-50/35 pt-3.5">
+                        {finalAvg !== null ? (
+                          <span className="text-sm font-extrabold text-blue-900 tabular-nums">
+                            {finalAvg.toFixed(1)}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Chưa đủ</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 text-center pt-3">
+                        {metrics.rating ? (
+                          <span
+                            className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-bold ${RATING_BADGE[metrics.rating]}`}
+                          >
+                            {metrics.rating}
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        <div className="flex items-start gap-1.5">
+                          <div className="relative flex-1">
+                            <textarea
+                              rows={2}
+                              value={st.aiComment}
+                              onChange={(e) => handleCommentEdit(st.id, e.target.value)}
+                              onBlur={() => handleCommentBlur(st)}
+                              placeholder={
+                                metrics.isComplete
+                                  ? 'Bấm nút cây đũa AI bên cạnh để viết nhận xét...'
+                                  : `Nhập đủ ít nhất 1 TX + GK + CK${isYearMode ? ' + HK1' : ''} để AI tự viết nhận xét...`
+                              }
+                              className="w-full resize-y rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 leading-relaxed focus:border-blue-500 focus:outline-none"
+                            />
+                            {isBusy && (
+                              <div className="absolute inset-0 flex items-center justify-center gap-1.5 rounded-lg bg-white/85 text-xs font-semibold text-blue-700">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                AI đang viết nhận xét...
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex flex-col gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={!metrics.isComplete || isBusy || !selectedClass}
+                              onClick={() => selectedClass && triggerAiForStudent(selectedClass.id, st.id)}
+                              title="AI viết / viết lại nhận xét cho học sinh này"
+                              className="rounded-lg border border-indigo-200 bg-indigo-50 p-1.5 text-indigo-700 hover:bg-indigo-100 disabled:opacity-35 transition-colors"
+                            >
+                              <Wand2 className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!st.aiComment.trim()}
+                              onClick={() => handleCopyOne(st)}
+                              title="Sao chép nhận xét này"
+                              className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-blue-300 hover:text-blue-700 disabled:opacity-35 transition-colors"
+                            >
+                              {copiedId === st.id ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-2 text-center pt-3">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteStudent(st.id)}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition-colors"
+                          title="Xóa dòng học sinh này"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Modal: Create new teaching class */}
+      {showNewClassModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handleCreateClass}
+            className="w-full max-w-md rounded-2xl border border-blue-200 bg-white p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Tạo sổ điểm lớp giảng dạy mới</h3>
+              <button
+                type="button"
+                onClick={() => setShowNewClassModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Tên lớp *</label>
+                <input
+                  type="text"
+                  required
+                  value={newClassName}
+                  onChange={(e) => setNewClassName(e.target.value)}
+                  placeholder="VD: 12A2"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Môn học</label>
+                <input
+                  type="text"
+                  value={newSubjectName}
+                  onChange={(e) => setNewSubjectName(e.target.value)}
+                  placeholder="Toán"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Năm học</label>
+                <input
+                  type="text"
+                  value={newSchoolYear}
+                  onChange={(e) => setNewSchoolYear(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Kỳ đánh giá</label>
+                <select
+                  value={newTerm}
+                  onChange={(e) => setNewTerm(e.target.value as GradebookTerm)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                >
+                  {TERM_OPTIONS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewClassModal(false)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+              >
+                Tạo sổ điểm
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Add single student */}
+      {showAddStudent && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handleAddStudent}
+            className="w-full max-w-md rounded-2xl border border-blue-200 bg-white p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Thêm học sinh vào lớp {selectedClass?.className}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddStudent(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Họ và tên học sinh *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={addName}
+                  onChange={(e) => setAddName(e.target.value)}
+                  placeholder="VD: Nguyễn Minh Anh"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Mã học sinh (không bắt buộc)
+                </label>
+                <input
+                  type="text"
+                  value={addCode}
+                  onChange={(e) => setAddCode(e.target.value)}
+                  placeholder="VD: BL1205"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddStudent(false)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+              >
+                Thêm học sinh
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Quick Paste from Excel / vnEdu */}
+      {showPasteModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4">
+          <form
+            onSubmit={handlePasteImport}
+            className="w-full max-w-xl rounded-2xl border border-blue-200 bg-white p-5 shadow-2xl space-y-3.5"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Dán nhanh danh sách &amp; điểm từ Excel / vnEdu
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPasteModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Thầy/cô có thể bôi đen và copy trực tiếp từ Excel / vnEdu theo thứ tự cột:{' '}
+              <strong>Họ tên [Tab] TX1 [Tab] TX2 [Tab] TX3 [Tab] TX4 [Tab] TX5 [Tab] GK [Tab] CK</strong> (hoặc chỉ dán riêng cột <strong>Họ tên</strong> mỗi dòng 1 em).
+            </p>
+            <textarea
+              rows={7}
+              required
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder={'Nguyễn Văn An\t8.5\t9.0\t8.0\t8.5\t9.0\t8.5\t9.0\nTrần Thị Bình\t7.0\t7.5\t8.0\t\t\t7.0\t8.0'}
+              className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPasteModal(false)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+              >
+                Nhập vào sổ điểm
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};
