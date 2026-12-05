@@ -3,7 +3,7 @@ import { ArrowLeft, LogOut, Menu, X } from 'lucide-react';
 import { MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { apiFetch, setAuthToken } from './lib/api.ts';
-import { auth } from './lib/firebase.ts';
+import { auth, isAuthFlowInProgress } from './lib/firebase.ts';
 import { getFirestoreUserProfile } from './lib/firestoreStore.ts';
 import { MathBackdrop } from './components/MathBackdrop.tsx';
 import { ToastProvider } from './components/ToastProvider.tsx';
@@ -156,6 +156,9 @@ export default function App() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
+        if (isAuthFlowInProgress()) {
+          return;
+        }
         try {
           const [idToken, profile] = await Promise.all([
             fbUser.getIdToken(),

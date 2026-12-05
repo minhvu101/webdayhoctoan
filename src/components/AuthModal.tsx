@@ -12,7 +12,12 @@ import {
 } from 'lucide-react';
 import { signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { apiFetch, setAuthToken } from '../lib/api.ts';
-import { auth, googleProvider } from '../lib/firebase.ts';
+import {
+  auth,
+  firebaseProjectId,
+  googleProvider,
+  setAuthFlowInProgress,
+} from '../lib/firebase.ts';
 import {
   createFirestoreUserProfile,
   getFirestoreUserProfile,
@@ -37,6 +42,89 @@ interface AuthModalProps {
 
 const GRADE_PREFIXES = ['10A', '11A', '12A'];
 
+interface ParsedAuthError {
+  message: string;
+  unauthorizedDomain?: string;
+}
+
+function parseGoogleAuthError(err: unknown, fallbackMessage: string): ParsedAuthError {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  const combined = `${code} ${rawMessage}`.toLowerCase();
+
+  if (code === 'auth/unauthorized-domain' || combined.includes('auth/unauthorized-domain')) {
+    const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+    return {
+      message: `Tên miền "${hostname || 'hiện tại'}" chưa được cấp phép đăng nhập Google trong Firebase Authentication.`,
+      unauthorizedDomain: hostname || undefined,
+    };
+  }
+  if (code === 'auth/popup-blocked' || combined.includes('auth/popup-blocked')) {
+    return {
+      message:
+        'Trình duyệt đang chặn cửa sổ bật lên (Pop-up) đăng nhập Google. Vui lòng cho phép Pop-up cho trang web này rồi bấm lại.',
+    };
+  }
+  if (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request' ||
+    combined.includes('auth/popup-closed-by-user') ||
+    combined.includes('auth/cancelled-popup-request')
+  ) {
+    return {
+      message: 'Cửa sổ chọn tài khoản Google đã bị đóng trước khi hoàn tất. Vui lòng bấm lại để xác thực Gmail.',
+    };
+  }
+  if (code === 'auth/network-request-failed' || combined.includes('auth/network-request-failed')) {
+    return {
+      message: 'Không thể kết nối đến máy chủ Google/Firebase. Vui lòng kiểm tra kết nối mạng và thử lại.',
+    };
+  }
+  if (code === 'auth/operation-not-allowed' || combined.includes('auth/operation-not-allowed')) {
+    return {
+      message: 'Phương thức đăng nhập Google chưa được bật trong Firebase Authentication của dự án.',
+    };
+  }
+  if (code === 'auth/too-many-requests' || combined.includes('auth/too-many-requests')) {
+    return {
+      message: 'Bạn vừa thử đăng nhập quá nhiều lần liên tiếp. Vui lòng đợi vài phút rồi thử lại.',
+    };
+  }
+  if (code === 'auth/user-disabled' || combined.includes('auth/user-disabled')) {
+    return {
+      message: 'Tài khoản Gmail này hiện đang bị vô hiệu hóa trong hệ thống.',
+    };
+  }
+
+  // Parse structured FirestoreErrorInfo JSON if thrown by handleFirestoreError
+  if (rawMessage.startsWith('{') && rawMessage.includes('"operationType"')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as { error?: string };
+      const inner = (parsed.error || '').toLowerCase();
+      if (inner.includes('permission-denied') || inner.includes('missing or insufficient permissions')) {
+        return {
+          message:
+            'Không đủ quyền lưu hồ sơ tài khoản trên Firebase Firestore. Vui lòng kiểm tra tài khoản Google đã xác minh email và thử lại.',
+        };
+      }
+      if (inner.includes('offline') || inner.includes('unavailable')) {
+        return {
+          message: 'Không thể kết nối tới cơ sở dữ liệu Firebase Firestore. Vui lòng thử lại sau giây lát.',
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  return {
+    message: rawMessage || fallbackMessage,
+  };
+}
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   open,
   initialMode = 'register',
@@ -52,6 +140,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [className, setClassName] = useState('');
   const [pendingStep, setPendingStep] = useState<PendingGoogleProfile | null>(pendingGoogle);
   const [error, setError] = useState('');
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [loading, setLoading] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
 
@@ -67,6 +157,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setClassName(pendingGoogle?.existingProfile?.className || '');
       setPendingStep(pendingGoogle);
       setError('');
+      setUnauthorizedDomain(null);
+      setCopiedDomain(false);
     }
   }, [open, initialMode, defaultRole, pendingGoogle]);
 
@@ -121,11 +213,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const validationErr = validateProfileFields(role, fullName, className);
     if (validationErr) {
       setError(validationErr);
+      setUnauthorizedDomain(null);
       return;
     }
 
     setError('');
+    setUnauthorizedDomain(null);
     setLoading(true);
+    setAuthFlowInProgress(true);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const fbUser = cred.user;
@@ -150,7 +245,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           setFullName(cleanName || profile.name);
           setClassName('');
           setError('Tài khoản Học sinh này cần bổ sung tên Lớp (VD: 10A1, 11A2, 12A1) trước khi vào web.');
-          setLoading(false);
           return;
         }
         await updateFirestoreUserProfile({
@@ -169,12 +263,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onSuccess(finalUser);
       onClose();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể đăng ký bằng Gmail Google. Vui lòng thử lại.'
+      const parsed = parseGoogleAuthError(
+        err,
+        'Không thể đăng ký bằng Gmail Google. Vui lòng thử lại.'
       );
+      setError(parsed.message);
+      setUnauthorizedDomain(parsed.unauthorizedDomain ?? null);
     } finally {
+      setAuthFlowInProgress(false);
       setLoading(false);
     }
   };
@@ -182,7 +278,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   // TAB 2: Login existing Google account — if Gmail has no profile yet (or student lacks class), force completion step!
   const handleGoogleLogin = async () => {
     setError('');
+    setUnauthorizedDomain(null);
     setLoading(true);
+    setAuthFlowInProgress(true);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const fbUser = cred.user;
@@ -209,12 +307,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onSuccess(finalUser);
       onClose();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể đăng nhập bằng Google. Vui lòng thử lại.'
+      const parsed = parseGoogleAuthError(
+        err,
+        'Không thể đăng nhập bằng Google. Vui lòng thử lại.'
       );
+      setError(parsed.message);
+      setUnauthorizedDomain(parsed.unauthorizedDomain ?? null);
     } finally {
+      setAuthFlowInProgress(false);
       setLoading(false);
     }
   };
@@ -228,11 +328,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const validationErr = validateProfileFields(effectiveRole, fullName, className);
     if (validationErr) {
       setError(validationErr);
+      setUnauthorizedDomain(null);
       return;
     }
 
     setError('');
+    setUnauthorizedDomain(null);
     setLoading(true);
+    setAuthFlowInProgress(true);
     try {
       const { fbUser, existingProfile } = pendingStep;
       const cleanName = fullName.trim();
@@ -265,12 +368,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onSuccess(finalUser);
       onClose();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể lưu hồ sơ đăng ký. Vui lòng thử lại.'
+      const parsed = parseGoogleAuthError(
+        err,
+        'Không thể lưu hồ sơ đăng ký. Vui lòng thử lại.'
       );
+      setError(parsed.message);
+      setUnauthorizedDomain(parsed.unauthorizedDomain ?? null);
     } finally {
+      setAuthFlowInProgress(false);
       setLoading(false);
     }
   };
@@ -280,6 +385,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setAuthToken(null);
     setPendingStep(null);
     setError('');
+    setUnauthorizedDomain(null);
     onClose();
   };
 
@@ -287,6 +393,63 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     navigator.clipboard.writeText(window.location.origin);
     setCopiedInvite(true);
     setTimeout(() => setCopiedInvite(false), 2000);
+  };
+
+  const copyUnauthorizedDomain = () => {
+    if (!unauthorizedDomain) return;
+    navigator.clipboard.writeText(unauthorizedDomain);
+    setCopiedDomain(true);
+    setTimeout(() => setCopiedDomain(false), 2000);
+  };
+
+  const renderErrorBox = () => {
+    if (!error) return null;
+    const firebaseSettingsUrl = firebaseProjectId
+      ? `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`
+      : 'https://console.firebase.google.com/';
+    return (
+      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 space-y-2">
+        <div className="font-semibold leading-relaxed">{error}</div>
+        {unauthorizedDomain && (
+          <div className="rounded-lg border border-rose-200/80 bg-white/90 p-2.5 text-[11px] text-slate-700 space-y-1.5">
+            <div className="font-semibold text-slate-900">
+              Cách mở khóa tên miền này trên Firebase (1 phút):
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+              <code className="font-mono text-[11px] text-slate-900 truncate">
+                {unauthorizedDomain}
+              </code>
+              <button
+                type="button"
+                onClick={copyUnauthorizedDomain}
+                className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-blue-700 shrink-0"
+              >
+                {copiedDomain ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {copiedDomain ? 'Đã chép' : 'Sao chép'}
+              </button>
+            </div>
+            <ol className="list-decimal list-inside space-y-0.5 text-slate-600 leading-relaxed">
+              <li>
+                Mở{' '}
+                <a
+                  href={firebaseSettingsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-semibold text-blue-700 underline hover:text-blue-800"
+                >
+                  Firebase Console → Authentication → Settings
+                </a>
+                .
+              </li>
+              <li>
+                Chọn mục <strong>Authorized domains</strong> → bấm <strong>Add domain</strong> và dán tên miền vừa sao chép.
+              </li>
+              <li>Tải lại trang (F5) rồi bấm xác thực Gmail lại.</li>
+            </ol>
+          </div>
+        )}
+      </div>
+    );
   };
 
   const googleSvg = (
@@ -441,11 +604,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             )}
 
-            {error && (
-              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
-                {error}
-              </div>
-            )}
+            {renderErrorBox()}
 
             <div className="flex items-center gap-2 pt-1">
               <button
@@ -597,11 +756,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 )}
 
-                {error && (
-                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
-                    {error}
-                  </div>
-                )}
+                {renderErrorBox()}
 
                 <button
                   type="submit"
@@ -620,11 +775,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   Dành cho Giáo viên và Học sinh <strong>đã đăng ký hồ sơ trên web</strong>. Bấm nút bên dưới để chọn đúng tài khoản Gmail và vào học/làm việc ngay.
                 </p>
 
-                {error && (
-                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
-                    {error}
-                  </div>
-                )}
+                {renderErrorBox()}
 
                 <button
                   type="button"
