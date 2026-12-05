@@ -3,7 +3,21 @@ import path from 'path';
 import express from 'express';
 import http from 'http';
 import cookieParser from 'cookie-parser';
-import { getDb, saveDb, sanitizeUser } from './server/db.ts';
+import {
+  getDb,
+  registerDbSaveListener,
+  saveDb,
+  saveDbLocalOnly,
+  sanitizeUser,
+} from './server/db.ts';
+import {
+  checkSupabaseStatus,
+  hydrateDbFromSupabaseOnBoot,
+  pullDbFromSupabase,
+  pushDbToSupabase,
+  scheduleAutoSyncToSupabase,
+  SUPABASE_SCHEMA_SQL,
+} from './server/supabase.ts';
 import {
   attachUser,
   COOKIE_NAME,
@@ -3161,6 +3175,66 @@ async function startServer() {
     });
   });
 
+  // ==========================================
+  // 9. SUPABASE CLOUD DATABASE SYNC (Teacher Only)
+  // ==========================================
+  app.get('/api/supabase/status', requireTeacher, async (_req: AuthedRequest, res) => {
+    try {
+      const status = await checkSupabaseStatus();
+      res.json({
+        status,
+        schemaSql: SUPABASE_SCHEMA_SQL,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái kết nối Supabase.',
+      });
+    }
+  });
+
+  app.post('/api/supabase/push', requireTeacher, async (_req: AuthedRequest, res) => {
+    try {
+      const db = getDb();
+      const result = await pushDbToSupabase(db, 'push');
+      const status = await checkSupabaseStatus();
+      res.json({
+        ok: true,
+        ...result,
+        status,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Không thể đẩy dữ liệu lên Supabase. Thầy hãy kiểm tra đã chạy mã SQL tạo bảng chưa.',
+      });
+    }
+  });
+
+  app.post('/api/supabase/pull', requireTeacher, async (_req: AuthedRequest, res) => {
+    try {
+      const { db, totalRows, pulledAt } = await pullDbFromSupabase(getDb());
+      if (totalRows > 0) {
+        saveDbLocalOnly(db);
+      }
+      const status = await checkSupabaseStatus();
+      res.json({
+        ok: true,
+        totalRows,
+        pulledAt,
+        status,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải dữ liệu từ Supabase về ứng dụng.',
+      });
+    }
+  });
+
   // Healthcheck endpoint for uptime monitoring
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -3250,8 +3324,13 @@ async function startServer() {
     }
   );
 
+  registerDbSaveListener((dbSnapshot) => {
+    scheduleAutoSyncToSupabase(dbSnapshot);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    void hydrateDbFromSupabaseOnBoot(getDb, saveDbLocalOnly);
   });
 }
 

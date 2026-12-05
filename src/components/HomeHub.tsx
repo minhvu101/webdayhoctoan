@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { motion, type Variants } from 'motion/react';
 import {
   Bot,
@@ -16,8 +16,13 @@ import {
   ArrowRight,
   Trophy,
   NotebookPen,
+  Cloud,
 } from 'lucide-react';
 import type { User } from '../types.ts';
+
+const SupabaseSyncModal = lazy(() =>
+  import('./SupabaseSyncModal.tsx').then((m) => ({ default: m.SupabaseSyncModal }))
+);
 
 export type AppSection =
   | 'home'
@@ -73,6 +78,7 @@ const cardTap = {
 
 export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth }) => {
   const [copiedLink, setCopiedLink] = useState(false);
+  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
 
   const handleCopyInvite = () => {
     navigator.clipboard.writeText(window.location.origin);
@@ -159,13 +165,24 @@ export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth }
           className="xl:col-span-7 flex flex-col justify-between space-y-3.5"
         >
           {/* Teacher Zone Header */}
-          <div className="px-1">
-            <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-amber-300 leading-tight">
-              KHU VỰC DÀNH CHO GIÁO VIÊN
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-300">
-              Trợ lý AI đắc lực GDPT 2018 · Bộ Kết nối tri thức
-            </p>
+          <div className="px-1 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-amber-300 leading-tight">
+                KHU VỰC DÀNH CHO GIÁO VIÊN
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-300">
+                Trợ lý AI đắc lực GDPT 2018 · Bộ Kết nối tri thức
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSupabaseModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 hover:border-emerald-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+              title="Quản lý kết nối & đồng bộ cơ sở dữ liệu Supabase"
+            >
+              <Cloud className="h-3.5 w-3.5 text-emerald-300" />
+              Dữ liệu Supabase
+            </button>
           </div>
 
           {/* 2-Column Compact Grid of 6 Core Teacher Tools */}
@@ -588,6 +605,16 @@ export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth }
           </motion.div>
         </motion.section>
       </div>
+      {supabaseModalOpen && (
+        <Suspense fallback={null}>
+          <SupabaseSyncModal
+            isOpen={supabaseModalOpen}
+            user={user}
+            onClose={() => setSupabaseModalOpen(false)}
+            onOpenAuth={onOpenAuth}
+          />
+        </Suspense>
+      )}
     </motion.div>
   );
 };

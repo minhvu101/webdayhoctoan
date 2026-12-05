@@ -495,7 +495,16 @@ export function getDb(): DatabaseSchema {
   }
 }
 
-export function saveDb(db: DatabaseSchema): void {
+type DbSaveListener = (db: DatabaseSchema) => void;
+const dbSaveListeners: DbSaveListener[] = [];
+
+export function registerDbSaveListener(listener: DbSaveListener): void {
+  if (!dbSaveListeners.includes(listener)) {
+    dbSaveListeners.push(listener);
+  }
+}
+
+export function saveDbLocalOnly(db: DatabaseSchema): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -503,6 +512,17 @@ export function saveDb(db: DatabaseSchema): void {
   fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
   fs.renameSync(tmpFile, DB_FILE);
   cachedDb = db;
+}
+
+export function saveDb(db: DatabaseSchema): void {
+  saveDbLocalOnly(db);
+  for (const listener of dbSaveListeners) {
+    try {
+      listener(db);
+    } catch {
+      // keep local save resilient
+    }
+  }
 }
 
 export function sanitizeUser(u: StoredUser): User {
