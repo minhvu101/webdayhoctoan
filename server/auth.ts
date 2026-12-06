@@ -134,6 +134,71 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFi
   };
 }
 
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || !storedHash.startsWith('scrypt$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+interface RateLimitEntry {
+  count: number;
+  resetAt: number;
+}
+
+const authRateBuckets = new Map<string, RateLimitEntry>();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_ATTEMPTS = 15;
+
+export function checkAuthRateLimit(key: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  if (authRateBuckets.size > 2000) {
+    for (const [k, entry] of authRateBuckets.entries()) {
+      if (entry.resetAt <= now) authRateBuckets.delete(k);
+    }
+  }
+  const existing = authRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    return { allowed: true };
+  }
+  if (existing.count >= AUTH_MAX_ATTEMPTS) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true };
+}
+
+export function recordAuthFailure(key: string): void {
+  const now = Date.now();
+  const existing = authRateBuckets.get(key);
+  if (!existing || existing.resetAt <= now) {
+    authRateBuckets.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+  } else {
+    existing.count += 1;
+  }
+}
+
+export function clearAuthFailures(key: string): void {
+  authRateBuckets.delete(key);
+}
+
 interface TokenPayload {
   userId: string;
   exp: number;
@@ -205,7 +270,7 @@ export function attachUser(req: AuthedRequest, _res: Response, next: NextFunctio
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.user) {
-    res.status(401).json({ error: 'Vui lòng đăng nhập bằng tài khoản Google chính thức để sử dụng tính năng này.' });
+    res.status(401).json({ error: 'Vui lòng đăng nhập tài khoản để sử dụng tính năng này.' });
     return;
   }
   next();
@@ -213,7 +278,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
 
 export function requireTeacher(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.user) {
-    res.status(401).json({ error: 'Vui lòng đăng nhập tài khoản Giáo viên bằng Google.' });
+    res.status(401).json({ error: 'Vui lòng đăng nhập tài khoản Giáo viên.' });
     return;
   }
   if (req.user.role !== 'teacher') {

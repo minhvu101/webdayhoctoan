@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import path from 'path';
 import express from 'express';
 import http from 'http';
@@ -20,11 +21,16 @@ import {
 } from './server/supabase.ts';
 import {
   attachUser,
+  checkAuthRateLimit,
+  clearAuthFailures,
   COOKIE_NAME,
+  hashPassword,
+  recordAuthFailure,
   requireAuth,
   requireTeacher,
   signToken,
   verifyFirebaseIdToken,
+  verifyPassword,
   type AuthedRequest,
 } from './server/auth.ts';
 import {
@@ -290,16 +296,165 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/register', (_req, res) => {
-    res.status(403).json({
-      error: `Hệ thống chỉ hỗ trợ đăng nhập/đăng ký chính thức bằng tài khoản Google (bảo mật mật khẩu tối thiểu ${MIN_PASSWORD_LENGTH} ký tự từ Google).`,
-    });
+  app.post('/api/auth/register', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    const rateKey = `register:${clientIp}`;
+    const rate = checkAuthRateLimit(rateKey);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Bạn thao tác quá nhiều lần. Vui lòng thử lại sau ${Math.ceil((rate.retryAfterSec || 60) / 60)} phút.`,
+      });
+      return;
+    }
+
+    const { name, email, username, password, role, className } = (req.body || {}) as {
+      name?: unknown;
+      email?: unknown;
+      username?: unknown;
+      password?: unknown;
+      role?: unknown;
+      className?: unknown;
+    };
+
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase().slice(0, 160) : '';
+    const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase().slice(0, 32) : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+    const requestedRole = role === 'teacher' ? 'teacher' : 'student';
+    const cleanClass = typeof className === 'string' ? className.trim().toUpperCase().slice(0, 32) : '';
+
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Vui lòng nhập đầy đủ Họ và tên (tối thiểu 2 ký tự).' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Vui lòng nhập địa chỉ Gmail hợp lệ (VD: nguyenvana@gmail.com).' });
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+      res.status(400).json({
+        error: 'Tên đăng nhập dài từ 3–32 ký tự, chỉ gồm chữ thường không dấu, số và ký tự . _ -',
+      });
+      return;
+    }
+    if (cleanPassword.length < MIN_PASSWORD_LENGTH || cleanPassword.length > 128) {
+      res.status(400).json({
+        error: `Mật khẩu phải có từ ${MIN_PASSWORD_LENGTH} đến 128 ký tự.`,
+      });
+      return;
+    }
+    if (requestedRole === 'student') {
+      if (cleanClass.length < 2 || !/^(10|11|12)[A-Z0-9\s._-]{1,10}$/i.test(cleanClass)) {
+        res.status(400).json({
+          error: 'Học sinh bắt buộc phải ghi rõ tên Lớp THPT hợp lệ (VD: 10A1, 11A3, 12A2).',
+        });
+        return;
+      }
+    }
+
+    const db = getDb();
+    const emailTaken = db.users.some((u) => u.email.trim().toLowerCase() === cleanEmail);
+    if (emailTaken) {
+      recordAuthFailure(rateKey);
+      res.status(409).json({
+        error: 'Địa chỉ Gmail này đã được đăng ký. Vui lòng chuyển sang tab Đăng nhập hoặc dùng Gmail khác.',
+      });
+      return;
+    }
+    const usernameTaken = db.users.some(
+      (u) =>
+        (u.username && u.username.trim().toLowerCase() === cleanUsername) ||
+        u.email.trim().toLowerCase() === cleanUsername
+    );
+    if (usernameTaken) {
+      recordAuthFailure(rateKey);
+      res.status(409).json({
+        error: 'Tên đăng nhập này đã có người sử dụng. Vui lòng chọn tên đăng nhập khác.',
+      });
+      return;
+    }
+
+    const newUser = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      name: cleanName,
+      email: cleanEmail,
+      username: cleanUsername,
+      role: requestedRole as 'teacher' | 'student',
+      school: 'THPT Bình Long',
+      className: requestedRole === 'student' ? cleanClass : undefined,
+      passwordHash: hashPassword(cleanPassword),
+      createdAt: new Date().toISOString(),
+    };
+
+    db.users.push(newUser);
+    saveDb(db);
+    clearAuthFailures(rateKey);
+
+    const token = signToken(newUser.id);
+    res.setHeader(
+      'Set-Cookie',
+      `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+    res.status(201).json({ user: sanitizeUser(newUser), token });
   });
 
-  app.post('/api/auth/login', (_req, res) => {
-    res.status(403).json({
-      error: `Hệ thống chỉ hỗ trợ đăng nhập chính thức bằng tài khoản Google (bảo mật mật khẩu tối thiểu ${MIN_PASSWORD_LENGTH} ký tự từ Google).`,
-    });
+  app.post('/api/auth/login', (req, res) => {
+    const { identifier, username, email, password } = (req.body || {}) as {
+      identifier?: unknown;
+      username?: unknown;
+      email?: unknown;
+      password?: unknown;
+    };
+
+    const rawId =
+      typeof identifier === 'string'
+        ? identifier
+        : typeof username === 'string'
+          ? username
+          : typeof email === 'string'
+            ? email
+            : '';
+    const loginId = rawId.trim().toLowerCase();
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!loginId || !cleanPassword) {
+      res.status(400).json({ error: 'Vui lòng nhập đầy đủ Tên đăng nhập (hoặc Gmail) và Mật khẩu.' });
+      return;
+    }
+
+    const clientIp = req.ip || 'unknown';
+    const rateKey = `login:${clientIp}:${loginId}`;
+    const rate = checkAuthRateLimit(rateKey);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau ${Math.ceil((rate.retryAfterSec || 60) / 60)} phút.`,
+      });
+      return;
+    }
+
+    const db = getDb();
+    const found = db.users.find(
+      (u) =>
+        (u.username && u.username.trim().toLowerCase() === loginId) ||
+        u.email.trim().toLowerCase() === loginId
+    );
+
+    if (!found || !found.passwordHash || !verifyPassword(cleanPassword, found.passwordHash)) {
+      recordAuthFailure(rateKey);
+      res.status(401).json({
+        error:
+          'Tên đăng nhập/Gmail hoặc mật khẩu không chính xác. (Nếu tài khoản trước đây đăng ký bằng Google 1 chạm, vui lòng dùng nút "Đăng nhập bằng Google".)',
+      });
+      return;
+    }
+
+    clearAuthFailures(rateKey);
+    const token = signToken(found.id);
+    res.setHeader(
+      'Set-Cookie',
+      `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
+    );
+    res.json({ user: sanitizeUser(found), token });
   });
 
   app.post('/api/auth/logout', (_req, res) => {

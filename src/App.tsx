@@ -208,7 +208,19 @@ export default function App() {
           return;
         }
       }
+      if (isAuthFlowInProgress()) {
+        return;
+      }
       setPendingGoogle(null);
+      try {
+        const meRes = await apiFetch<{ user: User | null }>('/api/auth/me');
+        if (meRes.user) {
+          setUser(meRes.user);
+          return;
+        }
+      } catch {
+        // Ignore session check failures and treat as signed out
+      }
       setAuthToken(null);
       setUser(null);
     });

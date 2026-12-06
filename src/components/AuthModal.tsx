@@ -9,6 +9,11 @@ import {
   UserPlus,
   LogIn,
   AlertCircle,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Mail,
+  User as UserIcon,
 } from 'lucide-react';
 import { signInWithPopup, signOut, type User as FirebaseUser } from 'firebase/auth';
 import { apiFetch, setAuthToken } from '../lib/api.ts';
@@ -138,6 +143,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [role, setRole] = useState<UserRole>(defaultRole);
   const [fullName, setFullName] = useState('');
   const [className, setClassName] = useState('');
+  const [gmail, setGmail] = useState('');
+  const [username, setUsername] = useState('');
+  const [usernameEdited, setUsernameEdited] = useState(false);
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [pendingStep, setPendingStep] = useState<PendingGoogleProfile | null>(pendingGoogle);
   const [error, setError] = useState('');
   const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
@@ -155,6 +168,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           ''
       );
       setClassName(pendingGoogle?.existingProfile?.className || '');
+      setGmail('');
+      setUsername('');
+      setUsernameEdited(false);
+      setPassword('');
+      setConfirmPassword('');
+      setLoginIdentifier('');
+      setLoginPassword('');
+      setShowPassword(false);
       setPendingStep(pendingGoogle);
       setError('');
       setUnauthorizedDomain(null);
@@ -163,6 +184,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   }, [open, initialMode, defaultRole, pendingGoogle]);
 
   if (!open) return null;
+
+  const suggestUsernameFromGmail = (emailVal: string): string => {
+    const localPart = emailVal.split('@')[0] || '';
+    return localPart
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '')
+      .slice(0, 32);
+  };
+
+  const handleGmailChange = (val: string) => {
+    setGmail(val);
+    if (!usernameEdited) {
+      setUsername(suggestUsernameFromGmail(val));
+    }
+  };
 
   const validateProfileFields = (targetRole: UserRole, nameVal: string, classVal: string): string | null => {
     const cleanName = nameVal.trim();
@@ -207,9 +243,111 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     };
   };
 
-  // TAB 1: Register new account with Google Gmail (mandatory Name + Student Class BEFORE Google popup)
-  const handleGoogleRegister = async (e: React.FormEvent) => {
+  // TAB 1A: Register new account with Gmail + Username + Password
+  const handlePasswordRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    const validationErr = validateProfileFields(role, fullName, className);
+    if (validationErr) {
+      setError(validationErr);
+      setUnauthorizedDomain(null);
+      return;
+    }
+
+    const cleanEmail = gmail.trim().toLowerCase();
+    const cleanUsername = username.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setError('Vui lòng nhập địa chỉ Gmail hợp lệ (VD: nguyenvana@gmail.com).');
+      setUnauthorizedDomain(null);
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+      setError('Tên đăng nhập dài từ 3–32 ký tự, chỉ gồm chữ thường không dấu, số và ký tự . _ -');
+      setUnauthorizedDomain(null);
+      return;
+    }
+    if (password.length < 6) {
+      setError('Mật khẩu cần tối thiểu 6 ký tự.');
+      setUnauthorizedDomain(null);
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Mật khẩu nhập lại chưa khớp. Vui lòng kiểm tra lại.');
+      setUnauthorizedDomain(null);
+      return;
+    }
+
+    setError('');
+    setUnauthorizedDomain(null);
+    setLoading(true);
+    setAuthFlowInProgress(true);
+    try {
+      const res = await apiFetch<{ user: User; token: string }>('/api/auth/register', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: fullName.trim(),
+          email: cleanEmail,
+          username: cleanUsername,
+          password,
+          role,
+          className: role === 'student' ? className.trim().toUpperCase() : undefined,
+        }),
+      });
+      await signOut(auth).catch(() => {});
+      setAuthToken(res.token);
+      onSuccess(res.user);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể tạo tài khoản mới. Vui lòng thử lại.'
+      );
+    } finally {
+      setAuthFlowInProgress(false);
+      setLoading(false);
+    }
+  };
+
+  // TAB 2A: Login with Username/Gmail + Password
+  const handlePasswordLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanId = loginIdentifier.trim();
+    if (!cleanId || !loginPassword) {
+      setError('Vui lòng nhập Tên đăng nhập (hoặc Gmail) và Mật khẩu.');
+      setUnauthorizedDomain(null);
+      return;
+    }
+
+    setError('');
+    setUnauthorizedDomain(null);
+    setLoading(true);
+    setAuthFlowInProgress(true);
+    try {
+      const res = await apiFetch<{ user: User; token: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          identifier: cleanId,
+          password: loginPassword,
+        }),
+      });
+      await signOut(auth).catch(() => {});
+      setAuthToken(res.token);
+      onSuccess(res.user);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Tên đăng nhập hoặc mật khẩu không đúng.'
+      );
+    } finally {
+      setAuthFlowInProgress(false);
+      setLoading(false);
+    }
+  };
+
+  // TAB 1B: Register new account with Google Gmail 1-click popup
+  const handleGoogleRegister = async () => {
     const validationErr = validateProfileFields(role, fullName, className);
     if (validationErr) {
       setError(validationErr);
@@ -625,13 +763,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </form>
         ) : (
           <>
-            {/* 2 Clear Tabs: Register vs Login with Gmail */}
+            {/* 2 Clear Tabs: Register vs Login */}
             <div className="mt-4 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 border border-slate-200">
               <button
                 type="button"
                 onClick={() => {
                   setTab('register');
                   setError('');
+                  setUnauthorizedDomain(null);
                 }}
                 className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-colors ${
                   tab === 'register'
@@ -640,13 +779,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 }`}
               >
                 <UserPlus className="h-3.5 w-3.5" />
-                Đăng ký mới (Gmail)
+                Đăng ký mới
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setTab('login');
                   setError('');
+                  setUnauthorizedDomain(null);
                 }}
                 className={`flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold transition-colors ${
                   tab === 'login'
@@ -655,14 +795,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 }`}
               >
                 <LogIn className="h-3.5 w-3.5" />
-                Đăng nhập (Đã có)
+                Đăng nhập
               </button>
             </div>
 
             {tab === 'register' ? (
               <form
-                onSubmit={handleGoogleRegister}
-                className="mt-4 space-y-3.5 rounded-xl border border-blue-100 bg-blue-50/55 p-4"
+                onSubmit={handlePasswordRegister}
+                className="mt-4 space-y-3 rounded-xl border border-blue-100 bg-blue-50/55 p-4"
               >
                 <div>
                   <div className="text-xs font-semibold text-slate-700 mb-1.5">
@@ -675,7 +815,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         setRole('teacher');
                         setError('');
                       }}
-                      className={`flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-semibold transition-colors ${
+                      className={`flex items-center justify-center gap-2 rounded-xl border py-2 text-xs font-semibold transition-colors ${
                         role === 'teacher'
                           ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
                           : 'border-slate-200 bg-white text-slate-700 hover:border-blue-300'
@@ -690,7 +830,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         setRole('student');
                         setError('');
                       }}
-                      className={`flex items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-semibold transition-colors ${
+                      className={`flex items-center justify-center gap-2 rounded-xl border py-2 text-xs font-semibold transition-colors ${
                         role === 'student'
                           ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
                           : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300'
@@ -718,7 +858,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         ? 'VD: Thầy Nguyễn Minh Vũ / Cô Trần Thị Lan'
                         : 'VD: Nguyễn Bảo Ngọc'
                     }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
                   />
                   {role === 'teacher' && (
                     <p className="mt-1 text-[11px] text-blue-800">
@@ -730,7 +870,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {role === 'student' && (
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Bước 3: Ghi rõ Lớp đang học <span className="text-rose-600">*</span>
+                      Lớp đang học tại trường <span className="text-rose-600">*</span>
                     </label>
                     <input
                       type="text"
@@ -738,7 +878,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       value={className}
                       onChange={(e) => setClassName(e.target.value.toUpperCase())}
                       placeholder="Bắt buộc — VD: 10A1, 11A3, 12A2"
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-900 placeholder-slate-400 focus:border-teal-500 focus:outline-none"
                     />
                     <div className="mt-1.5 flex items-center gap-1.5">
                       <span className="text-[11px] text-slate-500">Điền nhanh đầu khối:</span>
@@ -756,41 +896,195 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 )}
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Địa chỉ Gmail <span className="text-rose-600">*</span>
+                    </label>
+                    <div className="relative">
+                      <Mail className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="email"
+                        required
+                        autoComplete="email"
+                        value={gmail}
+                        onChange={(e) => handleGmailChange(e.target.value)}
+                        placeholder="ten.giaovien@gmail.com"
+                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Tên đăng nhập <span className="text-rose-600">*</span>
+                    </label>
+                    <div className="relative">
+                      <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={username}
+                        onChange={(e) => {
+                          setUsernameEdited(true);
+                          setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''));
+                        }}
+                        placeholder="VD: gv.nguyenvana"
+                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Mật khẩu (tối thiểu 6 ký tự) <span className="text-rose-600">*</span>
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Nhập mật khẩu..."
+                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-9 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                        aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                      >
+                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Nhập lại mật khẩu <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Nhập lại mật khẩu..."
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
                 {renderErrorBox()}
 
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white py-3 text-sm font-bold text-slate-800 hover:bg-slate-50 shadow-sm transition-all disabled:opacity-50"
+                  className="w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
                 >
-                  {googleSvg}
-                  {loading
-                    ? 'Đang xác thực Gmail...'
-                    : 'Xác thực Gmail (Google) để hoàn tất đăng ký'}
+                  {loading ? 'Đang tạo tài khoản...' : 'Tạo tài khoản mới & Vào web'}
                 </button>
-              </form>
-            ) : (
-              <div className="mt-4 space-y-3.5 rounded-xl border border-blue-100 bg-blue-50/55 p-4">
-                <p className="text-xs text-slate-700 leading-relaxed">
-                  Dành cho Giáo viên và Học sinh <strong>đã đăng ký hồ sơ trên web</strong>. Bấm nút bên dưới để chọn đúng tài khoản Gmail và vào học/làm việc ngay.
-                </p>
 
-                {renderErrorBox()}
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-grow border-t border-slate-200" />
+                  <span className="mx-2.5 shrink-0 text-[11px] font-medium text-slate-500">
+                    hoặc đăng ký nhanh bằng Google
+                  </span>
+                  <div className="flex-grow border-t border-slate-200" />
+                </div>
 
                 <button
                   type="button"
                   disabled={loading}
-                  onClick={handleGoogleLogin}
-                  className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white py-3 text-sm font-bold text-slate-800 hover:bg-slate-50 shadow-sm transition-all disabled:opacity-50"
+                  onClick={() => void handleGoogleRegister()}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-2xs transition-all disabled:opacity-50"
                 >
                   {googleSvg}
-                  {loading ? 'Đang đăng nhập Google...' : 'Đăng nhập bằng tài khoản Gmail (Google)'}
+                  Xác thực trực tiếp qua cửa sổ Google (Gmail)
+                </button>
+              </form>
+            ) : (
+              <form
+                onSubmit={handlePasswordLogin}
+                className="mt-4 space-y-3 rounded-xl border border-blue-100 bg-blue-50/55 p-4"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tên đăng nhập hoặc địa chỉ Gmail <span className="text-rose-600">*</span>
+                  </label>
+                  <div className="relative">
+                    <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={loginIdentifier}
+                      onChange={(e) => setLoginIdentifier(e.target.value)}
+                      placeholder="VD: gv.nguyenvana hoặc ten@gmail.com"
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Mật khẩu <span className="text-rose-600">*</span>
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Nhập mật khẩu..."
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-10 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {renderErrorBox()}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
+                >
+                  {loading ? 'Đang đăng nhập...' : 'Đăng nhập bằng Tên đăng nhập & Mật khẩu'}
                 </button>
 
-                <p className="text-[11px] text-slate-500 text-center">
-                  Nếu Gmail chưa đăng ký lần nào, hệ thống sẽ tự động yêu cầu điền Họ tên (và Lớp nếu là Học sinh) trước khi vào web.
-                </p>
-              </div>
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-grow border-t border-slate-200" />
+                  <span className="mx-2.5 shrink-0 text-[11px] font-medium text-slate-500">
+                    hoặc tài khoản Google đã liên kết
+                  </span>
+                  <div className="flex-grow border-t border-slate-200" />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleGoogleLogin()}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 shadow-2xs transition-all disabled:opacity-50"
+                >
+                  {googleSvg}
+                  {loading ? 'Đang đăng nhập Google...' : 'Đăng nhập nhanh bằng Google (Gmail)'}
+                </button>
+              </form>
             )}
           </>
         )}
@@ -799,7 +1093,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-xs text-emerald-900">
           <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <strong>Đăng nhập Google chính thức:</strong> Bảo mật mật khẩu tối thiểu từ 6 ký tự chuẩn Google &amp; lưu trữ đám mây Firebase miễn phí.
+            <strong>Hỗ trợ 2 cách vào web:</strong> Đăng ký bằng Gmail với Tên đăng nhập &amp; Mật khẩu riêng (mã hóa an toàn) hoặc xác thực trực tiếp bằng Google.
           </p>
         </div>
 

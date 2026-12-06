@@ -843,7 +843,11 @@ export async function pushDbToSupabase(
   }
 
   const sanitizedUsers = db.users.map((u) => {
-    const { passwordHash: _strip, ...safe } = u;
+    const { passwordHash, ...safe } = u;
+    const storedData =
+      typeof passwordHash === 'string' && passwordHash.startsWith('scrypt$')
+        ? { ...safe, passwordHash }
+        : safe;
     return {
       id: safe.id,
       name: safe.name,
@@ -851,7 +855,7 @@ export async function pushDbToSupabase(
       role: safe.role,
       school: safe.school || 'THPT Bình Long',
       class_name: safe.className ?? null,
-      data: safe,
+      data: storedData,
       created_at: safeIso(safe.createdAt),
     };
   });
@@ -1080,10 +1084,17 @@ export async function pullDbFromSupabase(
       (aiPersonaRow?.data ? 1 : 0);
 
     const existingPasswordMap = new Map(fallbackDb.users.map((u) => [u.id, u.passwordHash]));
-    const users: StoredUser[] = usersRaw.map((u) => ({
-      ...u,
-      passwordHash: existingPasswordMap.get(u.id) ?? '',
-    }));
+    const users: StoredUser[] = usersRaw.map((u) => {
+      const remoteHash =
+        typeof (u as Partial<StoredUser>).passwordHash === 'string' &&
+        (u as Partial<StoredUser>).passwordHash!.startsWith('scrypt$')
+          ? (u as Partial<StoredUser>).passwordHash!
+          : '';
+      return {
+        ...u,
+        passwordHash: remoteHash || existingPasswordMap.get(u.id) || '',
+      };
+    });
 
     const nextDb: DatabaseSchema = {
       users: users.length > 0 ? users : fallbackDb.users,
