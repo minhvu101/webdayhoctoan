@@ -296,6 +296,9 @@ async function startServer() {
     }
   });
 
+  const normalizeLoginKey = (val: string): string =>
+    val.trim().replace(/\s+/g, ' ').toLocaleLowerCase('vi-VN');
+
   app.post('/api/auth/register', (req, res) => {
     const clientIp = req.ip || 'unknown';
     const rateKey = `register:${clientIp}`;
@@ -316,25 +319,29 @@ async function startServer() {
       className?: unknown;
     };
 
-    const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+    const rawDisplayName =
+      typeof name === 'string' && name.trim().length > 0
+        ? name
+        : typeof username === 'string'
+          ? username
+          : '';
+    const cleanName = rawDisplayName.trim().replace(/\s+/g, ' ').slice(0, 120);
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase().slice(0, 160) : '';
-    const cleanUsername = typeof username === 'string' ? username.trim().toLowerCase().slice(0, 32) : '';
     const cleanPassword = typeof password === 'string' ? password : '';
     const requestedRole = role === 'teacher' ? 'teacher' : 'student';
     const cleanClass = typeof className === 'string' ? className.trim().toUpperCase().slice(0, 32) : '';
 
     if (cleanName.length < 2) {
-      res.status(400).json({ error: 'Vui lòng nhập đầy đủ Họ và tên (tối thiểu 2 ký tự).' });
+      res.status(400).json({
+        error:
+          requestedRole === 'teacher'
+            ? 'Vui lòng nhập Tên đăng nhập (Họ và tên Giáo viên, tối thiểu 2 ký tự).'
+            : 'Vui lòng nhập Tên đăng nhập (Họ và tên Học sinh, tối thiểu 2 ký tự).',
+      });
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
       res.status(400).json({ error: 'Vui lòng nhập địa chỉ Gmail hợp lệ (VD: nguyenvana@gmail.com).' });
-      return;
-    }
-    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
-      res.status(400).json({
-        error: 'Tên đăng nhập dài từ 3–32 ký tự, chỉ gồm chữ thường không dấu, số và ký tự . _ -',
-      });
       return;
     }
     if (cleanPassword.length < MIN_PASSWORD_LENGTH || cleanPassword.length > 128) {
@@ -353,6 +360,7 @@ async function startServer() {
     }
 
     const db = getDb();
+    const normalizedNameKey = normalizeLoginKey(cleanName);
     const emailTaken = db.users.some((u) => u.email.trim().toLowerCase() === cleanEmail);
     if (emailTaken) {
       recordAuthFailure(rateKey);
@@ -361,15 +369,18 @@ async function startServer() {
       });
       return;
     }
-    const usernameTaken = db.users.some(
+    const nameTaken = db.users.some(
       (u) =>
-        (u.username && u.username.trim().toLowerCase() === cleanUsername) ||
-        u.email.trim().toLowerCase() === cleanUsername
+        (u.username && normalizeLoginKey(u.username) === normalizedNameKey) ||
+        normalizeLoginKey(u.name) === normalizedNameKey
     );
-    if (usernameTaken) {
+    if (nameTaken) {
       recordAuthFailure(rateKey);
       res.status(409).json({
-        error: 'Tên đăng nhập này đã có người sử dụng. Vui lòng chọn tên đăng nhập khác.',
+        error:
+          requestedRole === 'student'
+            ? 'Tên đăng nhập (Họ và tên) này đã có người dùng. Nếu trùng tên, em hãy ghi thêm lớp (VD: Nguyễn Văn An 12A1) để tránh nhầm lẫn.'
+            : 'Tên đăng nhập (Họ và tên) này đã có người dùng. Nếu trùng tên, thầy/cô vui lòng thêm danh xưng hoặc ký tự phân biệt (VD: Thầy Nguyễn Văn A).',
       });
       return;
     }
@@ -378,7 +389,7 @@ async function startServer() {
       id: `usr_${crypto.randomBytes(8).toString('hex')}`,
       name: cleanName,
       email: cleanEmail,
-      username: cleanUsername,
+      username: cleanName,
       role: requestedRole as 'teacher' | 'student',
       school: 'THPT Bình Long',
       className: requestedRole === 'student' ? cleanClass : undefined,
@@ -414,16 +425,18 @@ async function startServer() {
           : typeof email === 'string'
             ? email
             : '';
-    const loginId = rawId.trim().toLowerCase();
+    const loginKey = normalizeLoginKey(rawId);
     const cleanPassword = typeof password === 'string' ? password : '';
 
-    if (!loginId || !cleanPassword) {
-      res.status(400).json({ error: 'Vui lòng nhập đầy đủ Tên đăng nhập (hoặc Gmail) và Mật khẩu.' });
+    if (!loginKey || !cleanPassword) {
+      res.status(400).json({
+        error: 'Vui lòng nhập đầy đủ Tên đăng nhập (Họ và tên hoặc Gmail) và Mật khẩu.',
+      });
       return;
     }
 
     const clientIp = req.ip || 'unknown';
-    const rateKey = `login:${clientIp}:${loginId}`;
+    const rateKey = `login:${clientIp}:${loginKey}`;
     const rate = checkAuthRateLimit(rateKey);
     if (!rate.allowed) {
       res.status(429).json({
@@ -435,15 +448,16 @@ async function startServer() {
     const db = getDb();
     const found = db.users.find(
       (u) =>
-        (u.username && u.username.trim().toLowerCase() === loginId) ||
-        u.email.trim().toLowerCase() === loginId
+        u.email.trim().toLowerCase() === loginKey ||
+        (u.username && normalizeLoginKey(u.username) === loginKey) ||
+        normalizeLoginKey(u.name) === loginKey
     );
 
     if (!found || !found.passwordHash || !verifyPassword(cleanPassword, found.passwordHash)) {
       recordAuthFailure(rateKey);
       res.status(401).json({
         error:
-          'Tên đăng nhập/Gmail hoặc mật khẩu không chính xác. (Nếu tài khoản trước đây đăng ký bằng Google 1 chạm, vui lòng dùng nút "Đăng nhập bằng Google".)',
+          'Tên đăng nhập/Gmail hoặc mật khẩu không chính xác. (Nếu tài khoản trước đây đăng ký bằng Google 1 chạm, vui lòng dùng nút "Đăng nhập nhanh bằng Google".)',
       });
       return;
     }

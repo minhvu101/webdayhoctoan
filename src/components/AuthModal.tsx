@@ -144,8 +144,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [fullName, setFullName] = useState('');
   const [className, setClassName] = useState('');
   const [gmail, setGmail] = useState('');
-  const [username, setUsername] = useState('');
-  const [usernameEdited, setUsernameEdited] = useState(false);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -169,8 +167,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       );
       setClassName(pendingGoogle?.existingProfile?.className || '');
       setGmail('');
-      setUsername('');
-      setUsernameEdited(false);
       setPassword('');
       setConfirmPassword('');
       setLoginIdentifier('');
@@ -184,21 +180,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   }, [open, initialMode, defaultRole, pendingGoogle]);
 
   if (!open) return null;
-
-  const suggestUsernameFromGmail = (emailVal: string): string => {
-    const localPart = emailVal.split('@')[0] || '';
-    return localPart
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]/g, '')
-      .slice(0, 32);
-  };
-
-  const handleGmailChange = (val: string) => {
-    setGmail(val);
-    if (!usernameEdited) {
-      setUsername(suggestUsernameFromGmail(val));
-    }
-  };
 
   const validateProfileFields = (targetRole: UserRole, nameVal: string, classVal: string): string | null => {
     const cleanName = nameVal.trim();
@@ -243,7 +224,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     };
   };
 
-  // TAB 1A: Register new account with Gmail + Username + Password
+  // TAB 1A: Register new account with Gmail + Full Name (as Login Username) + Password
   const handlePasswordRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     const validationErr = validateProfileFields(role, fullName, className);
@@ -253,15 +234,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    const cleanName = fullName.trim().replace(/\s+/g, ' ');
     const cleanEmail = gmail.trim().toLowerCase();
-    const cleanUsername = username.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
       setError('Vui lòng nhập địa chỉ Gmail hợp lệ (VD: nguyenvana@gmail.com).');
-      setUnauthorizedDomain(null);
-      return;
-    }
-    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
-      setError('Tên đăng nhập dài từ 3–32 ký tự, chỉ gồm chữ thường không dấu, số và ký tự . _ -');
       setUnauthorizedDomain(null);
       return;
     }
@@ -284,9 +260,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await apiFetch<{ user: User; token: string }>('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({
-          name: fullName.trim(),
+          name: cleanName,
           email: cleanEmail,
-          username: cleanUsername,
+          username: cleanName,
           password,
           role,
           className: role === 'student' ? className.trim().toUpperCase() : undefined,
@@ -845,26 +821,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Bước 2:{' '}
-                    {role === 'teacher' ? 'Họ và tên Giáo viên' : 'Họ và tên Học sinh'}{' '}
+                    {role === 'teacher'
+                      ? 'Tên đăng nhập (Họ và tên Giáo viên)'
+                      : 'Tên đăng nhập (Họ và tên Học sinh)'}{' '}
                     <span className="text-rose-600">*</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder={
-                      role === 'teacher'
-                        ? 'VD: Thầy Nguyễn Minh Vũ / Cô Trần Thị Lan'
-                        : 'VD: Nguyễn Bảo Ngọc'
-                    }
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                  />
-                  {role === 'teacher' && (
-                    <p className="mt-1 text-[11px] text-blue-800">
-                      Tên này sẽ tự động hiển thị trên tất cả tài liệu, bài giảng và đề thi thầy/cô tải lên web.
-                    </p>
-                  )}
+                  <div className="relative">
+                    <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type="text"
+                      required
+                      autoComplete="username"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      placeholder={
+                        role === 'teacher'
+                          ? 'VD: Thầy Nguyễn Minh Vũ / Cô Trần Thị Lan'
+                          : 'VD: Nguyễn Bảo Ngọc'
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <p className="mt-1 text-[11px] text-blue-800">
+                    {role === 'teacher'
+                      ? 'Tên này vừa dùng để đăng nhập web, vừa tự động hiển thị đúng tên tác giả trên mọi tài liệu, bài giảng và đề thi thầy/cô tải lên.'
+                      : 'Tên này vừa dùng để đăng nhập web, vừa tự động hiển thị đúng họ tên học sinh trên bảng điểm và bài làm.'}
+                  </p>
                 </div>
 
                 {role === 'student' && (
@@ -896,43 +878,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Địa chỉ Gmail <span className="text-rose-600">*</span>
-                    </label>
-                    <div className="relative">
-                      <Mail className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="email"
-                        required
-                        autoComplete="email"
-                        value={gmail}
-                        onChange={(e) => handleGmailChange(e.target.value)}
-                        placeholder="ten.giaovien@gmail.com"
-                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Tên đăng nhập <span className="text-rose-600">*</span>
-                    </label>
-                    <div className="relative">
-                      <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={username}
-                        onChange={(e) => {
-                          setUsernameEdited(true);
-                          setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ''));
-                        }}
-                        placeholder="VD: gv.nguyenvana"
-                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                      />
-                    </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Bước 3: Địa chỉ Gmail đăng ký <span className="text-rose-600">*</span>
+                  </label>
+                  <div className="relative">
+                    <Mail className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={gmail}
+                      onChange={(e) => setGmail(e.target.value)}
+                      placeholder="VD: ten.giaovien@gmail.com"
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
+                    />
                   </div>
                 </div>
 
@@ -1015,7 +975,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               >
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Tên đăng nhập hoặc địa chỉ Gmail <span className="text-rose-600">*</span>
+                    Tên đăng nhập (Họ và tên) hoặc Gmail <span className="text-rose-600">*</span>
                   </label>
                   <div className="relative">
                     <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
@@ -1025,7 +985,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       autoComplete="username"
                       value={loginIdentifier}
                       onChange={(e) => setLoginIdentifier(e.target.value)}
-                      placeholder="VD: gv.nguyenvana hoặc ten@gmail.com"
+                      placeholder="VD: Thầy Nguyễn Minh Vũ hoặc ten@gmail.com"
                       className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
                     />
                   </div>
