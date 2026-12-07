@@ -1,4 +1,6 @@
 let memoryAuthToken: string | null = null;
+let authRefreshHandler: (() => Promise<string | null>) | null = null;
+let refreshInFlight: Promise<string | null> | null = null;
 
 // Clean up any legacy token previously persisted in localStorage
 try {
@@ -13,6 +15,22 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null): void {
   memoryAuthToken = token;
+}
+
+export function registerAuthRefreshHandler(handler: (() => Promise<string | null>) | null): void {
+  authRefreshHandler = handler;
+}
+
+async function refreshSessionToken(): Promise<string | null> {
+  if (!authRefreshHandler) return null;
+  if (!refreshInFlight) {
+    refreshInFlight = authRefreshHandler()
+      .catch(() => null)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
 }
 
 function isNetworkFetchError(err: unknown): boolean {
@@ -41,7 +59,11 @@ function formatNetworkFetchError(url: string): string {
   return 'Kết nối tới máy chủ tạm thời bị gián đoạn (do mạng không ổn định hoặc máy chủ vừa cập nhật). Thầy/cô vui lòng đợi 3 giây rồi thử lại nhé!';
 }
 
-export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+export async function apiFetch<T>(
+  url: string,
+  options: RequestInit = {},
+  allowAuthRetry = true
+): Promise<T> {
   const token = getAuthToken();
   const headers = new Headers(options.headers);
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
@@ -120,6 +142,12 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
 
   if (!res.ok || (streamStatus !== null && streamStatus >= 400)) {
     const effectiveStatus = streamStatus ?? res.status;
+    if (effectiveStatus === 401 && allowAuthRetry && !url.includes('/api/auth/')) {
+      const refreshedToken = await refreshSessionToken();
+      if (refreshedToken) {
+        return apiFetch<T>(url, options, false);
+      }
+    }
     const errMsg =
       data &&
       typeof data === 'object' &&
@@ -220,6 +248,12 @@ export async function uploadFileInChunksToGemini(
         }
 
         if (!res.ok) {
+          if (res.status === 401 && attempt === 1) {
+            const refreshedToken = await refreshSessionToken();
+            if (refreshedToken) {
+              continue;
+            }
+          }
           const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
           if (isTransientStatus && attempt < 3) {
             await new Promise((r) => setTimeout(r, attempt * 1200));

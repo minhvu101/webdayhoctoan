@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
-import { getDb, sanitizeUser } from './db.ts';
+import { getDb, sanitizeUser, saveDbLocalOnly, type StoredUser } from './db.ts';
 import type { User } from '../src/types.ts';
 
 function resolveSessionSecret(): string {
@@ -12,6 +12,7 @@ function resolveSessionSecret(): string {
     const seed = (
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
       process.env.GEMINI_API_KEY ||
+      process.env.GOOGLE_API_KEY ||
       ''
     ).trim();
     if (seed) {
@@ -215,16 +216,42 @@ export function clearAuthFailures(key: string): void {
   authRateBuckets.delete(key);
 }
 
+export interface TokenUserClaims {
+  id: string;
+  name: string;
+  email: string;
+  username?: string;
+  role: 'teacher' | 'student';
+  className?: string;
+  school?: string;
+}
+
 interface TokenPayload {
   userId: string;
+  name?: string;
+  email?: string;
+  username?: string;
+  role?: 'teacher' | 'student';
+  className?: string;
+  school?: string;
   exp: number;
 }
 
-export function signToken(userId: string): string {
-  const payload: TokenPayload = {
-    userId,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  };
+export function signToken(userOrId: string | TokenUserClaims): string {
+  const exp = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const payload: TokenPayload =
+    typeof userOrId === 'string'
+      ? { userId: userOrId, exp }
+      : {
+          userId: userOrId.id,
+          name: userOrId.name,
+          email: userOrId.email,
+          username: userOrId.username,
+          role: userOrId.role === 'teacher' ? 'teacher' : 'student',
+          className: userOrId.role === 'student' ? userOrId.className : undefined,
+          school: userOrId.school || 'THPT Bình Long',
+          exp,
+        };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
   const sig = crypto.createHmac('sha256', SECRET).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
@@ -284,7 +311,7 @@ export interface AuthedRequest extends Request {
   user?: User;
 }
 
-export function extractSessionUserId(req: Request): string | null {
+export function extractSessionPayload(req: Request): TokenPayload | null {
   const authHeader = req.headers.authorization;
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
   const cookieToken = req.cookies?.[COOKIE_NAME] as string | undefined;
@@ -304,15 +331,34 @@ export function extractSessionUserId(req: Request): string | null {
   }
 
   if (!token) return null;
-  const payload = verifyToken(token);
-  return payload?.userId ?? null;
+  return verifyToken(token);
+}
+
+export function extractSessionUserId(req: Request): string | null {
+  return extractSessionPayload(req)?.userId ?? null;
 }
 
 export function attachUser(req: AuthedRequest, _res: Response, next: NextFunction): void {
-  const userId = extractSessionUserId(req);
-  if (userId) {
+  const payload = extractSessionPayload(req);
+  if (payload) {
     const db = getDb();
-    const found = db.users.find((u) => u.id === userId);
+    let found = db.users.find((u) => u.id === payload.userId);
+    if (!found && payload.role && payload.name && payload.email) {
+      const hydrated: StoredUser = {
+        id: payload.userId,
+        name: payload.name,
+        email: payload.email,
+        username: payload.username,
+        role: payload.role === 'teacher' ? 'teacher' : 'student',
+        school: payload.school || 'THPT Bình Long',
+        className: payload.role === 'student' ? payload.className : undefined,
+        passwordHash: '',
+        createdAt: new Date().toISOString(),
+      };
+      db.users.push(hydrated);
+      saveDbLocalOnly(db);
+      found = hydrated;
+    }
     if (found) {
       req.user = sanitizeUser(found);
     }

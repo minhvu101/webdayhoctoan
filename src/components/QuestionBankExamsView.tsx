@@ -607,64 +607,91 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       if (gradeFilter !== 'all') params.set('grade', gradeFilter);
       if (diffFilter !== 'all') params.set('difficulty', diffFilter);
       if (search.trim()) params.set('q', search.trim());
+      const hasFilters = params.toString().length > 0;
 
-      const [qRes, exRes, allApiQRes] = await Promise.all([
-        apiFetch<{ questions: Question[] }>(`/api/questions?${params.toString()}`),
-        apiFetch<{ exams: (Exam & { questions?: Question[] })[] }>('/api/exams'),
-        apiFetch<{ questions: Question[] }>('/api/questions'),
-      ]);
+      let apiQuestions: Question[] = [];
+      let apiAllQuestions: Question[] = [];
+      let apiExams: (Exam & { questions?: Question[] })[] = [];
+      let apiLoadError: string | null = null;
 
-      let mergedQuestions = [...qRes.questions];
-      let allPool = [...allApiQRes.questions];
-      let mergedExams = [...exRes.exams];
+      try {
+        if (hasFilters) {
+          const [qRes, exRes, allApiQRes] = await Promise.all([
+            apiFetch<{ questions: Question[] }>(`/api/questions?${params.toString()}`),
+            apiFetch<{ exams: (Exam & { questions?: Question[] })[] }>('/api/exams'),
+            apiFetch<{ questions: Question[] }>('/api/questions'),
+          ]);
+          apiQuestions = qRes.questions;
+          apiExams = exRes.exams;
+          apiAllQuestions = allApiQRes.questions;
+        } else {
+          const [qRes, exRes] = await Promise.all([
+            apiFetch<{ questions: Question[] }>('/api/questions'),
+            apiFetch<{ exams: (Exam & { questions?: Question[] })[] }>('/api/exams'),
+          ]);
+          apiQuestions = qRes.questions;
+          apiAllQuestions = qRes.questions;
+          apiExams = exRes.exams;
+        }
+      } catch (err) {
+        apiLoadError = err instanceof Error ? err.message : 'Không tải được dữ liệu từ máy chủ.';
+      }
+
+      let mergedQuestions = [...apiQuestions];
+      let allPool = [...apiAllQuestions];
+      let mergedExams = [...apiExams];
       const nextCloudQIds = new Set<string>();
       const nextCloudExIds = new Set<string>();
 
       if (auth.currentUser) {
-        const [fsAllQuestions, fsExams] = await Promise.all([
-          listFirestoreQuestions(),
-          listFirestoreExams(),
-        ]);
+        try {
+          const [fsAllQuestions, fsExams] = await Promise.all([
+            listFirestoreQuestions(),
+            listFirestoreExams(),
+          ]);
 
-        fsAllQuestions.forEach((q) => nextCloudQIds.add(q.id));
-        fsExams.forEach((e) => nextCloudExIds.add(e.id));
+          fsAllQuestions.forEach((q) => nextCloudQIds.add(q.id));
+          fsExams.forEach((e) => nextCloudExIds.add(e.id));
 
-        const fsSorted = [...fsAllQuestions].sort((a, b) =>
-          b.createdAt.localeCompare(a.createdAt)
-        );
-        const fsFiltered = fsSorted.filter((item) => {
-          if (gradeFilter !== 'all' && item.grade !== gradeFilter) return false;
-          if (diffFilter !== 'all' && item.difficulty !== diffFilter) return false;
-          if (search.trim()) {
-            const s = search.trim().toLowerCase();
-            return (
-              item.content.toLowerCase().includes(s) ||
-              item.topic.toLowerCase().includes(s) ||
-              item.chapter.toLowerCase().includes(s) ||
-              (item.source || '').toLowerCase().includes(s)
-            );
-          }
-          return true;
-        });
+          const fsSorted = [...fsAllQuestions].sort((a, b) =>
+            b.createdAt.localeCompare(a.createdAt)
+          );
+          const fsFiltered = fsSorted.filter((item) => {
+            if (gradeFilter !== 'all' && item.grade !== gradeFilter) return false;
+            if (diffFilter !== 'all' && item.difficulty !== diffFilter) return false;
+            if (search.trim()) {
+              const s = search.trim().toLowerCase();
+              return (
+                item.content.toLowerCase().includes(s) ||
+                item.topic.toLowerCase().includes(s) ||
+                item.chapter.toLowerCase().includes(s) ||
+                (item.source || '').toLowerCase().includes(s)
+              );
+            }
+            return true;
+          });
 
-        const seenQ = new Set(fsFiltered.map((q) => q.id));
-        mergedQuestions = [...fsFiltered, ...mergedQuestions.filter((q) => !seenQ.has(q.id))];
+          const seenQ = new Set(fsFiltered.map((q) => q.id));
+          mergedQuestions = [...fsFiltered, ...mergedQuestions.filter((q) => !seenQ.has(q.id))];
 
-        const seenPool = new Set(fsSorted.map((q) => q.id));
-        allPool = [...fsSorted, ...allPool.filter((q) => !seenPool.has(q.id))];
+          const seenPool = new Set(fsSorted.map((q) => q.id));
+          allPool = [...fsSorted, ...allPool.filter((q) => !seenPool.has(q.id))];
 
-        const qMap = new Map(allPool.map((q) => [q.id, q]));
-        const enrichedFsExams = [...fsExams]
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-          .map((ex) => ({
-            ...ex,
-            questions: ex.questionIds
-              .map((id) => qMap.get(id))
-              .filter((q): q is Question => Boolean(q)),
-          }));
+          const qMap = new Map(allPool.map((q) => [q.id, q]));
+          const enrichedFsExams = [...fsExams]
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            .map((ex) => ({
+              ...ex,
+              questions: ex.questionIds
+                .map((id) => qMap.get(id))
+                .filter((q): q is Question => Boolean(q)),
+            }));
 
-        const seenEx = new Set(enrichedFsExams.map((e) => e.id));
-        mergedExams = [...enrichedFsExams, ...mergedExams.filter((e) => !seenEx.has(e.id))];
+          const seenEx = new Set(enrichedFsExams.map((e) => e.id));
+          mergedExams = [...enrichedFsExams, ...mergedExams.filter((e) => !seenEx.has(e.id))];
+        } catch {
+          // Non-fatal: continue with API pool
+        }
       }
 
       setCloudQuestionIds(nextCloudQIds);
@@ -672,6 +699,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       setAllQuestionsPool(allPool);
       setQuestions(mergedQuestions);
       setExams(mergedExams);
+
+      if (apiLoadError && mergedQuestions.length === 0 && mergedExams.length === 0) {
+        setError(apiLoadError);
+      }
     } finally {
       setLoading(false);
     }

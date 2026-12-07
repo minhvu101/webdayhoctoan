@@ -1,8 +1,8 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, LogOut, Menu, X } from 'lucide-react';
 import { MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { apiFetch, setAuthToken } from './lib/api.ts';
+import { apiFetch, registerAuthRefreshHandler, setAuthToken } from './lib/api.ts';
 import { auth, isAuthFlowInProgress } from './lib/firebase.ts';
 import { getFirestoreUserProfile } from './lib/firestoreStore.ts';
 import { MathBackdrop } from './components/MathBackdrop.tsx';
@@ -153,7 +153,67 @@ export default function App() {
   const [pendingPracticeExamId, setPendingPracticeExamId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
+
   useEffect(() => {
+    registerAuthRefreshHandler(async () => {
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        try {
+          const [idToken, profile] = await Promise.all([
+            fbUser.getIdToken(true),
+            getFirestoreUserProfile(fbUser.uid).catch(() => null),
+          ]);
+          const fallbackUser = profile || userRef.current;
+          const resolvedName = fallbackUser?.name?.trim() || fbUser.displayName?.trim() || '';
+          const resolvedRole = fallbackUser?.role === 'teacher' ? 'teacher' : 'student';
+          if (resolvedName.length >= 2) {
+            const syncRes = await apiFetch<{ user: User; token: string }>(
+              '/api/auth/firebase-sync',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  idToken,
+                  name: resolvedName,
+                  role: resolvedRole,
+                  className: fallbackUser?.className,
+                }),
+              },
+              false
+            );
+            setAuthToken(syncRes.token);
+            setUser((prev) => ({
+              ...(prev || fallbackUser || syncRes.user),
+              id: syncRes.user.id,
+              name: syncRes.user.name,
+              role: syncRes.user.role,
+              className: syncRes.user.className,
+              email: fbUser.email || syncRes.user.email,
+            }));
+            return syncRes.token;
+          }
+        } catch {
+          return null;
+        }
+      }
+      try {
+        const meRes = await apiFetch<{ user: User | null; token?: string | null }>(
+          '/api/auth/me',
+          {},
+          false
+        );
+        if (meRes.user && meRes.token) {
+          setAuthToken(meRes.token);
+          setUser(meRes.user);
+          return meRes.token;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    });
+
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         if (isAuthFlowInProgress()) {
@@ -213,8 +273,11 @@ export default function App() {
       }
       setPendingGoogle(null);
       try {
-        const meRes = await apiFetch<{ user: User | null }>('/api/auth/me');
+        const meRes = await apiFetch<{ user: User | null; token?: string | null }>('/api/auth/me');
         if (meRes.user) {
+          if (meRes.token) {
+            setAuthToken(meRes.token);
+          }
           setUser(meRes.user);
           return;
         }
@@ -224,7 +287,10 @@ export default function App() {
       setAuthToken(null);
       setUser(null);
     });
-    return () => unsub();
+    return () => {
+      registerAuthRefreshHandler(null);
+      unsub();
+    };
   }, []);
 
   const openAuth = (

@@ -263,7 +263,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   };
 
   app.get('/api/auth/me', (req: AuthedRequest, res) => {
-    res.json({ user: req.user ?? null });
+    res.json({
+      user: req.user ?? null,
+      token: req.user ? signToken(req.user) : null,
+    });
   });
 
   app.post('/api/auth/firebase-sync', async (req, res) => {
@@ -337,7 +340,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         await flushAutoSyncNow(db);
       }
 
-      const token = signToken(existing.id);
+      const token = signToken(existing);
       res.setHeader(
         'Set-Cookie',
         `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
@@ -464,7 +467,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
     clearAuthFailures(rateKey);
 
-    const token = signToken(newUser.id);
+    const token = signToken(newUser);
     res.setHeader(
       'Set-Cookie',
       `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
@@ -532,7 +535,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
 
     clearAuthFailures(rateKey);
-    const token = signToken(found.id);
+    const token = signToken(found);
     res.setHeader(
       'Set-Cookie',
       `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
