@@ -242,14 +242,16 @@ export async function extractPptxInBrowser(
 
 export async function extractDocxInBrowser(
   source: Blob | ArrayBuffer | Uint8Array,
-  sourceName = 'TaiLieu.docx'
+  sourceName = 'TaiLieu.docx',
+  options?: { skipImages?: boolean }
 ): Promise<{ text: string; images: ExtractedDocImage[] }> {
   const zip = await JSZip.loadAsync(source);
   const docEntry = zip.files['word/document.xml'];
   if (!docEntry) return { text: '', images: [] };
 
   const xml = await docEntry.async('text');
-  const relsEntry = zip.files['word/_rels/document.xml.rels'];
+  const skipImages = Boolean(options?.skipImages);
+  const relsEntry = !skipImages ? zip.files['word/_rels/document.xml.rels'] : undefined;
   const relsMap = relsEntry ? parseRelsMap(await relsEntry.async('text')) : new Map<string, string>();
 
   const paragraphs: string[] = [];
@@ -277,40 +279,44 @@ export async function extractDocxInBrowser(
       }
     }
 
-    // Check for embedded images inside this paragraph (<a:blip r:embed="..."/> or <v:imagedata r:id="..."/>)
-    const imgRids = pXml.match(/\br:(?:embed|id)="([^"]+)"/gi) || [];
-    for (const m of imgRids) {
-      const rid = /"([^"]+)"/.exec(m)?.[1];
-      if (!rid) continue;
-      const target = relsMap.get(rid);
-      if (!target) continue;
-      const fullPath = target.startsWith('word/')
-        ? target
-        : `word/${target.replace(/^\.\.\//, '').replace(/^\/+/, '')}`;
-      if (!getRasterMimeFromPath(fullPath) || seenMedia.has(fullPath)) continue;
-      seenMedia.add(fullPath);
-      candidateImages.push({
-        mediaPath: fullPath,
-        contextHint: `Hình minh họa tài liệu (${lastNonEmptyLine})`,
-      });
+    if (!skipImages) {
+      // Check for embedded images inside this paragraph (<a:blip r:embed="..."/> or <v:imagedata r:id="..."/>)
+      const imgRids = pXml.match(/\br:(?:embed|id)="([^"]+)"/gi) || [];
+      for (const m of imgRids) {
+        const rid = /"([^"]+)"/.exec(m)?.[1];
+        if (!rid) continue;
+        const target = relsMap.get(rid);
+        if (!target) continue;
+        const fullPath = target.startsWith('word/')
+          ? target
+          : `word/${target.replace(/^\.\.\//, '').replace(/^\/+/, '')}`;
+        if (!getRasterMimeFromPath(fullPath) || seenMedia.has(fullPath)) continue;
+        seenMedia.add(fullPath);
+        candidateImages.push({
+          mediaPath: fullPath,
+          contextHint: `Hình minh họa tài liệu (${lastNonEmptyLine})`,
+        });
+      }
     }
   }
 
   const images: ExtractedDocImage[] = [];
-  const prefix = `docx_${Date.now().toString(36).slice(-4)}`;
+  if (!skipImages) {
+    const prefix = `docx_${Date.now().toString(36).slice(-4)}`;
 
-  for (const cand of candidateImages) {
-    if (images.length >= MAX_EXTRACTED_IMAGES) break;
-    const mime = getRasterMimeFromPath(cand.mediaPath);
-    if (!mime) continue;
-    const dataUrl = await extractZipImageToDataUrl(zip, cand.mediaPath, mime);
-    if (!dataUrl) continue;
-    images.push({
-      id: `${prefix}_${images.length + 1}`,
-      sourceName,
-      hint: cand.contextHint,
-      dataUrl,
-    });
+    for (const cand of candidateImages) {
+      if (images.length >= MAX_EXTRACTED_IMAGES) break;
+      const mime = getRasterMimeFromPath(cand.mediaPath);
+      if (!mime) continue;
+      const dataUrl = await extractZipImageToDataUrl(zip, cand.mediaPath, mime);
+      if (!dataUrl) continue;
+      images.push({
+        id: `${prefix}_${images.length + 1}`,
+        sourceName,
+        hint: cand.contextHint,
+        dataUrl,
+      });
+    }
   }
 
   return {

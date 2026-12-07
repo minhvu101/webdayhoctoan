@@ -26,7 +26,7 @@ import {
   Code2,
   Eye,
 } from 'lucide-react';
-import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
+import { apiFetch, downloadBinaryFile, uploadFileInChunksToGemini } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial, type AutoClassificationResult } from '../lib/autoClassify.ts';
 import {
   extractDocxInBrowser,
@@ -68,15 +68,18 @@ interface AttachedSlideSource extends ReferenceDocumentInput {
   id: string;
   sizeBytes: number;
   binaryPayloadBytes: number;
+  kind: 'pptx' | 'docx' | 'text' | 'image' | 'pdf';
+  rawFile?: File;
   metaNote?: string;
   extractedImages?: ExtractedDocImage[];
 }
 
 const MAX_FILES = 3;
-const MAX_OFFICE_SIZE_BYTES = 150 * 1024 * 1024; // 150MB for PPTX/DOCX/TXT (extracted locally in browser)
-const MAX_PDF_SIZE_BYTES = 20 * 1024 * 1024; // 20MB for PDF
-const MAX_IMAGE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB for images (auto-compressed if > 4MB)
-const MAX_TOTAL_BINARY_BYTES = 22 * 1024 * 1024; // Keep total base64 binary payload safely under server HTTP limit
+const MAX_OFFICE_SIZE_BYTES = 250 * 1024 * 1024; // 250MB for PPTX/DOCX/TXT (extracted locally in browser)
+const MAX_PDF_SIZE_BYTES = 250 * 1024 * 1024; // 250MB for PDF (streamed in 3MB chunks)
+const MAX_IMAGE_SIZE_BYTES = 250 * 1024 * 1024; // 250MB for images (auto-compressed or chunked)
+const MAX_TOTAL_BINARY_BYTES = 1.8 * 1024 * 1024; // Keep inline binary JSON safely under Vercel's 4.5MB limit
+const INLINE_PDF_THRESHOLD_BYTES = 1.2 * 1024 * 1024;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -302,7 +305,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           const limitMb = Math.round(limitBytes / (1024 * 1024));
           setError(
             isPdf
-              ? `Tệp PDF "${file.name}" vượt quá ${limitMb} MB. Thầy/cô hãy tách bớt trang hoặc tải bản PowerPoint (.pptx — hỗ trợ tới 150 MB).`
+              ? `Tệp PDF "${file.name}" vượt quá ${limitMb} MB. Thầy/cô hãy tách bớt trang hoặc tải bản PowerPoint (.pptx — hỗ trợ tới 250 MB).`
               : `Tệp "${file.name}" vượt quá giới hạn ${limitMb} MB.`
           );
           continue;
@@ -313,7 +316,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
             const parsed = await extractPptxInBrowser(file, file.name);
             if (!parsed.summaryText.trim()) {
               setError(
-                `Tệp "${file.name}" chưa trích xuất được chữ (có thể slide chỉ chứa ảnh chụp). Thầy/cô hãy lưu thành PDF (≤ 20MB) để AI đọc trực tiếp hình ảnh.`
+                `Tệp "${file.name}" chưa trích xuất được chữ (có thể slide chỉ chứa ảnh chụp). Thầy/cô hãy lưu thành PDF (≤ 250MB) để AI đọc trực tiếp hình ảnh.`
               );
               continue;
             }
@@ -323,9 +326,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               fileName: file.name,
               mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-              rawText: parsed.summaryText,
+              rawText: parsed.summaryText.slice(0, 65000),
               sizeBytes: file.size,
               binaryPayloadBytes: 0,
+              kind: 'pptx',
               metaNote: `Đã đọc ${parsed.slideCount} slide${imgCountNote}`,
               extractedImages: parsed.images,
             });
@@ -333,7 +337,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
             const parsed = await extractDocxInBrowser(file, file.name);
             if (!parsed.text.trim()) {
               setError(
-                `Tệp Word "${file.name}" chưa có văn bản để đọc (có thể chỉ chứa ảnh chụp). Thầy/cô hãy lưu thành PDF (≤ 20MB).`
+                `Tệp Word "${file.name}" chưa có văn bản để đọc (có thể chỉ chứa ảnh chụp). Thầy/cô hãy lưu thành PDF (≤ 250MB).`
               );
               continue;
             }
@@ -343,9 +347,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               fileName: file.name,
               mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-              rawText: parsed.text,
+              rawText: parsed.text.slice(0, 65000),
               sizeBytes: file.size,
               binaryPayloadBytes: 0,
+              kind: 'docx',
               metaNote: `Đã đọc nội dung${imgCountNote}`,
               extractedImages: parsed.images,
             });
@@ -355,42 +360,48 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               fileName: file.name,
               mimeType: file.type || 'text/plain',
-              rawText: text,
+              rawText: text.slice(0, 65000),
               sizeBytes: file.size,
               binaryPayloadBytes: 0,
+              kind: 'text',
               metaNote: 'Đã đọc văn bản',
             });
           } else if (isImage) {
-            const prepared = await prepareImageForUpload(file);
+            const prepared = await prepareImageForUpload(file, 1800, 1024 * 1024);
             const approxBytes = Math.round((prepared.base64.length * 3) / 4);
             if (runningBinaryBytes + approxBytes > MAX_TOTAL_BINARY_BYTES) {
-              setError('Tổng dung lượng PDF/ảnh đính kèm vượt quá 22 MB. Thầy/cô vui lòng gỡ bớt tệp PDF/ảnh.');
-              continue;
+              newlyAttached.push({
+                id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                fileName: file.name,
+                mimeType: file.type || 'image/jpeg',
+                rawFile: file,
+                sizeBytes: file.size,
+                binaryPayloadBytes: 0,
+                kind: 'image',
+                metaNote: 'Tải lên theo phần',
+              });
+            } else {
+              runningBinaryBytes += approxBytes;
+              newlyAttached.push({
+                id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                fileName: file.name,
+                mimeType: prepared.mimeType,
+                contentBase64: prepared.base64,
+                sizeBytes: file.size,
+                binaryPayloadBytes: approxBytes,
+                kind: 'image',
+                metaNote: prepared.compressed ? 'Đã tối ưu ảnh' : undefined,
+              });
             }
-            runningBinaryBytes += approxBytes;
-            newlyAttached.push({
-              id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              fileName: file.name,
-              mimeType: prepared.mimeType,
-              contentBase64: prepared.base64,
-              sizeBytes: file.size,
-              binaryPayloadBytes: approxBytes,
-              metaNote: prepared.compressed ? 'Đã tối ưu ảnh' : undefined,
-            });
           } else {
-            if (runningBinaryBytes + file.size > MAX_TOTAL_BINARY_BYTES) {
-              setError('Tổng dung lượng PDF/ảnh đính kèm vượt quá 22 MB. Thầy/cô vui lòng gỡ bớt tệp PDF/ảnh.');
-              continue;
-            }
-            const contentBase64 = await fileToBase64(file);
-            runningBinaryBytes += file.size;
             newlyAttached.push({
               id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               fileName: file.name,
               mimeType: 'application/pdf',
-              contentBase64,
+              rawFile: file,
               sizeBytes: file.size,
-              binaryPayloadBytes: file.size,
+              binaryPayloadBytes: 0,
+              kind: 'pdf',
             });
           }
         } catch (err) {
@@ -424,14 +435,75 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
     setGenProgress(null);
     try {
       const safeCount = Math.min(Math.max(Math.round(slideCount || 8), 4), 50);
-      const referenceDocs: ReferenceDocumentInput[] = attachedFiles.map((f) => ({
+
+      const preparedFiles = [...attachedFiles];
+      let inlineBinaryBudgetBytes = 0;
+
+      for (let i = 0; i < preparedFiles.length; i += 1) {
+        const f = preparedFiles[i];
+        if ((f.kind === 'pdf' || f.kind === 'image') && f.rawFile) {
+          if (f.fileUri) continue;
+
+          const shouldUseChunkedUpload =
+            f.sizeBytes > INLINE_PDF_THRESHOLD_BYTES ||
+            inlineBinaryBudgetBytes + f.sizeBytes > MAX_TOTAL_BINARY_BYTES;
+
+          if (shouldUseChunkedUpload) {
+            setGenProgress({
+              stage: `Đang tải tài liệu "${f.fileName}" lên AI (0%)...`,
+              completed: 0,
+              total: safeCount,
+            });
+            const uploaded = await uploadFileInChunksToGemini(
+              f.rawFile,
+              f.fileName,
+              f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg'),
+              (pct, phase) => {
+                setGenProgress({
+                  stage:
+                    phase === 'processing' || pct >= 99
+                      ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
+                      : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`,
+                  completed: 0,
+                  total: safeCount,
+                });
+              }
+            );
+            preparedFiles[i] = {
+              ...f,
+              fileUri: uploaded.fileUri,
+              mimeType: uploaded.mimeType,
+              contentBase64: undefined,
+            };
+            const cachedId = f.id;
+            setAttachedFiles((prev) =>
+              prev.map((item) =>
+                item.id === cachedId
+                  ? { ...item, fileUri: uploaded.fileUri, mimeType: uploaded.mimeType }
+                  : item
+              )
+            );
+          } else if (!f.contentBase64) {
+            const base64 = await fileToBase64(f.rawFile);
+            inlineBinaryBudgetBytes += f.sizeBytes;
+            preparedFiles[i] = { ...f, contentBase64: base64 };
+          } else {
+            inlineBinaryBudgetBytes += f.sizeBytes;
+          }
+        } else if (f.kind === 'image' && f.contentBase64) {
+          inlineBinaryBudgetBytes += Math.round((f.contentBase64.length * 3) / 4);
+        }
+      }
+
+      const referenceDocs: ReferenceDocumentInput[] = preparedFiles.map((f) => ({
         fileName: f.fileName,
         mimeType: f.mimeType,
-        contentBase64: f.contentBase64,
-        rawText: f.rawText,
+        ...(f.fileUri ? { fileUri: f.fileUri } : {}),
+        ...(f.contentBase64 && !f.fileUri ? { contentBase64: f.contentBase64 } : {}),
+        ...(f.rawText ? { rawText: f.rawText } : {}),
       }));
 
-      const allExtractedImages: ExtractedDocImage[] = attachedFiles.flatMap(
+      const allExtractedImages: ExtractedDocImage[] = preparedFiles.flatMap(
         (f) => f.extractedImages || []
       );
       const availableImages = allExtractedImages.slice(0, 18).map((img) => ({
@@ -450,6 +522,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           lower.includes('429') ||
           lower.includes('giới hạn lượt gọi') ||
           lower.includes('quá thời gian chờ') ||
+          lower.includes('gián đoạn') ||
           lower.includes('unavailable') ||
           lower.includes('high demand')
         );
@@ -1156,7 +1229,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 : 'Tải lên PowerPoint (.pptx) hoặc Tài liệu'}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">
-              PPTX / Word (.docx) tới 150MB · PDF tới 20MB · Ảnh SGK tới 25MB
+              PPTX / Word (.docx) / PDF / Ảnh SGK · Tối đa 250MB/tệp
             </div>
           </div>
 
@@ -1263,7 +1336,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 space-y-2">
             <p className="leading-relaxed">{error}</p>
             {attachedFiles.some((f) => f.mimeType === 'application/pdf') &&
-              (error.includes('quá tải') || error.includes('thời gian chờ')) && (
+              (error.includes('quá tải') || error.includes('thời gian chờ') || error.includes('gián đoạn')) && (
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 leading-relaxed">
                   <strong>Mẹo tăng tốc giờ cao điểm:</strong> Nếu có sẵn bản Word (<code>.docx</code>) hoặc PowerPoint (<code>.pptx</code>) gốc của bài giảng, thầy/cô tải trực tiếp sẽ được đọc chữ ngay trên máy và xử lý nhanh gấp 3–4 lần file PDF.
                 </p>

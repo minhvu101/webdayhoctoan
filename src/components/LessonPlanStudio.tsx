@@ -13,8 +13,9 @@ import {
   FolderCheck,
   ArrowRight,
 } from 'lucide-react';
-import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
+import { apiFetch, downloadBinaryFile, uploadFileInChunksToGemini } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial, type AutoClassificationResult } from '../lib/autoClassify.ts';
+import { extractDocxInBrowser, fileToBase64, prepareImageForUpload } from '../lib/clientDocExtractor.ts';
 import { MathText } from './MathText.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type { GradeLevel, LessonPlanData, ReferenceDocumentInput, User } from '../types.ts';
@@ -28,28 +29,18 @@ interface LessonPlanStudioProps {
 interface AttachedFile extends ReferenceDocumentInput {
   id: string;
   sizeBytes: number;
+  kind: 'pdf' | 'image' | 'docx' | 'text';
+  rawFile?: File;
 }
 
 const MAX_FILES = 3;
-const MAX_FILE_SIZE_BYTES = 8 * 1024 * 1024; // 8MB per file
+const MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024; // 250MB per file
+const INLINE_BINARY_THRESHOLD_BYTES = 1.2 * 1024 * 1024; // Files > 1.2MB stream cleanly in 3MB chunks
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const base64 = result.includes(',') ? result.split(',')[1] : result;
-      resolve(base64);
-    };
-    reader.onerror = () => reject(new Error(`Không thể đọc tệp ${file.name}`));
-    reader.readAsDataURL(file);
-  });
 }
 
 export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
@@ -75,6 +66,7 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
   const [autoPublishResult, setAutoPublishResult] = useState<AutoClassificationResult | null>(null);
   const [autoPublishWarning, setAutoPublishWarning] = useState('');
   const [loading, setLoading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportSuccess, setExportSuccess] = useState('');
   const [error, setError] = useState('');
@@ -103,42 +95,89 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
         continue;
       }
 
-      const isSupported =
-        lower.endsWith('.pdf') ||
-        lower.endsWith('.docx') ||
+      const isPdf = file.type === 'application/pdf' || lower.endsWith('.pdf');
+      const isDocx =
+        file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        lower.endsWith('.docx');
+      const isImage = file.type.startsWith('image/');
+      const isText =
         lower.endsWith('.txt') ||
         lower.endsWith('.md') ||
         lower.endsWith('.csv') ||
-        file.type === 'application/pdf' ||
-        file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
-        file.type.startsWith('image/') ||
         file.type.startsWith('text/');
 
-      if (!isSupported) {
+      if (!isPdf && !isDocx && !isImage && !isText) {
         setError(`Định dạng tệp "${file.name}" chưa hỗ trợ. Vui lòng dùng PDF, Word (.docx), Ảnh chụp (.png/.jpg) hoặc .txt/.md.`);
         continue;
       }
 
       if (file.size > MAX_FILE_SIZE_BYTES) {
-        setError(`Tệp "${file.name}" vượt quá 8 MB. Vui lòng nén hoặc cắt nhỏ tài liệu.`);
+        setError(`Tệp "${file.name}" (${formatFileSize(file.size)}) vượt quá giới hạn 250 MB/tệp.`);
         continue;
       }
 
+      const fileId = `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
       try {
-        const contentBase64 = await fileToBase64(file);
-        newlyAttached.push({
-          id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          fileName: file.name,
-          mimeType:
-            file.type ||
-            (lower.endsWith('.pdf')
-              ? 'application/pdf'
-              : lower.endsWith('.docx')
-                ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-                : 'text/plain'),
-          contentBase64,
-          sizeBytes: file.size,
-        });
+        if (isDocx) {
+          const extracted = await extractDocxInBrowser(file, file.name, { skipImages: true });
+          if (!extracted.text.trim()) {
+            setError(
+              `Tệp Word "${file.name}" không có văn bản đọc được (có thể chỉ chứa ảnh chụp). Thầy/cô vui lòng lưu tệp thành .pdf để AI đọc trực tiếp nhé.`
+            );
+            continue;
+          }
+          newlyAttached.push({
+            id: fileId,
+            fileName: file.name,
+            mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            rawText: extracted.text.slice(0, 55000),
+            sizeBytes: file.size,
+            kind: 'docx',
+          });
+        } else if (isText) {
+          const text = await file.text();
+          newlyAttached.push({
+            id: fileId,
+            fileName: file.name,
+            mimeType: file.type || 'text/plain',
+            rawText: text.slice(0, 55000),
+            sizeBytes: file.size,
+            kind: 'text',
+          });
+        } else if (isImage) {
+          const prepared = await prepareImageForUpload(file, 2000, 1.0 * 1024 * 1024);
+          const approxBytes = Math.round((prepared.base64.length * 3) / 4);
+          if (approxBytes > INLINE_BINARY_THRESHOLD_BYTES) {
+            newlyAttached.push({
+              id: fileId,
+              fileName: file.name,
+              mimeType: file.type || 'image/jpeg',
+              rawFile: file,
+              sizeBytes: file.size,
+              kind: 'image',
+            });
+          } else {
+            newlyAttached.push({
+              id: fileId,
+              fileName: file.name,
+              mimeType: prepared.mimeType,
+              contentBase64: prepared.base64,
+              sizeBytes: file.size,
+              kind: 'image',
+            });
+          }
+        } else {
+          // Keep large PDFs as File handle and stream via chunked upload during generation
+          newlyAttached.push({
+            id: fileId,
+            fileName: file.name,
+            mimeType: 'application/pdf',
+            rawFile: file,
+            sizeBytes: file.size,
+            kind: 'pdf',
+          });
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : `Lỗi đọc tệp ${file.name}`);
       }
@@ -163,12 +202,70 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
     setExportSuccess('');
     setAutoPublishResult(null);
     setAutoPublishWarning('');
+    setUploadStatus('');
     setLoading(true);
     try {
-      const referenceDocs: ReferenceDocumentInput[] = attachedFiles.map((f) => ({
+      const preparedFiles = [...attachedFiles];
+      let inlineBinaryBudgetBytes = 0;
+
+      for (let i = 0; i < preparedFiles.length; i++) {
+        const f = preparedFiles[i];
+        if ((f.kind === 'pdf' || f.kind === 'image') && f.rawFile) {
+          if (f.fileUri) continue;
+
+          const shouldUseChunkedUpload =
+            f.sizeBytes > INLINE_BINARY_THRESHOLD_BYTES ||
+            inlineBinaryBudgetBytes + f.sizeBytes > 1.8 * 1024 * 1024;
+
+          if (shouldUseChunkedUpload) {
+            setUploadStatus(`Đang tải tài liệu "${f.fileName}" lên AI (0%)...`);
+            const uploaded = await uploadFileInChunksToGemini(
+              f.rawFile,
+              f.fileName,
+              f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg'),
+              (pct, phase) => {
+                setUploadStatus(
+                  phase === 'processing' || pct >= 99
+                    ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
+                    : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`
+                );
+              }
+            );
+            preparedFiles[i] = {
+              ...f,
+              fileUri: uploaded.fileUri,
+              mimeType: uploaded.mimeType,
+              contentBase64: undefined,
+            };
+            // Cache fileUri on component state so subsequent runs skip re-uploading
+            const cachedId = f.id;
+            setAttachedFiles((prev) =>
+              prev.map((item) =>
+                item.id === cachedId
+                  ? { ...item, fileUri: uploaded.fileUri, mimeType: uploaded.mimeType }
+                  : item
+              )
+            );
+          } else if (!f.contentBase64) {
+            const base64 = await fileToBase64(f.rawFile);
+            inlineBinaryBudgetBytes += f.sizeBytes;
+            preparedFiles[i] = { ...f, contentBase64: base64 };
+          } else {
+            inlineBinaryBudgetBytes += f.sizeBytes;
+          }
+        } else if (f.kind === 'image' && f.contentBase64) {
+          inlineBinaryBudgetBytes += Math.round((f.contentBase64.length * 3) / 4);
+        }
+      }
+
+      setUploadStatus('AI đang đọc tài liệu & soạn giáo án...');
+
+      const referenceDocs: ReferenceDocumentInput[] = preparedFiles.map((f) => ({
         fileName: f.fileName,
         mimeType: f.mimeType,
-        contentBase64: f.contentBase64,
+        ...(f.fileUri ? { fileUri: f.fileUri } : {}),
+        ...(f.contentBase64 && !f.fileUri ? { contentBase64: f.contentBase64 } : {}),
+        ...(f.rawText ? { rawText: f.rawText } : {}),
       }));
 
       const res = await apiFetch<{ plan: LessonPlanData }>('/api/ai/lesson-plan', {
@@ -217,6 +314,7 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
       setError(err instanceof Error ? err.message : 'Lỗi tạo kế hoạch bài dạy.');
     } finally {
       setLoading(false);
+      setUploadStatus('');
     }
   };
 
@@ -372,7 +470,7 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
               Nhấn để chọn hoặc kéo thả tài liệu
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500">
-              Hỗ trợ PDF, Word (.docx), Ảnh SGK (PNG/JPG), TXT · Tối đa 8MB/tệp
+              Hỗ trợ PDF, Word (.docx), Ảnh SGK (PNG/JPG), TXT · Tối đa 250MB/tệp
             </div>
           </div>
 
@@ -482,7 +580,7 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#1D4ED8] to-[#2563EB] py-2.5 text-sm font-bold text-white shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
         >
           {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-          {loading ? 'AI đang đọc tài liệu & soạn giáo án...' : 'Tạo Kế Hoạch Bài Dạy AI'}
+          {loading ? uploadStatus || 'AI đang đọc tài liệu & soạn giáo án...' : 'Tạo Kế Hoạch Bài Dạy AI'}
         </button>
       </form>
 

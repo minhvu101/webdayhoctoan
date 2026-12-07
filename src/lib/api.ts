@@ -127,7 +127,9 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       typeof (data as { error?: unknown }).error === 'string'
         ? (data as { error: string }).error
         : effectiveStatus === 413
-          ? 'Tệp tải lên vượt quá dung lượng cho phép của máy chủ. Thầy/cô vui lòng nén nhỏ tệp (< 15 MB) hoặc dán trực tiếp nội dung ma trận nhé!'
+          ? url.includes('matrix') || url.includes('exam')
+            ? 'Tệp tải lên vượt quá dung lượng cho phép của máy chủ. Thầy/cô vui lòng nén nhỏ tệp (< 15 MB) hoặc dán trực tiếp nội dung ma trận nhé!'
+            : 'Dữ liệu gửi lên vượt quá giới hạn dung lượng truyền tải của máy chủ. Thầy/cô vui lòng giảm bớt tệp hoặc thử tải từng tệp nhé!'
           : effectiveStatus === 504 || effectiveStatus === 502 || effectiveStatus === 503
             ? `Máy chủ xử lý quá thời gian chờ (${effectiveStatus}). Thầy/cô vui lòng thử lại nhé!`
             : `Lỗi máy chủ (${effectiveStatus})`;
@@ -139,6 +141,161 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   }
 
   return data as T;
+}
+
+const GEMINI_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024; // 3 MiB (strictly 12 * 256 KiB, comfortably under Vercel's 4.5 MB limit)
+
+export async function uploadFileInChunksToGemini(
+  blob: Blob,
+  fileName: string,
+  mimeType: string,
+  onProgress?: (percent: number, phase?: 'uploading' | 'processing' | 'active') => void
+): Promise<{ fileUri: string; mimeType: string }> {
+  const totalBytes = blob.size;
+  if (totalBytes <= 0) {
+    throw new Error(`Tệp "${fileName}" bị rỗng.`);
+  }
+
+  const { uploadSession } = await apiFetch<{ uploadSession: string }>('/api/uploads/gemini/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      fileName,
+      mimeType,
+      totalBytes,
+    }),
+  });
+
+  onProgress?.(1, 'uploading');
+
+  let offset = 0;
+  let finalResult: { status: string; fileName?: string; fileUri?: string; mimeType?: string } | null =
+    null;
+
+  while (offset < totalBytes) {
+    const end = Math.min(offset + GEMINI_UPLOAD_CHUNK_BYTES, totalBytes);
+    const slice = blob.slice(offset, end);
+    const isFinal = end >= totalBytes;
+
+    let chunkResData: {
+      status?: string;
+      fileName?: string;
+      fileUri?: string;
+      mimeType?: string;
+    } | null = null;
+    let lastChunkErr: unknown = null;
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const token = getAuthToken();
+      const headers = new Headers({
+        'Content-Type': 'application/octet-stream',
+        'X-Requested-With': 'XMLHttpRequest',
+        'x-upload-session': uploadSession,
+        'x-upload-offset': String(offset),
+        'x-upload-final': isFinal ? '1' : '0',
+      });
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+
+      try {
+        const res = await fetch('/api/uploads/gemini/chunk', {
+          method: 'POST',
+          headers,
+          body: slice,
+          credentials: 'include',
+        });
+
+        const rawText = await res.text();
+        let parsed: {
+          error?: string;
+          status?: string;
+          fileName?: string;
+          fileUri?: string;
+          mimeType?: string;
+        } = {};
+        try {
+          parsed = JSON.parse(rawText) as typeof parsed;
+        } catch {
+          parsed = {};
+        }
+
+        if (!res.ok) {
+          const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
+          if (isTransientStatus && attempt < 3) {
+            await new Promise((r) => setTimeout(r, attempt * 1200));
+            continue;
+          }
+          if (res.status === 413) {
+            throw new Error('Mảnh tải lên vượt quá giới hạn máy chủ. Vui lòng thử lại.');
+          }
+          throw new Error(parsed.error || `Lỗi tải tệp lên AI (${res.status}).`);
+        }
+
+        chunkResData = parsed;
+        lastChunkErr = null;
+        break;
+      } catch (err) {
+        lastChunkErr = err;
+        if (isNetworkFetchError(err) && attempt < 3) {
+          await new Promise((r) => setTimeout(r, attempt * 1200));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!chunkResData) {
+      if (isNetworkFetchError(lastChunkErr)) {
+        throw new Error(formatNetworkFetchError('/api/uploads/gemini/chunk'));
+      }
+      throw lastChunkErr instanceof Error
+        ? lastChunkErr
+        : new Error('Lỗi tải mảnh tệp lên AI.');
+    }
+
+    offset = end;
+    onProgress?.(Math.min(99, Math.round((offset / totalBytes) * 100)), 'uploading');
+    if (isFinal) {
+      finalResult = {
+        status: chunkResData.status || 'active',
+        fileName: chunkResData.fileName,
+        fileUri: chunkResData.fileUri,
+        mimeType: chunkResData.mimeType,
+      };
+    }
+  }
+
+  if (!finalResult?.fileUri) {
+    throw new Error('Không nhận được định danh tệp từ máy chủ AI sau khi tải xong.');
+  }
+
+  if (finalResult.status === 'processing' && finalResult.fileName) {
+    onProgress?.(99, 'processing');
+    for (let poll = 0; poll < 35; poll += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const statusRes = await apiFetch<{
+        status: 'active' | 'processing' | 'failed';
+        fileUri?: string;
+        mimeType?: string;
+        error?: string;
+      }>(`/api/uploads/gemini/status?name=${encodeURIComponent(finalResult.fileName)}`);
+
+      if (statusRes.status === 'failed') {
+        throw new Error(statusRes.error || 'AI không thể xử lý tệp tải lên.');
+      }
+      if (statusRes.status === 'active') {
+        finalResult.fileUri = statusRes.fileUri || finalResult.fileUri;
+        finalResult.mimeType = statusRes.mimeType || finalResult.mimeType;
+        break;
+      }
+    }
+  }
+
+  onProgress?.(100, 'active' as unknown as 'processing');
+  return {
+    fileUri: finalResult.fileUri,
+    mimeType: finalResult.mimeType || mimeType,
+  };
 }
 
 export async function downloadBinaryFile(

@@ -666,6 +666,243 @@ export async function chatWithMathAI(params: {
   return response.text ?? 'Không nhận được phản hồi từ AI.';
 }
 
+export const MAX_GEMINI_UPLOAD_BYTES = 250 * 1024 * 1024;
+const ALLOWED_GEMINI_UPLOAD_MIMES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+export function isValidGeminiUploadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'generativelanguage.googleapis.com' &&
+      parsed.pathname.startsWith('/upload/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isValidGeminiFileUri(rawUri: string): boolean {
+  try {
+    const parsed = new URL(rawUri);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'generativelanguage.googleapis.com' &&
+      (parsed.pathname.startsWith('/v1beta/files/') || parsed.pathname.startsWith('/v1/files/'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function startGeminiResumableUpload(params: {
+  fileName: string;
+  mimeType: string;
+  totalBytes: number;
+}): Promise<{ uploadUrl: string }> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Chưa cấu hình GEMINI_API_KEY trên máy chủ.');
+  }
+  const normalizedMime = params.mimeType.trim().toLowerCase();
+  if (!ALLOWED_GEMINI_UPLOAD_MIMES.has(normalizedMime)) {
+    throw new Error('Định dạng tệp tải lên AI không được hỗ trợ.');
+  }
+  if (!Number.isInteger(params.totalBytes) || params.totalBytes <= 0 || params.totalBytes > MAX_GEMINI_UPLOAD_BYTES) {
+    throw new Error('Dung lượng tệp vượt quá giới hạn tối đa 250 MB.');
+  }
+
+  const res = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
+    method: 'POST',
+    headers: {
+      'x-goog-api-key': apiKey,
+      'User-Agent': 'aistudio-build',
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(params.totalBytes),
+      'X-Goog-Upload-Header-Content-Type': normalizedMime,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      file: {
+        display_name: params.fileName.slice(0, 120),
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Không thể khởi tạo phiên tải tệp lên AI (${res.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const uploadUrl = res.headers.get('x-goog-upload-url') || '';
+  if (!uploadUrl || !isValidGeminiUploadUrl(uploadUrl)) {
+    throw new Error('Máy chủ AI không trả về đường dẫn tải tệp hợp lệ.');
+  }
+
+  return { uploadUrl };
+}
+
+interface GeminiFileMeta {
+  name?: string;
+  uri?: string;
+  mimeType?: string;
+  state?: string;
+  error?: { message?: string };
+}
+
+export async function getGeminiFileStatus(fileName: string): Promise<{
+  status: 'active' | 'processing' | 'failed';
+  fileUri?: string;
+  mimeType?: string;
+  error?: string;
+}> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Chưa cấu hình GEMINI_API_KEY trên máy chủ.');
+  }
+  const cleanName = fileName.trim().replace(/^\/+/, '');
+  if (!/^files\/[a-zA-Z0-9_-]{4,120}$/.test(cleanName)) {
+    throw new Error('Mã tệp AI không hợp lệ.');
+  }
+
+  const pollRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${cleanName}`, {
+    headers: {
+      'x-goog-api-key': apiKey,
+      'User-Agent': 'aistudio-build',
+    },
+  });
+  if (!pollRes.ok) {
+    throw new Error(`Không thể kiểm tra trạng thái tệp AI (${pollRes.status}).`);
+  }
+
+  const fileMeta = (await pollRes.json().catch(() => null)) as GeminiFileMeta | null;
+  if (!fileMeta) {
+    throw new Error('Phản hồi trạng thái tệp AI không hợp lệ.');
+  }
+  if (fileMeta.state === 'FAILED') {
+    return {
+      status: 'failed',
+      error: fileMeta.error?.message || 'AI không thể xử lý tệp tải lên.',
+    };
+  }
+  if (fileMeta.state === 'PROCESSING') {
+    return {
+      status: 'processing',
+      fileUri: fileMeta.uri,
+      mimeType: fileMeta.mimeType,
+    };
+  }
+  if (!fileMeta.uri || !isValidGeminiFileUri(fileMeta.uri)) {
+    throw new Error('Định danh tệp AI trả về không hợp lệ.');
+  }
+  return {
+    status: 'active',
+    fileUri: fileMeta.uri,
+    mimeType: fileMeta.mimeType,
+  };
+}
+
+export async function uploadGeminiResumableChunk(params: {
+  uploadUrl: string;
+  chunkBuffer: Buffer;
+  offset: number;
+  isFinal: boolean;
+}): Promise<{
+  status: 'uploading' | 'processing' | 'active';
+  fileName?: string;
+  fileUri?: string;
+  mimeType?: string;
+}> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('Chưa cấu hình GEMINI_API_KEY trên máy chủ.');
+  }
+  if (!isValidGeminiUploadUrl(params.uploadUrl)) {
+    throw new Error('Phiên tải tệp không hợp lệ.');
+  }
+
+  const res = await fetch(params.uploadUrl, {
+    method: 'POST',
+    headers: {
+      'User-Agent': 'aistudio-build',
+      'X-Goog-Upload-Offset': String(params.offset),
+      'X-Goog-Upload-Command': params.isFinal ? 'upload, finalize' : 'upload',
+      'Content-Type': 'application/octet-stream',
+    },
+    body: new Uint8Array(params.chunkBuffer),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Lỗi đẩy mảnh dữ liệu lên AI (${res.status}): ${errText.slice(0, 200)}`);
+  }
+
+  if (!params.isFinal) {
+    return { status: 'uploading' };
+  }
+
+  const payload = (await res.json().catch(() => ({}))) as {
+    file?: GeminiFileMeta;
+  };
+
+  let fileMeta: GeminiFileMeta | undefined = payload.file;
+  if (!fileMeta?.uri) {
+    throw new Error('Máy chủ AI chưa trả về định danh tệp sau khi tải xong.');
+  }
+
+  // Wait up to 4 seconds for immediate indexing; if still processing (e.g. 250MB PDF),
+  // return 'processing' so the client can poll /api/uploads/gemini/status without timing out.
+  if (fileMeta.state === 'PROCESSING' && fileMeta.name) {
+    const cleanName = fileMeta.name.replace(/^\/+/, '');
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await sleep(1000);
+      const pollRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${cleanName}`, {
+        headers: {
+          'x-goog-api-key': apiKey,
+          'User-Agent': 'aistudio-build',
+        },
+      });
+      if (!pollRes.ok) break;
+      const pollData = (await pollRes.json().catch(() => null)) as GeminiFileMeta | null;
+      if (pollData) {
+        fileMeta = pollData;
+        if (fileMeta.state === 'ACTIVE') break;
+        if (fileMeta.state === 'FAILED') {
+          throw new Error(fileMeta.error?.message || 'AI không thể xử lý tệp PDF này.');
+        }
+      }
+    }
+  }
+
+  if (fileMeta?.state === 'FAILED') {
+    throw new Error(fileMeta.error?.message || 'AI không thể đọc nội dung tệp tải lên.');
+  }
+  if (!fileMeta?.uri || !isValidGeminiFileUri(fileMeta.uri)) {
+    throw new Error('Định danh tệp AI trả về không hợp lệ.');
+  }
+
+  if (fileMeta.state === 'PROCESSING' && fileMeta.name) {
+    return {
+      status: 'processing',
+      fileName: fileMeta.name.replace(/^\/+/, ''),
+      fileUri: fileMeta.uri,
+      mimeType: fileMeta.mimeType,
+    };
+  }
+
+  return {
+    status: 'active',
+    fileUri: fileMeta.uri,
+    mimeType: fileMeta.mimeType,
+  };
+}
+
 export async function generateLessonPlanAI(params: {
   topic: string;
   grade: GradeLevel;
@@ -673,7 +910,7 @@ export async function generateLessonPlanAI(params: {
   textbook: string;
   extraNotes?: string;
   referenceText?: string;
-  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64?: string; fileUri?: string }>;
   referenceNames?: string[];
   strictFollowDocs?: boolean;
 }): Promise<LessonPlanData> {
@@ -705,19 +942,35 @@ ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ TÀI LIỆU TH
 QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
 - Mọi biểu thức toán học, biến số ($x$, $y$, $m$), phân số ($\\frac{a}{b}$), tích phân ($\\int_a^b f(x)\\,dx$), căn thức ($\\sqrt{...}$), vectơ ($\\vec{AB}$) PHẢI đặt trong cặp dấu $...$ chuẩn LaTeX để xuất sang Word OMML không bị lỗi.`;
 
-  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  const parts: Array<
+    | { text: string }
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { mimeType: string; fileUri: string } }
+  > = [];
 
   if (params.referenceFiles && params.referenceFiles.length > 0) {
     for (const file of params.referenceFiles) {
-      parts.push({
-        text: `Tài liệu đính kèm "${file.fileName}" — hãy đọc kỹ toàn bộ nội dung, công thức, ví dụ và bài tập trong tài liệu này:`,
-      });
-      parts.push({
-        inlineData: {
-          mimeType: file.mimeType,
-          data: file.dataBase64,
-        },
-      });
+      if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
+        parts.push({
+          text: `Tài liệu đính kèm "${file.fileName}" — hãy đọc kỹ nội dung, định nghĩa, ký hiệu, ví dụ và bài tập liên quan tới "${params.topic}":`,
+        });
+        parts.push({
+          fileData: {
+            mimeType: file.mimeType,
+            fileUri: file.fileUri,
+          },
+        });
+      } else if (file.dataBase64) {
+        parts.push({
+          text: `Tài liệu đính kèm "${file.fileName}" — hãy đọc kỹ toàn bộ nội dung, công thức, ví dụ và bài tập trong tài liệu này:`,
+        });
+        parts.push({
+          inlineData: {
+            mimeType: file.mimeType,
+            data: file.dataBase64,
+          },
+        });
+      }
     }
   }
 
@@ -1287,7 +1540,7 @@ export async function generateSlideOutlineAI(params: {
   slideCount: number;
   extraNotes?: string;
   referenceText?: string;
-  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64?: string; fileUri?: string }>;
   referenceNames?: string[];
   availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
   optimizeMode?: boolean;
@@ -1310,18 +1563,34 @@ NGUỒN TÀI LIỆU / SLIDE PPTX CŨ GIÁO VIÊN TẢI LÊN (${(params.reference
 ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(params.referenceText, 14000)}` : ''}`
     : '';
 
-  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  const parts: Array<
+    | { text: string }
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { mimeType: string; fileUri: string } }
+  > = [];
   if (hasBinaryFiles && params.referenceFiles) {
     for (const file of params.referenceFiles) {
-      parts.push({
-        text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để lập dàn ý bài giảng chuẩn xác:`,
-      });
-      parts.push({
-        inlineData: {
-          mimeType: file.mimeType,
-          data: file.dataBase64,
-        },
-      });
+      if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
+        parts.push({
+          text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ liên quan đến chủ đề "${params.topic}" để lập dàn ý bài giảng chuẩn xác:`,
+        });
+        parts.push({
+          fileData: {
+            mimeType: file.mimeType,
+            fileUri: file.fileUri,
+          },
+        });
+      } else if (file.dataBase64) {
+        parts.push({
+          text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để lập dàn ý bài giảng chuẩn xác:`,
+        });
+        parts.push({
+          inlineData: {
+            mimeType: file.mimeType,
+            data: file.dataBase64,
+          },
+        });
+      }
     }
   }
 
@@ -1672,7 +1941,7 @@ export async function generateInteractiveSlidesAI(params: {
   slideCount: number;
   extraNotes?: string;
   referenceText?: string;
-  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64: string }>;
+  referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64?: string; fileUri?: string }>;
   referenceNames?: string[];
   availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
   optimizeMode?: boolean;
@@ -1700,18 +1969,34 @@ ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LI�
 
   // Single-pass generation for compact decks (<= 6 slides)
   if (count <= 6) {
-    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    const parts: Array<
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+      | { fileData: { mimeType: string; fileUri: string } }
+    > = [];
     if (params.referenceFiles && params.referenceFiles.length > 0) {
       for (const file of params.referenceFiles) {
-        parts.push({
-          text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để thiết kế slide chuẩn xác:`,
-        });
-        parts.push({
-          inlineData: {
-            mimeType: file.mimeType,
-            data: file.dataBase64,
-          },
-        });
+        if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
+          parts.push({
+            text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ liên quan đến chủ đề "${params.topic}" để thiết kế slide chuẩn xác:`,
+          });
+          parts.push({
+            fileData: {
+              mimeType: file.mimeType,
+              fileUri: file.fileUri,
+            },
+          });
+        } else if (file.dataBase64) {
+          parts.push({
+            text: `Tài liệu tham khảo "${file.fileName}" — hãy đọc kỹ nội dung, công thức và ví dụ để thiết kế slide chuẩn xác:`,
+          });
+          parts.push({
+            inlineData: {
+              mimeType: file.mimeType,
+              data: file.dataBase64,
+            },
+          });
+        }
       }
     }
 

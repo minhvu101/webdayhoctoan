@@ -196,6 +196,7 @@ export interface ReferenceDocumentInput {
   mimeType: string;
   contentBase64?: string;
   rawText?: string;
+  fileUri?: string;
 }
 
 export interface LessonPlanData {

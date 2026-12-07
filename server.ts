@@ -30,7 +30,9 @@ import {
   recordAuthFailure,
   requireAuth,
   requireTeacher,
+  sealServerPayload,
   signToken,
+  unsealServerPayload,
   verifyFirebaseIdToken,
   verifyPassword,
   type AuthedRequest,
@@ -129,6 +131,16 @@ const parseExamDocumentsWithAI = async (...args: Parameters<GeminiModule['parseE
   (await loadGemini()).parseExamDocumentsWithAI(...args);
 const parseMatrixDocumentWithAI = async (...args: Parameters<GeminiModule['parseMatrixDocumentWithAI']>) =>
   (await loadGemini()).parseMatrixDocumentWithAI(...args);
+const startGeminiResumableUpload = async (...args: Parameters<GeminiModule['startGeminiResumableUpload']>) =>
+  (await loadGemini()).startGeminiResumableUpload(...args);
+const uploadGeminiResumableChunk = async (...args: Parameters<GeminiModule['uploadGeminiResumableChunk']>) =>
+  (await loadGemini()).uploadGeminiResumableChunk(...args);
+const isValidGeminiFileUri = async (...args: Parameters<GeminiModule['isValidGeminiFileUri']>) =>
+  (await loadGemini()).isValidGeminiFileUri(...args);
+const isValidGeminiUploadUrl = async (...args: Parameters<GeminiModule['isValidGeminiUploadUrl']>) =>
+  (await loadGemini()).isValidGeminiUploadUrl(...args);
+const getGeminiFileStatus = async (...args: Parameters<GeminiModule['getGeminiFileStatus']>) =>
+  (await loadGemini()).getGeminiFileStatus(...args);
 const getGeminiErrorStatus = async (err: unknown): Promise<number> => {
   try {
     return (await loadGemini()).getGeminiErrorStatus(err);
@@ -584,6 +596,142 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
   });
 
+  app.post('/api/uploads/gemini/start', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { fileName, mimeType, totalBytes } = req.body as {
+        fileName?: unknown;
+        mimeType?: unknown;
+        totalBytes?: unknown;
+      };
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        res.status(400).json({ error: 'Thiếu tên tệp cần tải lên.' });
+        return;
+      }
+      if (typeof mimeType !== 'string' || !mimeType.trim()) {
+        res.status(400).json({ error: 'Thiếu định dạng MIME của tệp.' });
+        return;
+      }
+      if (typeof totalBytes !== 'number' || !Number.isInteger(totalBytes) || totalBytes <= 0) {
+        res.status(400).json({ error: 'Dung lượng tệp không hợp lệ.' });
+        return;
+      }
+
+      const { uploadUrl } = await startGeminiResumableUpload({
+        fileName: fileName.trim(),
+        mimeType: mimeType.trim().toLowerCase(),
+        totalBytes,
+      });
+
+      const uploadSession = sealServerPayload(
+        JSON.stringify({
+          url: uploadUrl,
+          totalBytes,
+          mimeType: mimeType.trim().toLowerCase(),
+          userId: req.user!.id,
+          exp: Date.now() + 60 * 60 * 1000,
+        })
+      );
+
+      res.json({ uploadSession });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể khởi tạo phiên tải tệp lớn.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/uploads/gemini/chunk',
+    requireTeacher,
+    express.raw({ type: 'application/octet-stream', limit: '4mb' }),
+    async (req: AuthedRequest, res) => {
+      try {
+        const sessionToken = String(req.headers['x-upload-session'] || '').trim();
+        const offsetRaw = String(req.headers['x-upload-offset'] || '').trim();
+        const finalRaw = String(req.headers['x-upload-final'] || '0').trim();
+
+        if (!sessionToken) {
+          res.status(400).json({ error: 'Thiếu mã phiên tải tệp.' });
+          return;
+        }
+        const unsealed = unsealServerPayload(sessionToken);
+        if (!unsealed) {
+          res.status(403).json({ error: 'Phiên tải tệp không hợp lệ hoặc đã hết hạn.' });
+          return;
+        }
+
+        const session = JSON.parse(unsealed) as {
+          url?: string;
+          totalBytes?: number;
+          mimeType?: string;
+          userId?: string;
+          exp?: number;
+        };
+        if (
+          !session.url ||
+          !(await isValidGeminiUploadUrl(session.url)) ||
+          !session.totalBytes ||
+          session.userId !== req.user!.id ||
+          !session.exp ||
+          session.exp < Date.now()
+        ) {
+          res.status(403).json({ error: 'Phiên tải tệp không hợp lệ hoặc đã hết hạn.' });
+          return;
+        }
+
+        const offset = Number(offsetRaw);
+        if (!Number.isInteger(offset) || offset < 0 || offset >= session.totalBytes) {
+          res.status(400).json({ error: 'Vị trí dữ liệu (offset) không hợp lệ.' });
+          return;
+        }
+
+        const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (chunkBuffer.length === 0 || offset + chunkBuffer.length > session.totalBytes) {
+          res.status(400).json({ error: 'Kích thước mảnh dữ liệu không khớp dung lượng tệp.' });
+          return;
+        }
+
+        const isFinal = finalRaw === '1' || finalRaw === 'true';
+        if (isFinal !== (offset + chunkBuffer.length === session.totalBytes)) {
+          res.status(400).json({ error: 'Trạng thái kết thúc tệp không khớp tổng dung lượng.' });
+          return;
+        }
+        if (!isFinal && chunkBuffer.length % (256 * 1024) !== 0) {
+          res.status(400).json({ error: 'Kích thước mảnh trung gian phải là bội số của 256 KiB.' });
+          return;
+        }
+
+        const result = await uploadGeminiResumableChunk({
+          uploadUrl: session.url,
+          chunkBuffer,
+          offset,
+          isFinal,
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Lỗi tải mảnh tệp lên máy chủ AI.',
+        });
+      }
+    }
+  );
+
+  app.get('/api/uploads/gemini/status', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const name = typeof req.query.name === 'string' ? req.query.name : '';
+      if (!name) {
+        res.status(400).json({ error: 'Thiếu mã tệp cần kiểm tra.' });
+        return;
+      }
+      const status = await getGeminiFileStatus(name);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái tệp AI.',
+      });
+    }
+  });
+
   app.post('/api/ai/lesson-plan', requireTeacher, async (req: AuthedRequest, res) => {
     try {
       const {
@@ -611,7 +759,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       }
 
       const extractedTexts: string[] = [];
-      const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+      const binaryFiles: Array<{
+        fileName: string;
+        mimeType: string;
+        dataBase64?: string;
+        fileUri?: string;
+      }> = [];
       const referenceNames: string[] = [];
 
       if (referenceText?.trim()) {
@@ -633,11 +786,22 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           }
 
           if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/')) {
-            if (doc.contentBase64) {
-              const resolvedMime =
-                mime === 'application/pdf' || lower.endsWith('.pdf')
-                  ? 'application/pdf'
-                  : mime || 'image/png';
+            const resolvedMime =
+              mime === 'application/pdf' || lower.endsWith('.pdf')
+                ? 'application/pdf'
+                : mime || 'image/png';
+            if (doc.fileUri) {
+              if (!(await isValidGeminiFileUri(doc.fileUri))) {
+                res.status(400).json({ error: `Đường dẫn tệp AI của "${doc.fileName}" không hợp lệ.` });
+                return;
+              }
+              binaryFiles.push({
+                fileName: doc.fileName,
+                mimeType: resolvedMime,
+                fileUri: doc.fileUri,
+              });
+              referenceNames.push(doc.fileName);
+            } else if (doc.contentBase64) {
               binaryFiles.push({
                 fileName: doc.fileName,
                 mimeType: resolvedMime,
@@ -717,7 +881,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
 
     const extractedTexts: string[] = [];
-    const binaryFiles: Array<{ fileName: string; mimeType: string; dataBase64: string }> = [];
+    const binaryFiles: Array<{
+      fileName: string;
+      mimeType: string;
+      dataBase64?: string;
+      fileUri?: string;
+    }> = [];
     const referenceNames: string[] = [];
 
     if (referenceText?.trim()) {
@@ -764,11 +933,24 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
             }
           }
         } else if (mime === 'application/pdf' || lower.endsWith('.pdf') || mime.startsWith('image/')) {
-          if (doc.contentBase64) {
-            const resolvedMime =
-              mime === 'application/pdf' || lower.endsWith('.pdf')
-                ? 'application/pdf'
-                : mime || 'image/png';
+          const resolvedMime =
+            mime === 'application/pdf' || lower.endsWith('.pdf')
+              ? 'application/pdf'
+              : mime || 'image/png';
+          if (doc.fileUri) {
+            if (!(await isValidGeminiFileUri(doc.fileUri))) {
+              return {
+                errorStatus: 400,
+                error: `Đường dẫn tệp AI của "${doc.fileName}" không hợp lệ.`,
+              };
+            }
+            binaryFiles.push({
+              fileName: doc.fileName,
+              mimeType: resolvedMime,
+              fileUri: doc.fileUri,
+            });
+            referenceNames.push(doc.fileName);
+          } else if (doc.contentBase64) {
             binaryFiles.push({
               fileName: doc.fileName,
               mimeType: resolvedMime,
