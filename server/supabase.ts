@@ -1126,6 +1126,23 @@ export async function pullDbFromSupabase(
   }
 }
 
+export async function flushAutoSyncNow(dbSnapshot: DatabaseSchema): Promise<void> {
+  if (!getServerSupabaseClient()) return;
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  pendingSyncDb = null;
+  try {
+    await pushDbToSupabase(dbSnapshot, 'auto');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!isMissingTableError(msg)) {
+      console.warn('Supabase immediate sync warning:', msg);
+    }
+  }
+}
+
 export function scheduleAutoSyncToSupabase(dbSnapshot: DatabaseSchema): void {
   if (!getServerSupabaseClient()) return;
   pendingSyncDb = JSON.parse(JSON.stringify(dbSnapshot)) as DatabaseSchema;

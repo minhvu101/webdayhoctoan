@@ -5,7 +5,23 @@ import type { Request, Response, NextFunction } from 'express';
 import { getDb, sanitizeUser } from './db.ts';
 import type { User } from '../src/types.ts';
 
-const SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  if (process.env.VERCEL) {
+    const seed = (
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.GEMINI_API_KEY ||
+      ''
+    ).trim();
+    if (seed) {
+      return crypto.createHmac('sha256', seed).update('bl_math_session_v1').digest('hex');
+    }
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SECRET = resolveSessionSecret();
 export const COOKIE_NAME = 'bl_math_token';
 
 const FIREBASE_CERTS_URL =
@@ -235,12 +251,11 @@ export interface AuthedRequest extends Request {
   user?: User;
 }
 
-export function attachUser(req: AuthedRequest, _res: Response, next: NextFunction): void {
+export function extractSessionUserId(req: Request): string | null {
   const authHeader = req.headers.authorization;
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
   const cookieToken = req.cookies?.[COOKIE_NAME] as string | undefined;
 
-  // For state-changing requests authenticated solely via cookies, require custom header or matching Origin
   let token = bearer;
   if (!token && cookieToken) {
     const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
@@ -255,14 +270,18 @@ export function attachUser(req: AuthedRequest, _res: Response, next: NextFunctio
     }
   }
 
-  if (token) {
-    const payload = verifyToken(token);
-    if (payload) {
-      const db = getDb();
-      const found = db.users.find((u) => u.id === payload.userId);
-      if (found) {
-        req.user = sanitizeUser(found);
-      }
+  if (!token) return null;
+  const payload = verifyToken(token);
+  return payload?.userId ?? null;
+}
+
+export function attachUser(req: AuthedRequest, _res: Response, next: NextFunction): void {
+  const userId = extractSessionUserId(req);
+  if (userId) {
+    const db = getDb();
+    const found = db.users.find((u) => u.id === userId);
+    if (found) {
+      req.user = sanitizeUser(found);
     }
   }
   next();

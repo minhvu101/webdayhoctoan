@@ -13,6 +13,7 @@ import {
 } from './server/db.ts';
 import {
   checkSupabaseStatus,
+  flushAutoSyncNow,
   hydrateDbFromSupabaseOnBoot,
   pullDbFromSupabase,
   pushDbToSupabase,
@@ -24,6 +25,7 @@ import {
   checkAuthRateLimit,
   clearAuthFailures,
   COOKIE_NAME,
+  extractSessionUserId,
   hashPassword,
   recordAuthFailure,
   requireAuth,
@@ -177,13 +179,53 @@ async function extractTextFromUpload(fileName: string, contentBase64?: string, r
   return buffer.toString('utf-8');
 }
 
-async function startServer() {
+const IS_VERCEL = process.env.VERCEL === '1';
+let vercelHydrationPromise: Promise<void> | null = null;
+let vercelLastHydratedAt = 0;
+
+async function ensureVercelSupabaseHydrated(force = false): Promise<void> {
+  if (!IS_VERCEL) return;
+  const now = Date.now();
+  if (!force && vercelLastHydratedAt > 0 && now - vercelLastHydratedAt < 20_000) {
+    return;
+  }
+  if (!vercelHydrationPromise || force) {
+    vercelHydrationPromise = hydrateDbFromSupabaseOnBoot(getDb, saveDbLocalOnly)
+      .then(() => {
+        vercelLastHydratedAt = Date.now();
+      })
+      .catch(() => {})
+      .finally(() => {
+        vercelHydrationPromise = null;
+      });
+  }
+  await vercelHydrationPromise;
+}
+
+export function createApiApp(options: { includeFrontend?: boolean } = {}): express.Express {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '50mb' }));
   app.use(cookieParser());
+  if (IS_VERCEL) {
+    app.use('/api', async (req, _res, next) => {
+      if (req.path === '/health') {
+        next();
+        return;
+      }
+      try {
+        await ensureVercelSupabaseHydrated(false);
+        const sessionUid = extractSessionUserId(req);
+        if (sessionUid && !getDb().users.some((u) => u.id === sessionUid)) {
+          await ensureVercelSupabaseHydrated(true);
+        }
+      } catch {
+        // Proceed with local cache if Supabase is temporarily unreachable
+      }
+      next();
+    });
+  }
   app.use(attachUser);
 
   // ==========================================
@@ -279,6 +321,9 @@ async function startServer() {
         }
       }
       saveDb(db);
+      if (IS_VERCEL) {
+        await flushAutoSyncNow(db);
+      }
 
       const token = signToken(existing.id);
       res.setHeader(
@@ -299,7 +344,7 @@ async function startServer() {
   const normalizeLoginKey = (val: string): string =>
     val.trim().replace(/\s+/g, ' ').toLocaleLowerCase('vi-VN');
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const clientIp = req.ip || 'unknown';
     const rateKey = `register:${clientIp}`;
     const rate = checkAuthRateLimit(rateKey);
@@ -308,6 +353,9 @@ async function startServer() {
         error: `Bạn thao tác quá nhiều lần. Vui lòng thử lại sau ${Math.ceil((rate.retryAfterSec || 60) / 60)} phút.`,
       });
       return;
+    }
+    if (IS_VERCEL) {
+      await ensureVercelSupabaseHydrated(true);
     }
 
     const { name, email, username, password, role, className } = (req.body || {}) as {
@@ -399,6 +447,9 @@ async function startServer() {
 
     db.users.push(newUser);
     saveDb(db);
+    if (IS_VERCEL) {
+      await flushAutoSyncNow(db);
+    }
     clearAuthFailures(rateKey);
 
     const token = signToken(newUser.id);
@@ -409,7 +460,7 @@ async function startServer() {
     res.status(201).json({ user: sanitizeUser(newUser), token });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { identifier, username, email, password } = (req.body || {}) as {
       identifier?: unknown;
       username?: unknown;
@@ -445,13 +496,19 @@ async function startServer() {
       return;
     }
 
-    const db = getDb();
-    const found = db.users.find(
-      (u) =>
-        u.email.trim().toLowerCase() === loginKey ||
-        (u.username && normalizeLoginKey(u.username) === loginKey) ||
-        normalizeLoginKey(u.name) === loginKey
-    );
+    const findMatchingUser = () =>
+      getDb().users.find(
+        (u) =>
+          u.email.trim().toLowerCase() === loginKey ||
+          (u.username && normalizeLoginKey(u.username) === loginKey) ||
+          normalizeLoginKey(u.name) === loginKey
+      );
+
+    let found = findMatchingUser();
+    if (!found && IS_VERCEL) {
+      await ensureVercelSupabaseHydrated(true);
+      found = findMatchingUser();
+    }
 
     if (!found || !found.passwordHash || !verifyPassword(cleanPassword, found.passwordHash)) {
       recordAuthFailure(rateKey);
@@ -3418,62 +3475,57 @@ async function startServer() {
     res.status(404).json({ error: 'Không tìm thấy đường dẫn API yêu cầu.' });
   });
 
-  const server = http.createServer(app);
-  server.requestTimeout = 300000;
-  server.keepAliveTimeout = 65000;
-  server.headersTimeout = 310000;
-
-  // Vite middleware in development (lazy-loaded so port 3000 opens immediately without cold-start timeout,
-  // and HMR attaches to the main HTTP server instead of port 24678 to avoid restart port conflicts),
-  // static dist/ serve in production (zero Vite overhead in deployed build)
-  if (process.env.NODE_ENV !== 'production') {
-    let viteMiddleware: express.RequestHandler | null = null;
-    const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
-      const vite = await createViteServer({
-        server: {
-          middlewareMode: true,
-          ws: false,
-        },
-        appType: 'spa',
+  // Vite middleware in development or static dist/ serve in standalone production (not on Vercel CDN)
+  if (options.includeFrontend) {
+    if (process.env.NODE_ENV !== 'production') {
+      let viteMiddleware: express.RequestHandler | null = null;
+      const viteReady = import('vite').then(async ({ createServer: createViteServer }) => {
+        const vite = await createViteServer({
+          server: {
+            middlewareMode: true,
+            ws: false,
+          },
+          appType: 'spa',
+        });
+        viteMiddleware = vite.middlewares;
       });
-      viteMiddleware = vite.middlewares;
-    });
-    viteReady.catch((err) => {
-      console.error('Vite dev middleware failed to initialize:', err);
-    });
-    app.use((req, res, next) => {
-      if (viteMiddleware) {
-        viteMiddleware(req, res, next);
-        return;
-      }
-      viteReady
-        .then(() => {
-          if (viteMiddleware) {
-            viteMiddleware(req, res, next);
-          } else {
-            next();
-          }
+      viteReady.catch((err) => {
+        console.error('Vite dev middleware failed to initialize:', err);
+      });
+      app.use((req, res, next) => {
+        if (viteMiddleware) {
+          viteMiddleware(req, res, next);
+          return;
+        }
+        viteReady
+          .then(() => {
+            if (viteMiddleware) {
+              viteMiddleware(req, res, next);
+            } else {
+              next();
+            }
+          })
+          .catch(next);
+      });
+    } else {
+      const distPath = path.resolve(process.cwd(), 'dist');
+      app.use(
+        express.static(distPath, {
+          etag: true,
+          setHeaders: (res, filePath) => {
+            if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+            } else if (filePath.endsWith('.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
         })
-        .catch(next);
-    });
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(
-      express.static(distPath, {
-        etag: true,
-        setHeaders: (res, filePath) => {
-          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
-          } else if (filePath.endsWith('.html')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
-        },
-      })
-    );
-    app.get('*', (_req, res) => {
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+      );
+      app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
   }
 
   // Global Express error handler so malformed requests never crash the server
@@ -3494,8 +3546,23 @@ async function startServer() {
   );
 
   registerDbSaveListener((dbSnapshot) => {
-    scheduleAutoSyncToSupabase(dbSnapshot);
+    if (IS_VERCEL) {
+      void flushAutoSyncNow(dbSnapshot);
+    } else {
+      scheduleAutoSyncToSupabase(dbSnapshot);
+    }
   });
+
+  return app;
+}
+
+async function startServer() {
+  const PORT = Number(process.env.PORT) || 3000;
+  const app = createApiApp({ includeFrontend: true });
+  const server = http.createServer(app);
+  server.requestTimeout = 300000;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 310000;
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
@@ -3507,4 +3574,6 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled Promise Rejection:', reason);
 });
 
-startServer();
+if (!IS_VERCEL) {
+  void startServer();
+}
