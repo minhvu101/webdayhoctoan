@@ -20,7 +20,7 @@ export const DEFAULT_AI_PERSONA: AIPersonaConfig = {
     'Chuyên gia kiểm định tính chính xác của công thức, định lý, chứng minh, bài toán, hình vẽ và đáp án toán học.',
   ],
   customStandards:
-    'Luôn viết mọi ký hiệu, biến số, biểu thức và công thức Toán học bằng LaTeX chuẩn đặt trong $...$ (inline) hoặc $$...$$ (display) để tương thích tuyệt đối với MathType/OMML khi xuất Word (.docx) và hiển thị sắc nét trên web/slide. Luôn tự kiểm định chéo tính chính xác của công thức, định lý, chứng minh, hình vẽ, mô phỏng GeoGebra/Desmos/HTML5 và đáp án toán học trước khi kết luận. Trình bày tiếng Việt chuẩn mực sư phạm.',
+    'Luôn viết mọi ký hiệu, biến số, số mũ ($ax^2$, $2^{x+1}$), chỉ số dưới ($h_{\\max}$, $x_1$), biểu thức và công thức Toán học bằng LaTeX chuẩn đặt trong $...$ (inline) hoặc $$...$$ (display). Mọi phân số BẮT BUỘC viết bằng \\dfrac{tử}{mẫu} (tuyệt đối không viết gạch chéo a/b, -b/2a, -Δ/4a) để hiển thị xếp tầng sắc nét trên web, HTML5, PowerPoint và tương thích tuyệt đối với MathType/OMML khi xuất Word (.docx). Luôn tự kiểm định chéo tính chính xác của công thức, định lý, chứng minh, hình vẽ, mô phỏng GeoGebra/Desmos/HTML5 và đáp án toán học trước khi kết luận. Trình bày tiếng Việt chuẩn mực sư phạm.',
   updatedAt: new Date().toISOString(),
 };
 

@@ -62,4 +62,10 @@
 }
 .katex {
   font-size: 1.04em;
+  line-height: 1.35;
 }
+.katex .mfrac .frac-line {
+  border-bottom-color: currentColor !important;
+  border-bottom-width: 0.06em !important;
+}
+

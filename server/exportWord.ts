@@ -16,6 +16,7 @@ import {
 import { latexToMath, Math as DocxMath, MathRun } from 'docx/math';
 import type { Exam, LessonPlanData, Question } from '../src/types.ts';
 import { renderSlideVisualSvg } from '../src/lib/mathDiagramSvg.ts';
+import { normalizeMathText, normalizeTexExpression } from '../src/lib/mathFormat.ts';
 import { latexToReadableMath } from './latexToUnicode.ts';
 
 // Valid 1x1 white PNG fallback required by docx SvgMediaOptions when SVG is embedded directly server-side
@@ -88,7 +89,7 @@ export function buildQuestionDiagramParagraphs(q: Question): Paragraph[] {
 }
 
 function normalizeLatexForDocx(raw: string): string {
-  return raw
+  return normalizeTexExpression(raw)
     .replace(/\\dfrac/g, '\\frac')
     .replace(/\\tfrac/g, '\\frac')
     .replace(/\\,/g, ' ')
@@ -124,9 +125,10 @@ function createMathComponent(latex: string): DocxMath {
  * into Word TextRun and native Word OMML DocxMath elements.
  */
 export function textWithMathRuns(
-  input: string,
+  rawInput: string,
   options?: { bold?: boolean; italics?: boolean; size?: number; color?: string }
 ): ParagraphChild[] {
+  const input = normalizeMathText(String(rawInput ?? ''));
   const result: ParagraphChild[] = [];
   const regex = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g;
   let lastIndex = 0;

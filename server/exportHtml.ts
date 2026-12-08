@@ -6,6 +6,11 @@ import type {
   SlideVisualStyle,
   SlideVisualTheme,
 } from '../src/types.ts';
+import {
+  normalizeRichMathString,
+  normalizeTexExpression,
+  safeMathTruncate,
+} from '../src/lib/mathFormat.ts';
 
 function escapeHtml(str: string): string {
   return String(str ?? '')
@@ -73,7 +78,7 @@ function sanitizeVisualSpec(spec?: SlideVisualSpec): SlideVisualSpec | undefined
   if (!validKinds.has(spec.kind)) return undefined;
   return {
     kind: spec.kind,
-    caption: String(spec.caption || '').slice(0, 180),
+    caption: safeMathSlice(normalizeRichMathString(String(spec.caption || '')), 180),
     ...(Array.isArray(spec.xRange) && spec.xRange.length === 2
       ? { xRange: [Number(spec.xRange[0]) || -4, Number(spec.xRange[1]) || 4] as [number, number] }
       : {}),
@@ -128,28 +133,28 @@ function sanitizeVisualSpec(spec?: SlideVisualSpec): SlideVisualSpec | undefined
       ? { signs: spec.signs.slice(0, 9).map((s) => String(s || '').slice(0, 12)) }
       : {}),
     ...(Array.isArray(spec.steps)
-      ? { steps: spec.steps.slice(0, 6).map((s) => String(s || '').slice(0, 120)) }
+      ? { steps: spec.steps.slice(0, 6).map((s) => safeMathSlice(normalizeRichMathString(String(s || '')), 140)) }
       : {}),
   };
 }
 
 function safeMathSlice(raw: unknown, maxLen: number): string {
   const s = String(raw ?? '').trim();
+  if (!s) return '';
   if (s.length <= maxLen) return s;
-  const spans: Array<[number, number]> = [];
-  const re = /\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(s)) !== null) {
-    spans.push([m.index, m.index + m[0].length]);
-  }
-  let cut = maxLen;
-  for (const [start, end] of spans) {
-    if (cut > start && cut < end) {
-      cut = end <= maxLen + 28 ? end : start;
-      break;
-    }
-  }
-  return s.slice(0, cut).trim();
+  return safeMathTruncate(s, maxLen);
+}
+
+function normMixed(raw: unknown, maxLen: number): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  return safeMathSlice(normalizeRichMathString(s), maxLen);
+}
+
+function normFormula(raw: unknown, maxLen: number): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  return safeMathSlice(normalizeTexExpression(s), maxLen);
 }
 
 function sanitizeDeckForHtml(deck: SlideDeckData, teacherName?: string) {
@@ -163,9 +168,9 @@ function sanitizeDeckForHtml(deck: SlideDeckData, teacherName?: string) {
       s.visualStyle && VALID_STYLES.has(s.visualStyle) ? s.visualStyle : undefined;
     const highlightCards: SlideHighlightCard[] = Array.isArray(s.highlightCards)
       ? s.highlightCards.slice(0, 4).map((c) => ({
-          ...(c?.tag ? { tag: safeMathSlice(c.tag, 48) } : {}),
-          heading: safeMathSlice(c?.heading || '', 140),
-          body: safeMathSlice(c?.body || '', 360),
+          ...(c?.tag ? { tag: normMixed(c.tag, 56) } : {}),
+          heading: normMixed(c?.heading || '', 160),
+          body: normMixed(c?.body || '', 420),
         }))
       : [];
     const imageDataUrl = sanitizeImageDataUrl(s.imageDataUrl);
@@ -173,40 +178,40 @@ function sanitizeDeckForHtml(deck: SlideDeckData, teacherName?: string) {
 
     return {
       slideNumber: idx + 1,
-      title: safeMathSlice(s.title || `Slide ${idx + 1}`, 220),
+      title: normMixed(s.title || `Slide ${idx + 1}`, 260),
       layout,
       visualStyle,
       bulletPoints: Array.isArray(s.bulletPoints)
-        ? s.bulletPoints.slice(0, 8).map((b) => safeMathSlice(b || '', 480))
+        ? s.bulletPoints.slice(0, 8).map((b) => normMixed(b || '', 540))
         : [],
       highlightCards,
-      callout: s.callout ? safeMathSlice(s.callout, 300) : undefined,
-      mathFormula: s.mathFormula ? safeMathSlice(s.mathFormula, 360) : undefined,
+      callout: s.callout ? normMixed(s.callout, 360) : undefined,
+      mathFormula: s.mathFormula ? normFormula(s.mathFormula, 420) : undefined,
       imageDataUrl,
-      imageCaption: s.imageCaption ? safeMathSlice(s.imageCaption, 180) : undefined,
+      imageCaption: s.imageCaption ? normMixed(s.imageCaption, 220) : undefined,
       visualSpec,
       interactiveQuestion:
         s.interactiveQuestion &&
         s.interactiveQuestion.question &&
         Array.isArray(s.interactiveQuestion.options)
           ? {
-              question: safeMathSlice(s.interactiveQuestion.question, 750),
-              options: s.interactiveQuestion.options.slice(0, 4).map((o) => safeMathSlice(o || '', 320)),
+              question: normMixed(s.interactiveQuestion.question, 850),
+              options: s.interactiveQuestion.options.slice(0, 4).map((o) => normMixed(o || '', 380)),
               correctIndex: Math.min(Math.max(Number(s.interactiveQuestion.correctIndex || 0), 0), 3),
-              explanation: safeMathSlice(s.interactiveQuestion.explanation || '', 850),
+              explanation: normMixed(s.interactiveQuestion.explanation || '', 950),
             }
           : undefined,
-      speakerNotes: safeMathSlice(s.speakerNotes || '', 850),
+      speakerNotes: normMixed(s.speakerNotes || '', 900),
     };
   });
 
   return {
-    topic: safeMathSlice(deck.topic || 'Bài giảng Toán THPT', 220),
+    topic: normMixed(deck.topic || 'Bài giảng Toán THPT', 260),
     grade: String(deck.grade || '12').slice(0, 12),
-    subtitle: safeMathSlice(deck.subtitle || `Bài giảng Toán ${deck.grade || '12'} — THPT Bình Long`, 280),
+    subtitle: normMixed(deck.subtitle || `Bài giảng Toán ${deck.grade || '12'} — THPT Bình Long`, 320),
     theme: safeTheme,
     teacherName: String(teacherName || 'Giáo viên Toán THPT Bình Long').slice(0, 120),
-    optimizationSummary: deck.optimizationSummary ? safeMathSlice(deck.optimizationSummary, 520) : undefined,
+    optimizationSummary: deck.optimizationSummary ? normMixed(deck.optimizationSummary, 560) : undefined,
     slides,
   };
 }
@@ -639,6 +644,8 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     overflow-x: auto;
   }
   .formula-box .katex { color: var(--formula-text); font-size: 1.18em; }
+  .katex { line-height: 1.35; }
+  .katex .mfrac .frac-line { border-bottom-color: currentColor !important; border-bottom-width: 0.06em !important; }
 
   /* Bullet list */
   .bullet-list {
@@ -1391,6 +1398,216 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       .replace(/'/g, '&#39;');
   }
 
+  function findMatchingOpen(str, closeIdx, openCh, closeCh) {
+    let depth = 0;
+    for (let i = closeIdx; i >= 0; i--) {
+      const ch = str[i];
+      if (ch === closeCh && (i === 0 || str[i - 1] !== '\\\\')) depth++;
+      else if (ch === openCh && (i === 0 || str[i - 1] !== '\\\\')) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function findMatchingClose(str, openIdx, openCh, closeCh) {
+    let depth = 0;
+    for (let i = openIdx; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '\\\\') { i++; continue; }
+      if (ch === openCh) depth++;
+      else if (ch === closeCh) {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function convertParenScripts(input) {
+    let out = '';
+    let i = 0;
+    while (i < input.length) {
+      const ch = input[i];
+      if ((ch === '^' || ch === '_') && input[i + 1] === '(') {
+        const closeIdx = findMatchingClose(input, i + 1, '(', ')');
+        if (closeIdx > i + 1) {
+          out += ch + '{' + convertParenScripts(input.slice(i + 2, closeIdx)) + '}';
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  function stripOuterParens(expr) {
+    const s = expr.trim();
+    if (s.length >= 2 && s.startsWith('(') && s.endsWith(')')) {
+      if (findMatchingClose(s, 0, '(', ')') === s.length - 1) return s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
+  function convertSlashFractions(raw) {
+    let s = raw;
+    for (let pass = 0; pass < 16; pass++) {
+      let slashIdx = -1;
+      let inBrace = 0;
+      let inScript = 0;
+      const scriptStack = [];
+      let i = 0;
+      while (i < s.length) {
+        if (s[i] === '\\\\') {
+          const skip = s.slice(i).match(/^\\\\(?:text|textbf|textit|operatorname|url|href)\\s*\\{/);
+          if (skip) {
+            const ob = i + skip[0].length - 1;
+            const cb = findMatchingClose(s, ob, '{', '}');
+            if (cb > ob) { i = cb + 1; continue; }
+          }
+          i += 2;
+          continue;
+        }
+        if (s[i] === '{') {
+          inBrace++;
+          if (i > 0 && (s[i - 1] === '^' || s[i - 1] === '_')) { inScript++; scriptStack.push(inBrace); }
+        } else if (s[i] === '}') {
+          if (scriptStack.length > 0 && scriptStack[scriptStack.length - 1] === inBrace) {
+            scriptStack.pop();
+            inScript = Math.max(0, inScript - 1);
+          }
+          inBrace = Math.max(0, inBrace - 1);
+        } else if (s[i] === '/' && (i === 0 || s[i - 1] !== '\\\\')) {
+          slashIdx = i;
+          break;
+        }
+        i++;
+      }
+      if (slashIdx === -1) break;
+
+      let leftPos = slashIdx - 1;
+      while (leftPos >= 0 && s[leftPos] === ' ') leftPos--;
+      let cur = leftPos;
+      let consumedNum = false;
+      while (cur >= 0) {
+        const ch = s[cur];
+        if (ch === ' ') {
+          let p = cur - 1;
+          while (p >= 0 && s[p] === ' ') p--;
+          if (p < 0 || '+-=<>.,;:([{|'.includes(s[p])) break;
+          if (/\\\\(?:leq?|geq?|neq?|approx|equiv|pm|mp|times|cdot|Rightarrow|Leftrightarrow|rightarrow|leftarrow|to|in|notin|quad|qquad)$/.test(s.slice(Math.max(0, p - 18), p + 1))) break;
+          cur = p;
+          continue;
+        }
+        if ('+-=<>.,;:|'.includes(ch) || ch === '(' || ch === '[' || ch === '{') break;
+        if (ch === ')' || ch === ']' || ch === '}') {
+          const openCh = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+          const openIdx = findMatchingOpen(s, cur, openCh, ch);
+          if (openIdx === -1) break;
+          cur = (openIdx >= 5 && s.slice(openIdx - 5, openIdx) === '\\\\left') ? openIdx - 6 : openIdx - 1;
+          while (cur >= 0 && s[cur] === "'") cur--;
+          while (cur >= 0 && /[a-zA-Z0-9]/.test(s[cur])) cur--;
+          if (cur >= 0 && s[cur] === '\\\\') {
+            const cmdName = s.slice(cur + 1, openIdx).replace(/[^a-zA-Z]/g, '');
+            if (['left', 'right', 'cdot', 'times', 'pm', 'mp', 'to', 'in'].includes(cmdName)) { cur = openIdx - 1; break; }
+            cur--;
+          }
+          consumedNum = true;
+          if (cur >= 0 && (s[cur] === '^' || s[cur] === '_')) { cur--; continue; }
+          continue;
+        }
+        if (ch === '^' || ch === '_' || ch === "'") { cur--; consumedNum = true; continue; }
+        if (/[a-zA-Z0-9.]/.test(ch)) {
+          const endTok = cur + 1;
+          while (cur >= 0 && /[a-zA-Z0-9.]/.test(s[cur])) cur--;
+          if (cur >= 0 && s[cur] === '\\\\') {
+            const cmd = s.slice(cur + 1, endTok);
+            if (['le', 'leq', 'ge', 'geq', 'ne', 'neq', 'approx', 'equiv', 'pm', 'mp', 'times', 'cdot', 'Rightarrow', 'Leftrightarrow', 'rightarrow', 'leftarrow', 'to', 'in', 'notin', 'forall', 'exists', 'quad', 'qquad', 'left', 'right'].includes(cmd)) {
+              cur = endTok - 1;
+              break;
+            }
+            cur--;
+          }
+          consumedNum = true;
+          continue;
+        }
+        break;
+      }
+      if (!consumedNum) break;
+      let numStart = cur + 1;
+      while (numStart < slashIdx && s[numStart] === ' ') numStart++;
+
+      let rightPos = slashIdx + 1;
+      while (rightPos < s.length && s[rightPos] === ' ') rightPos++;
+      if (rightPos >= s.length) break;
+      let dCur = rightPos;
+      if (s[dCur] === '-') { dCur++; while (dCur < s.length && s[dCur] === ' ') dCur++; }
+      let consumedDen = false;
+      while (dCur < s.length) {
+        const ch = s[dCur];
+        if (ch === ' ') {
+          let np = dCur + 1;
+          while (np < s.length && s[np] === ' ') np++;
+          if (np >= s.length || '+-=<>.,;:)]}/|'.includes(s[np])) break;
+          const ahead = s.slice(np);
+          if (/^\\\\(?:leq?|geq?|neq?|approx|equiv|pm|mp|times|cdot|Rightarrow|Leftrightarrow|rightarrow|leftarrow|to|in|notin|quad|qquad|right)\\b/.test(ahead)) break;
+          const soFar = s.slice(rightPos, dCur).trim();
+          const endsTrig = /\\\\(?:sin|cos|tan|cot|ln|log|arcsin|arccos|arctan)$/.test(soFar);
+          const startsCmd = /^\\\\(?:sqrt|pi|Delta|alpha|beta|gamma|theta|varphi|phi|omega|infty)/.test(ahead);
+          if (!endsTrig && !startsCmd) break;
+          dCur = np;
+          continue;
+        }
+        if ('+-=<>.,;:|/'.includes(ch) || ch === ')' || ch === ']' || ch === '}') break;
+        if (ch === '(' || ch === '[' || ch === '{') {
+          const closeCh = ch === '(' ? ')' : ch === '[' ? ']' : '}';
+          const closeIdx = findMatchingClose(s, dCur, ch, closeCh);
+          if (closeIdx === -1) break;
+          dCur = closeIdx + 1;
+          consumedDen = true;
+          while (dCur < s.length && (s[dCur] === '^' || s[dCur] === '_' || s[dCur] === "'")) {
+            dCur++;
+            if (dCur < s.length && s[dCur] === '{') {
+              const c2 = findMatchingClose(s, dCur, '{', '}');
+              if (c2 !== -1) dCur = c2 + 1;
+            } else if (dCur < s.length && /[a-zA-Z0-9]/.test(s[dCur])) {
+              dCur++;
+            }
+          }
+          continue;
+        }
+        if (ch === '\\\\') {
+          const ahead = s.slice(dCur);
+          if (/^\\\\(?:leq?|geq?|neq?|approx|equiv|pm|mp|times|cdot|Rightarrow|Leftrightarrow|rightarrow|leftarrow|to|in|notin|quad|qquad|right)\\b/.test(ahead)) break;
+          const cm = ahead.match(/^\\\\[a-zA-Z]+/);
+          if (!cm) break;
+          dCur += cm[0].length;
+          consumedDen = true;
+          continue;
+        }
+        if (ch === '^' || ch === '_' || ch === "'") { dCur++; continue; }
+        if (/[a-zA-Z0-9.]/.test(ch)) { dCur++; consumedDen = true; continue; }
+        break;
+      }
+      if (!consumedDen || numStart >= slashIdx) break;
+      let denEnd = dCur;
+      while (denEnd > slashIdx && s[denEnd - 1] === ' ') denEnd--;
+      let afterDen = denEnd;
+      while (afterDen < s.length && s[afterDen] === ' ') afterDen++;
+      if (s[afterDen] === '/') break;
+      const rawNum = s.slice(numStart, slashIdx).trim();
+      const rawDen = s.slice(rightPos, denEnd).trim();
+      if (!rawNum || !rawDen) break;
+      const fracCmd = inScript > 0 ? '\\\\frac' : '\\\\dfrac';
+      s = s.slice(0, numStart) + fracCmd + '{' + stripOuterParens(rawNum) + '}{' + stripOuterParens(rawDen) + '}' + s.slice(denEnd);
+    }
+    s = s.replace(/(\\\\left\\s*)?\\(([^()]*\\\\dfrac\\{[^()]+\\}\\{[^()]+\\}[^()]*)\\)/g, (m, left, inner) => left ? m : '\\\\left(' + inner + '\\\\right)');
+    return s;
+  }
+
   function normalizeTexExpr(rawTex) {
     let s = String(rawTex == null ? '' : rawTex).trim();
     if (!s) return '';
@@ -1403,13 +1620,14 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     }
     s = s.replace(/^\\$+|\\$+$/g, '').trim();
     if (!s) return '';
-    // Fix double-escaped LaTeX commands from JSON over-escaping
-    s = s.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|pm|times|cdot|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|lambda|sigma|in|notin|subset|cup|cap|forall|exists|Rightarrow|Leftrightarrow|rightarrow|to|perp|parallel|angle|sin|cos|tan|cot|tg|cotg|ln|log|lim|int|sum|vec|overline|widehat|mathbb|text|left|right)\\b/g, '\\\\$1');
-    // Map Vietnamese textbook macros
+    s = s.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|pm|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|in|notin|subset|subseteq|cup|cap|emptyset|forall|exists|Rightarrow|Leftrightarrow|rightarrow|to|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|ln|log|lim|int|sum|vec|overline|widehat|mathbb|text|operatorname|left|right|max|min)\\b/g, '\\\\$1');
     s = s
       .replace(/\\\\cotg\\b/g, '\\\\cot')
       .replace(/\\\\tg\\b/g, '\\\\tan')
       .replace(/\\\\arctg\\b/g, '\\\\arctan')
+      .replace(/\\\\arccotg\\b/g, '\\\\operatorname{arccot}')
+      .replace(/\\\\arccot\\b/g, '\\\\operatorname{arccot}')
+      .replace(/\\\\cosec\\b/g, '\\\\csc')
       .replace(/\\\\R(?![a-zA-Z])/g, '\\\\mathbb{R}')
       .replace(/\\\\N(?![a-zA-Z])/g, '\\\\mathbb{N}')
       .replace(/\\\\Z(?![a-zA-Z])/g, '\\\\mathbb{Z}')
@@ -1419,14 +1637,54 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       .replace(/≤/g, '\\\\le ')
       .replace(/≥/g, '\\\\ge ')
       .replace(/±/g, '\\\\pm ')
+      .replace(/×/g, '\\\\times ')
+      .replace(/·/g, '\\\\cdot ')
+      .replace(/÷/g, '\\\\div ')
       .replace(/∞/g, '\\\\infty ')
       .replace(/π/g, '\\\\pi ')
-      .replace(/ℝ/g, '\\\\mathbb{R}');
-    // Fix fused/unslashed trig & log names like tanx, sinx, cos2x, lnx
+      .replace(/Δ/g, '\\\\Delta ')
+      .replace(/δ/g, '\\\\delta ')
+      .replace(/α/g, '\\\\alpha ')
+      .replace(/β/g, '\\\\beta ')
+      .replace(/γ/g, '\\\\gamma ')
+      .replace(/θ/g, '\\\\theta ')
+      .replace(/φ/g, '\\\\varphi ')
+      .replace(/ω/g, '\\\\omega ')
+      .replace(/Ω/g, '\\\\Omega ')
+      .replace(/λ/g, '\\\\lambda ')
+      .replace(/∈/g, '\\\\in ')
+      .replace(/∉/g, '\\\\notin ')
+      .replace(/⊂/g, '\\\\subset ')
+      .replace(/⊆/g, '\\\\subseteq ')
+      .replace(/∪/g, '\\\\cup ')
+      .replace(/∩/g, '\\\\cap ')
+      .replace(/∅/g, '\\\\emptyset ')
+      .replace(/∀/g, '\\\\forall ')
+      .replace(/∃/g, '\\\\exists ')
+      .replace(/⇒/g, '\\\\Rightarrow ')
+      .replace(/⇔/g, '\\\\Leftrightarrow ')
+      .replace(/→/g, '\\\\to ')
+      .replace(/⊥/g, '\\\\perp ')
+      .replace(/∥/g, '\\\\parallel ')
+      .replace(/∠/g, '\\\\angle ')
+      .replace(/△/g, '\\\\triangle ')
+      .replace(/ℝ/g, '\\\\mathbb{R}')
+      .replace(/ℕ/g, '\\\\mathbb{N}')
+      .replace(/ℤ/g, '\\\\mathbb{Z}')
+      .replace(/ℚ/g, '\\\\mathbb{Q}')
+      .replace(/°/g, '^\\\\circ ')
+      .replace(/√\\s*\\(([^()]+)\\)/g, '\\\\sqrt{$1}')
+      .replace(/√\\s*(\\\\[a-zA-Z]+|[a-zA-Z0-9])/g, '\\\\sqrt{$1}')
+      .replace(/\\s{2,}/g, ' ');
+    s = convertParenScripts(s);
+    s = s
+      .replace(/\\^(-[a-zA-Z0-9]+|[a-zA-Z0-9]{2,})(?![a-zA-Z0-9}])/g, '^{$1}')
+      .replace(/_(?:\\{(max|min)\\}|(max|min)\\b)/g, (_m, a, b) => '_{\\\\' + (a || b) + '}')
+      .replace(/_([a-zA-Z0-9]{2,})(?![a-zA-Z0-9}])/g, '_{$1}');
     s = s.replace(/(^|[^\\\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)(?=(?:\\^|\\s*[a-zA-Z0-9(\\\\|]))/g, '$1\\\\$2 ');
     s = s.replace(/(^|[^\\\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)\\b/g, '$1\\\\$2');
     s = s.replace(/\\\\(sin|cos|tan|cot|ln|log)\\s+([_^])/g, '\\\\$1$2');
-    // Balance unclosed braces
+    s = convertSlashFractions(s);
     let depth = 0;
     for (let i = 0; i < s.length; i++) {
       if (s[i] === '\\\\') { i++; continue; }
@@ -1442,7 +1700,6 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       .replace(/\\r\\n/g, '\\n')
       .replace(/\\\\\\[([\\s\\S]*?)\\\\\\]/g, (_, inner) => '$$' + inner.trim() + '$$')
       .replace(/\\\\\\(([\\s\\S]*?)\\\\\\)/g, (_, inner) => '$' + inner.trim() + '$');
-    // Repair per-line unclosed single $
     text = text.split('\\n').map((line) => {
       if (line.includes('$$')) return line;
       const idx = [];
@@ -1483,17 +1740,96 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     });
   }
 
+  const PROSE_WORDS_RE = /^(?:cho|va|voi|khi|neu|thi|tim|tinh|biet|co|la|cua|tai|diem|dinh|ham|so|do|phuong|trinh|bat|he|gia|tri|parabol|duong|thang|mat|phang|vector|vecto|hinh|tam|giac|vuong|can|deu|tron|cau|non|tru|chop|lang|slide|hoi|dap|buoc|muc|tieu|chuong|bai|phan|trang|ngay|thang|nam|vi|du|luu|chinh|xac|dung|sai|hoac|hay|nhu|sau|tren|duoi|trong|ngoai|bang|lon|nho|nhat|cuc|dai|tieu|tien|dong|bien|nghich|khoang|doan|nua|tap|hop|nghiem|goc|canh|chu|dien|tich|the|ban|kinh|chieu|cao|truc|doi|xung|toa|hoanh|tung|elip|hypebol|and|the|for|with|from|into|let|find|has|have|are|is|was|were|or|of|when|where|not|true|false)$/i;
+  const VIET_DIACRITIC_RE = /[\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F\\u1E00-\\u1EFF]/;
+  const MATH_OP_SYM_RE = /[\\^_=+\\-*/<>√≠≤≥±×·÷∞πΔδαβγθφωΩλ∈∉⊂⊆∪∩∅∀∃⇒⇔→⊥∥∠△ℝℕℤℚ°0-9]/;
+
+  function isMathIdent(w) {
+    if (!w) return false;
+    if (VIET_DIACRITIC_RE.test(w)) return false;
+    if (/^(?:sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|csc|sec|ln|log|lim|max|min|exp)$/i.test(w)) return true;
+    if (PROSE_WORDS_RE.test(w)) return false;
+    if (/^[a-zA-Z]'?$/.test(w) || /^d[xyt]$/.test(w)) return true;
+    if (/^[a-zA-Z]{1,6}'?\\([^()]*$/.test(w) || /^[a-zA-Z]'?\\([^()]+\\)$/.test(w)) return true;
+    if (/^[a-zA-Z]{2,3}$/.test(w)) return true;
+    return /^(?:cm|mm|dm|km)$/.test(w);
+  }
+
+  function classifyPlainTok(rawTok) {
+    if (!rawTok) return 'prose';
+    if (/https?:\\/\\/|www\\./i.test(rawTok)) return 'prose';
+    if (/\\.(?:png|jpg|jpeg|webp|pdf|docx|pptx|html|ts|tsx|js|json)\\b/i.test(rawTok)) return 'prose';
+    if (rawTok === '/') return 'prose';
+    if (VIET_DIACRITIC_RE.test(rawTok)) return 'prose';
+    if (rawTok.endsWith(':') && !/[\\^_=]/.test(rawTok)) return 'prose';
+    const clean = rawTok.replace(/^[([]+|[.,;:!?)\\]]+$/g, '');
+    if (/^[a-z]+_[a-z]+(?:_[a-z]+)*$/i.test(clean) && !/^[a-zA-Z]_(?:max|min|[a-zA-Z0-9])$/.test(clean)) return 'prose';
+    if (PROSE_WORDS_RE.test(clean) && !/[\\^_=*/<>√≠≤≥±×·÷∞πΔ∀∃⇒⇔ℝℕℤℚ]/.test(rawTok)) return 'prose';
+    if (MATH_OP_SYM_RE.test(rawTok)) return 'op';
+    if (isMathIdent(clean) || /^[()[\\],;|]+$/.test(rawTok) || /^[a-zA-Z]{1,6}\\(/.test(rawTok)) return 'weak';
+    return 'prose';
+  }
+
+  function shouldWrapCand(core, beforeCtx, afterCtx) {
+    if (!core) return false;
+    if (/^[a-z]+_[a-z]+(?:_[a-z]+)*$/i.test(core) && !/^[a-zA-Z]_(?:max|min|[a-zA-Z0-9])$/.test(core)) return false;
+    const hasPowSub = /[a-zA-Z0-9)\\]}]\\s*\\^\\s*(?:\\([^()]+\\)|\\{[^{}]+\\}|-?[a-zA-Z0-9]+)/.test(core) ||
+      /(?:^|[^a-zA-Z0-9])[a-zA-Z]\\s*_\\s*(?:\\([^()]+\\)|\\{[^{}]+\\}|max|min|[0-9]+|[a-zA-Z])(?![a-zA-Z0-9_])/.test(core);
+    const hasUni = /[√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ]/.test(core);
+    const hasEq = /[a-zA-Z0-9)\\]}]\\s*(?:=|<=|>=|!=|<|>)\\s*[a-zA-Z0-9(\\-[{√πΔ]/.test(core) && !/^\\d+\\s*=\\s*\\d+$/.test(core);
+    const isLabel = /(?:slide|câu|trang|bài|phần|điểm|ngày|tháng|năm|lớp|tệp)\\s*$/i.test(beforeCtx);
+    const isLabelAfter = /^\\s*(?:điểm|câu|trang|bài|phần|em|học sinh)\\b/i.test(afterCtx);
+    const hasFrac = !isLabel && !isLabelAfter &&
+      /(?:^|[\\s(=+\\-,;])(?:\\([^()]+\\)|-?[a-zA-Z0-9πΔ]+)\\s*\\/\\s*(?:\\([^()]+\\)|[0-9]*[a-zA-Z0-9πΔ]+)(?=$|[\\s)=+\\-,;.!?])/.test(core) &&
+      !/[A-Z]{2,}\\/[A-Z]{2,}/.test(core) && !/[a-zA-Z]{3,}\\/[a-zA-Z]{3,}/.test(core) &&
+      !/[A-Za-z]\\/[A-Za-z]\\/[A-Za-z]/.test(core) && !/^\\d+\\s*\\/\\s*\\d+$/.test(core) &&
+      !/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}\\b/.test(core) && !/\\s\\/\\s/.test(core);
+    return hasPowSub || hasUni || hasEq || hasFrac;
+  }
+
+  function wrapUnfencedMath(seg) {
+    if (!seg || !/[\\^_=<>√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ°/]/.test(seg) || /https?:\\/\\/|www\\./i.test(seg)) return seg;
+    const parts = seg.split(/(\\s+)/);
+    const kinds = parts.map((p, idx) => idx % 2 === 1 ? 'prose' : classifyPlainTok(p));
+    const out = [];
+    let i = 0;
+    while (i < parts.length) {
+      if (i % 2 === 1 || kinds[i] === 'prose') { out.push(parts[i]); i++; continue; }
+      let end = i;
+      while (end + 2 < parts.length && kinds[end + 2] !== 'prose') end += 2;
+      const rawRun = parts.slice(i, end + 1).join('');
+      let core = rawRun, leadDelim = '', trailDelim = '';
+      let oc = 0, cc = 0;
+      for (let k = 0; k < core.length; k++) { if (core[k] === '(') oc++; else if (core[k] === ')') cc++; }
+      while (core.startsWith('(') && oc > cc) { leadDelim += '('; core = core.slice(1); oc--; }
+      while (core.endsWith(')') && cc > oc) { trailDelim = ')' + trailDelim; core = core.slice(0, -1); cc--; }
+      const lp = core.match(/^([,;:\\s]+)/);
+      if (lp) { leadDelim += lp[1]; core = core.slice(lp[1].length); }
+      const tp = core.match(/([.,;:!?]+)$/);
+      if (tp) { core = core.slice(0, -tp[1].length).trimEnd(); trailDelim = tp[1] + trailDelim; }
+      oc = (core.match(/\\(/g) || []).length;
+      cc = (core.match(/\\)/g) || []).length;
+      while (core.endsWith(')') && cc > oc) { trailDelim = ')' + trailDelim; core = core.slice(0, -1).trimEnd(); cc--; }
+      const beforeCtx = parts.slice(Math.max(0, i - 6), i).join('');
+      const afterCtx = parts.slice(end + 1, Math.min(parts.length, end + 7)).join('');
+      out.push(shouldWrapCand(core, beforeCtx, afterCtx) ? leadDelim + '$' + core + '$' + trailDelim : rawRun);
+      i = end + 1;
+    }
+    return out.join('');
+  }
+
   function offlineMathHtml(tex) {
     let s = escHtml(normalizeTexExpr(tex));
     const map = [
       [/\\\\mathbb\\{R\\}/g, 'ℝ'], [/\\\\mathbb\\{N\\}/g, 'ℕ'], [/\\\\mathbb\\{Z\\}/g, 'ℤ'], [/\\\\mathbb\\{Q\\}/g, 'ℚ'], [/\\\\mathbb\\{C\\}/g, 'ℂ'],
       [/\\\\infty(?![a-zA-Z])/g, '∞'], [/\\\\pi(?![a-zA-Z])/g, 'π'], [/\\\\alpha(?![a-zA-Z])/g, 'α'], [/\\\\beta(?![a-zA-Z])/g, 'β'], [/\\\\gamma(?![a-zA-Z])/g, 'γ'],
       [/\\\\delta(?![a-zA-Z])/g, 'δ'], [/\\\\Delta(?![a-zA-Z])/g, 'Δ'], [/\\\\theta(?![a-zA-Z])/g, 'θ'], [/\\\\(?:varphi|phi)(?![a-zA-Z])/g, 'φ'], [/\\\\omega(?![a-zA-Z])/g, 'ω'],
-      [/\\\\lambda(?![a-zA-Z])/g, 'λ'], [/\\\\sigma(?![a-zA-Z])/g, 'σ'], [/\\\\(?:leq|le)(?![a-zA-Z])/g, '≤'], [/\\\\(?:geq|ge)(?![a-zA-Z])/g, '≥'],
-      [/\\\\(?:neq|ne)(?![a-zA-Z])/g, '≠'], [/\\\\approx(?![a-zA-Z])/g, '≈'], [/\\\\pm(?![a-zA-Z])/g, '±'], [/\\\\times(?![a-zA-Z])/g, '×'], [/\\\\cdot(?![a-zA-Z])/g, '·'],
-      [/\\\\notin(?![a-zA-Z])/g, '∉'], [/\\\\int(?![a-zA-Z])/g, '∫'], [/\\\\in(?![a-zA-Z])/g, '∈'], [/\\\\subset(?![a-zA-Z])/g, '⊂'], [/\\\\cup(?![a-zA-Z])/g, '∪'], [/\\\\cap(?![a-zA-Z])/g, '∩'],
+      [/\\\\Omega(?![a-zA-Z])/g, 'Ω'], [/\\\\lambda(?![a-zA-Z])/g, 'λ'], [/\\\\sigma(?![a-zA-Z])/g, 'σ'], [/\\\\(?:leq|le)(?![a-zA-Z])/g, '≤'], [/\\\\(?:geq|ge)(?![a-zA-Z])/g, '≥'],
+      [/\\\\(?:neq|ne)(?![a-zA-Z])/g, '≠'], [/\\\\approx(?![a-zA-Z])/g, '≈'], [/\\\\equiv(?![a-zA-Z])/g, '≡'], [/\\\\pm(?![a-zA-Z])/g, '±'], [/\\\\times(?![a-zA-Z])/g, '×'], [/\\\\cdot(?![a-zA-Z])/g, '·'], [/\\\\div(?![a-zA-Z])/g, '÷'],
+      [/\\\\notin(?![a-zA-Z])/g, '∉'], [/\\\\int(?![a-zA-Z])/g, '∫'], [/\\\\in(?![a-zA-Z])/g, '∈'], [/\\\\subseteq(?![a-zA-Z])/g, '⊆'], [/\\\\subset(?![a-zA-Z])/g, '⊂'], [/\\\\cup(?![a-zA-Z])/g, '∪'], [/\\\\cap(?![a-zA-Z])/g, '∩'], [/\\\\emptyset(?![a-zA-Z])/g, '∅'],
       [/\\\\forall(?![a-zA-Z])/g, '∀'], [/\\\\exists(?![a-zA-Z])/g, '∃'], [/\\\\Rightarrow(?![a-zA-Z])/g, '⇒'], [/\\\\Leftrightarrow(?![a-zA-Z])/g, '⇔'],
-      [/\\\\(?:rightarrow|to)(?![a-zA-Z])/g, '→'], [/\\\\perp(?![a-zA-Z])/g, '⊥'], [/\\\\parallel(?![a-zA-Z])/g, '∥'], [/\\\\angle(?![a-zA-Z])/g, '∠'],
+      [/\\\\(?:rightarrow|to)(?![a-zA-Z])/g, '→'], [/\\\\perp(?![a-zA-Z])/g, '⊥'], [/\\\\parallel(?![a-zA-Z])/g, '∥'], [/\\\\angle(?![a-zA-Z])/g, '∠'], [/\\\\triangle(?![a-zA-Z])/g, '△'],
+      [/\\\\circ(?![a-zA-Z])/g, '°'], [/\\\\max(?![a-zA-Z])/g, '<span style="font-style:normal;">max</span>'], [/\\\\min(?![a-zA-Z])/g, '<span style="font-style:normal;">min</span>'],
       [/\\\\sum(?![a-zA-Z])/g, '∑'], [/\\\\lim(?![a-zA-Z])/g, '<span style="font-style:normal;">lim</span>'],
       [/\\\\sin(?![a-zA-Z])/g, '<span style="font-style:normal;">sin</span>'], [/\\\\cos(?![a-zA-Z])/g, '<span style="font-style:normal;">cos</span>'],
       [/\\\\tan(?![a-zA-Z])/g, '<span style="font-style:normal;">tan</span>'], [/\\\\cot(?![a-zA-Z])/g, '<span style="font-style:normal;">cot</span>'],
@@ -1501,14 +1837,14 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       [/\\\\(?:left|right)(?![a-zA-Z])/g, ''], [/\\\\,/g, ' '], [/\\\\;/g, ' '],
     ];
     for (const [re, rep] of map) s = s.replace(re, rep);
+    s = s.replace(/\\^\\{([^{}]+)\\}/g, '<sup>$1</sup>').replace(/\\^([a-zA-Z0-9])/g, '<sup>$1</sup>');
+    s = s.replace(/_\\{([^{}]+)\\}/g, '<sub>$1</sub>').replace(/_([a-zA-Z0-9])/g, '<sub>$1</sub>');
     for (let pass = 0; pass < 3; pass++) {
-      s = s.replace(/\\\\(?:d|t)?frac\\{([^{}]+)\\}\\{([^{}]+)\\}/g, '<span style="display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;font-size:0.88em;margin:0 2px;"><span style="border-bottom:1px solid currentColor;padding:0 3px;">$1</span><span style="padding:0 3px;">$2</span></span>');
+      s = s.replace(/\\\\(?:d|t)?frac\\{([^{}]+)\\}\\{([^{}]+)\\}/g, '<span style="display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;font-size:0.88em;line-height:1.15;margin:0 3px;"><span style="border-bottom:1.5px solid currentColor;padding:0 4px 1px;">$1</span><span style="padding:1px 4px 0;">$2</span></span>');
     }
     s = s.replace(/\\\\sqrt\\{([^{}]+)\\}/g, '√($1)');
     s = s.replace(/\\\\(?:vec|overline)\\{([^{}]+)\\}/g, '<span style="text-decoration:overline;">$1</span>');
-    s = s.replace(/\\\\text\\{([^{}]+)\\}/g, '<span style="font-style:normal;">$1</span>');
-    s = s.replace(/\\^\\{([^{}]+)\\}/g, '<sup>$1</sup>').replace(/\\^([a-zA-Z0-9])/g, '<sup>$1</sup>');
-    s = s.replace(/_\\{([^{}]+)\\}/g, '<sub>$1</sub>').replace(/_([a-zA-Z0-9])/g, '<sub>$1</sub>');
+    s = s.replace(/\\\\(?:text|operatorname)\\{([^{}]+)\\}/g, '<span style="font-style:normal;">$1</span>');
     s = s.replace(/[{}]/g, '');
     return '<span style="font-style:italic;font-family:Georgia,serif;">' + s + '</span>';
   }
@@ -1536,7 +1872,8 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       if ((seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) || (seg.startsWith('$') && seg.endsWith('$') && seg.length > 2)) {
         return seg;
       }
-      return wrapBareLatex(seg);
+      const afterBare = wrapBareLatex(seg);
+      return afterBare.split(/(\\$[^$\\n]+?\\$)/g).map((sub) => (sub.startsWith('$') && sub.endsWith('$') && sub.length > 2) ? sub : wrapUnfencedMath(sub)).join('');
     }).join('');
     const re = /(\\$\\$[\\s\\S]+?\\$\\$|\\$[^$\\n]+?\\$)/g;
     let out = '';
@@ -1831,7 +2168,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       wrap.className = 'sim-panel';
       wrap.innerHTML =
         '<div style="display:flex;justify-content:space-between;align-items:center;">' +
-        '<strong style="font-size:13.5px;color:var(--text-main);">' + escHtml(spec.caption || 'Sơ đồ tương tác') + '</strong>' +
+        '<strong style="font-size:13.5px;color:var(--text-main);">' + renderRichMathHtml(spec.caption || 'Sơ đồ tương tác') + '</strong>' +
         '<span style="font-size:11.5px;color:var(--text-muted);">Bấm vào từng chặng để chiếu sáng</span>' +
         '</div>' +
         '<div class="roadmap-track" id="inline-roadmap-track"></div>';
@@ -2235,7 +2572,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     el.className = 'info-card reveal-item';
     el.innerHTML =
       '<div class="card-top-accent" style="background:' + ACCENTS[idx % 4] + ';"></div>' +
-      (card.tag ? '<div class="card-tag" style="color:' + ACCENTS[idx % 4] + ';">' + escHtml(card.tag) + '</div>' : '') +
+      (card.tag ? '<div class="card-tag" style="color:' + ACCENTS[idx % 4] + ';">' + renderRichMathHtml(card.tag) + '</div>' : '') +
       '<h3 class="card-heading">' + renderRichMathHtml(card.heading) + '</h3>' +
       '<p class="card-body">' + renderRichMathHtml(card.body) + '</p>';
     return el;
@@ -2444,7 +2781,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
         if (s.imageCaption) {
           const cap = document.createElement('div');
           cap.className = 'sim-caption';
-          cap.textContent = s.imageCaption;
+          cap.innerHTML = renderRichMathHtml(s.imageCaption);
           frame.appendChild(cap);
         }
         right.appendChild(frame);
@@ -2628,7 +2965,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       btn.className = 'overview-thumb' + (i === state.index ? ' current' : '');
       btn.innerHTML =
         '<div style="font-size:11px;font-weight:700;color:#fde68a;font-family:var(--font-mono);margin-bottom:4px;">Slide ' + (i + 1) + ' · ' + escHtml(s.layout) + '</div>' +
-        '<div style="font-size:13.5px;font-weight:700;line-height:1.35;">' + escHtml(s.title) + '</div>';
+        '<div style="font-size:13.5px;font-weight:700;line-height:1.35;">' + renderRichMathHtml(s.title) + '</div>';
       btn.addEventListener('click', () => {
         els.overviewModal.classList.remove('open');
         renderSlide(i, true);

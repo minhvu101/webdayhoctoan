@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from '@google/genai';
 import { buildMasterSystemInstruction } from './aiPersona.ts';
+import { normalizeRichMathString, normalizeTexExpression } from '../src/lib/mathFormat.ts';
 import type {
   DifficultyLevel,
   GradeLevel,
@@ -988,7 +989,7 @@ ${groundingGuidance}
 ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ TÀI LIỆU THAM KHẢO:\n${params.referenceText.trim().slice(0, 35000)}` : ''}
 
 QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
-- Mọi biểu thức toán học, biến số ($x$, $y$, $m$), phân số ($\\frac{a}{b}$), tích phân ($\\int_a^b f(x)\\,dx$), căn thức ($\\sqrt{...}$), vectơ ($\\vec{AB}$) PHẢI đặt trong cặp dấu $...$ chuẩn LaTeX để xuất sang Word OMML không bị lỗi.`;
+- Mọi biểu thức toán học, phương trình, biến số ($x$, $y$, $a$, $b$), số mũ ($y = ax^2 + bx + 2$), chỉ số dưới ($x_1$, $h_{\\max}$), phân số ($\\dfrac{a}{b}$, $-\\dfrac{b}{2a}$, TUYỆT ĐỐI KHÔNG viết gạch chéo a/b hay -b/2a), tích phân ($\\int_a^b f(x)\\,dx$), căn thức ($\\sqrt{...}$), vectơ ($\\vec{AB}$) PHẢI đặt trong cặp dấu $...$ chuẩn LaTeX để xuất sang Word OMML và hiển thị web chuẩn xác 100%.`;
 
   const parts: Array<
     | { text: string }
@@ -1078,20 +1079,32 @@ QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
     },
     { fallback: {} as LessonPlanData, maxFieldLen: 22000, fastMode: Boolean(process.env.VERCEL) }
   );
+  const normList = (arr?: string[]) =>
+    Array.isArray(arr) ? arr.map((item) => normalizeRichMathString(String(item ?? '').trim())).filter(Boolean) : [];
   return {
     ...parsed,
-    title: parsed.title?.trim() || params.topic,
+    title: normalizeRichMathString(parsed.title?.trim() || params.topic),
     grade: params.grade,
     duration: parsed.duration?.trim() || params.duration,
     textbook: parsed.textbook?.trim() || params.textbook,
     objectives: {
-      knowledge: Array.isArray(parsed.objectives?.knowledge) ? parsed.objectives.knowledge : [],
-      competencies: Array.isArray(parsed.objectives?.competencies) ? parsed.objectives.competencies : [],
-      qualities: Array.isArray(parsed.objectives?.qualities) ? parsed.objectives.qualities : [],
+      knowledge: normList(parsed.objectives?.knowledge),
+      competencies: normList(parsed.objectives?.competencies),
+      qualities: normList(parsed.objectives?.qualities),
     },
-    equipment: Array.isArray(parsed.equipment) ? parsed.equipment : [],
-    activities: Array.isArray(parsed.activities) ? parsed.activities : [],
-    homework: parsed.homework?.trim() || 'Ôn tập lý thuyết trọng tâm và hoàn thành bài tập trong SGK.',
+    equipment: normList(parsed.equipment),
+    activities: Array.isArray(parsed.activities)
+      ? parsed.activities.map((a) => ({
+          name: normalizeRichMathString(String(a?.name ?? '')),
+          objective: normalizeRichMathString(String(a?.objective ?? '')),
+          content: normalizeRichMathString(String(a?.content ?? '')),
+          product: normalizeRichMathString(String(a?.product ?? '')),
+          implementation: normalizeRichMathString(String(a?.implementation ?? '')),
+        }))
+      : [],
+    homework: normalizeRichMathString(
+      parsed.homework?.trim() || 'Ôn tập lý thuyết trọng tâm và hoàn thành bài tập trong SGK.'
+    ),
     referencedSources: params.referenceNames?.length ? params.referenceNames : undefined,
   };
 }
@@ -1133,7 +1146,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
   const v = raw as Partial<SlideVisualSpec>;
   if (!v.kind || !VALID_VISUAL_KINDS.has(v.kind)) return undefined;
 
-  const caption = sanitizeSlideText(v.caption, 120) || 'Hình minh họa Toán học';
+  const caption = normalizeRichMathString(sanitizeSlideText(v.caption, 140)) || 'Hình minh họa Toán học';
   const points = Array.isArray(v.points)
     ? v.points
         .filter((p) => p && typeof p.label === 'string' && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
@@ -1197,7 +1210,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
     ? v.signs.map((s) => sanitizeSlideText(String(s), 8)).filter(Boolean).slice(0, 7)
     : undefined;
   const steps = Array.isArray(v.steps)
-    ? v.steps.map((s) => sanitizeSlideText(String(s), 80)).filter(Boolean).slice(0, 5)
+    ? v.steps.map((s) => normalizeRichMathString(sanitizeSlideText(String(s), 100))).filter(Boolean).slice(0, 5)
     : undefined;
 
   const xRange =
@@ -1256,23 +1269,23 @@ function normalizeSlideItem(raw: Partial<SlideItem>, fallbackNumber: number): Sl
     Array.isArray(raw.interactiveQuestion.options) &&
     raw.interactiveQuestion.options.length >= 2
       ? {
-          question: sanitizeSlideText(raw.interactiveQuestion.question, 600),
+          question: normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.question, 600)),
           options: [
-            sanitizeSlideText(raw.interactiveQuestion.options[0], 260) || 'Đáp án A',
-            sanitizeSlideText(raw.interactiveQuestion.options[1], 260) || 'Đáp án B',
-            sanitizeSlideText(raw.interactiveQuestion.options[2], 260) || 'Đáp án C',
-            sanitizeSlideText(raw.interactiveQuestion.options[3], 260) || 'Đáp án D',
+            normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.options[0], 260)) || 'Đáp án A',
+            normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.options[1], 260)) || 'Đáp án B',
+            normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.options[2], 260)) || 'Đáp án C',
+            normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.options[3], 260)) || 'Đáp án D',
           ],
           correctIndex: Math.min(Math.max(Number(raw.interactiveQuestion.correctIndex ?? 0), 0), 3),
           explanation:
-            sanitizeSlideText(raw.interactiveQuestion.explanation, 700) ||
+            normalizeRichMathString(sanitizeSlideText(raw.interactiveQuestion.explanation, 700)) ||
             'Đáp án chuẩn theo kiến thức bài học.',
         }
       : undefined;
 
   const cleanBullets = Array.isArray(raw.bulletPoints)
     ? raw.bulletPoints
-        .map((b) => sanitizeSlideText(String(b ?? ''), 400))
+        .map((b) => normalizeRichMathString(sanitizeSlideText(String(b ?? ''), 420)))
         .filter(Boolean)
         .slice(0, 6)
     : [];
@@ -1282,17 +1295,21 @@ function normalizeSlideItem(raw: Partial<SlideItem>, fallbackNumber: number): Sl
         .filter((c) => c && (typeof c.heading === 'string' || typeof c.body === 'string'))
         .slice(0, 4)
         .map((c) => ({
-          heading: sanitizeSlideText(String(c.heading ?? ''), 80) || 'Điểm nhấn',
-          body: sanitizeSlideText(String(c.body ?? ''), 220) || '',
-          ...(c.tag ? { tag: sanitizeSlideText(String(c.tag), 28) } : {}),
+          heading: normalizeRichMathString(sanitizeSlideText(String(c.heading ?? ''), 100)) || 'Điểm nhấn',
+          body: normalizeRichMathString(sanitizeSlideText(String(c.body ?? ''), 260)) || '',
+          ...(c.tag ? { tag: normalizeRichMathString(sanitizeSlideText(String(c.tag), 36)) } : {}),
         }))
         .filter((c) => c.heading || c.body)
     : [];
 
-  const cleanCallout = sanitizeSlideText(raw.callout, 220) || undefined;
-  const cleanFormula = sanitizeSlideText(raw.mathFormula, 280).replace(/^\$+|\$+$/g, '').trim();
+  const cleanCallout = raw.callout
+    ? normalizeRichMathString(sanitizeSlideText(raw.callout, 260)) || undefined
+    : undefined;
+  const cleanFormula = normalizeTexExpression(sanitizeSlideText(raw.mathFormula, 320));
   const cleanSourceImageId = sanitizeSlideText(raw.sourceImageId, 80) || undefined;
-  const cleanImageCaption = sanitizeSlideText(raw.imageCaption, 140) || undefined;
+  const cleanImageCaption = raw.imageCaption
+    ? normalizeRichMathString(sanitizeSlideText(raw.imageCaption, 160)) || undefined
+    : undefined;
   const cleanVisualSpec = !cleanSourceImageId ? normalizeVisualSpec(raw.visualSpec) : undefined;
 
   let visualStyle: SlideVisualStyle | undefined =
@@ -1320,7 +1337,7 @@ function normalizeSlideItem(raw: Partial<SlideItem>, fallbackNumber: number): Sl
 
   return {
     slideNumber: fallbackNumber,
-    title: sanitizeSlideText(raw.title, 180) || `Slide ${fallbackNumber}`,
+    title: normalizeRichMathString(sanitizeSlideText(raw.title, 200)) || `Slide ${fallbackNumber}`,
     layout,
     ...(visualStyle ? { visualStyle } : {}),
     bulletPoints: cleanBullets.length > 0 ? cleanBullets : ['Nội dung trọng tâm của bài giảng'],
@@ -1332,7 +1349,7 @@ function normalizeSlideItem(raw: Partial<SlideItem>, fallbackNumber: number): Sl
     ...(cleanImageCaption ? { imageCaption: cleanImageCaption } : {}),
     ...(cleanVisualSpec ? { visualSpec: cleanVisualSpec } : {}),
     speakerNotes:
-      sanitizeSlideText(raw.speakerNotes, 600) ||
+      normalizeRichMathString(sanitizeSlideText(raw.speakerNotes, 650)) ||
       'Giáo viên trình bày trọng tâm và đặt câu hỏi gợi mở tương tác cùng học sinh.',
   };
 }
@@ -1469,7 +1486,11 @@ const SLIDE_JSON_CONCISENESS_RULES = `QUY TẮC THIẾT KẾ SLIDE SINH ĐỘNG,
     * Quy trình giải toán: kind="flow_diagram", steps:["Bước 1: ...","Bước 2: ...","Bước 3: ..."].
   + Không đặt visualSpec lên slide layout="quiz" (vì sân khấu đã dành toàn bộ cho 4 ô đáp án trò chơi A/B/C/D).
 - TRÒ CHƠI CỦNG CỐ CUỐI BÀI (nếu giáo viên yêu cầu): thiết kế 2–4 slide có layout="quiz", visualStyle="quiz_arena", tiêu đề hấp dẫn, interactiveQuestion đủ 4 lựa chọn A/B/C/D, correctIndex (0..3) và explanation ngắn gọn.
-- Giới hạn an toàn: title ≤ 14 từ; mathFormula ≤ 120 ký tự (không kèm dấu $); speakerNotes ≤ 40 từ; explanation ≤ 45 từ.`;
+- CHUẨN XÁC 100% KÝ HIỆU TOÁN HỌC TRÊN MỌI SLIDE (TUYỆT ĐỐI BẮT BUỘC):
+  + Mọi phương trình, biến số, số mũ, chỉ số dưới, căn thức, phân số trong title, bulletPoints, highlightCards, callout và interactiveQuestion PHẢI đặt trong cặp dấu $...$ (VD: "$y = ax^2 + bx + 2$", "$x_1, x_2$", "$h_{\\max}$"). KHÔNG ĐƯỢC để trần 'ax^2', 'x^3', 'h_max', '-b/2a' ngoài dấu '$...$'!
+  + MỌI PHÂN SỐ PHẢI VIẾT DẠNG PHÂN SỐ XẾP TẦNG LaTeX '\\dfrac{tử}{mẫu}' (VD: '$-\\dfrac{b}{2a}$', '$-\\dfrac{\\Delta}{4a}$', '$\\dfrac{1}{2}$', '$\\dfrac{x+1}{x-1}$'). TUYỆT ĐỐI CẤM viết gạch chéo 'a/b', '-b/2a', '-Δ/4a', '1/2' trong công thức Toán!
+  + Riêng trường "mathFormula" ghi LaTeX thuần (KHÔNG kèm dấu '$'), BẮT BUỘC dùng '\\dfrac{tử}{mẫu}' cho mọi phân số, dùng '\\left(...\\right)' bao quanh phân số lớn (VD: 'h_{\\max} = h\\left(-\\dfrac{b}{2a}\\right) = -\\dfrac{\\Delta}{4a} = 20'), dùng '{...}' cho số mũ/chỉ số có từ 2 ký tự trở lên ('x^{10}', '2^{x+1}', 'h_{\\max}').
+- Giới hạn an toàn: title ≤ 14 từ; mathFormula ≤ 160 ký tự (không kèm dấu $); speakerNotes ≤ 40 từ; explanation ≤ 45 từ.`;
 
 function sampleReferenceText(text: string, maxChars: number): string {
   const trimmed = text.trim();
@@ -2104,10 +2125,12 @@ ${SLIDE_JSON_CONCISENESS_RULES}`;
       params.availableImages
     );
     return {
-      topic: parsed.topic || params.topic,
+      topic: normalizeRichMathString(parsed.topic || params.topic),
       grade: params.grade,
-      subtitle: parsed.subtitle || `Bài giảng Toán ${params.grade} — THPT Bình Long`,
-      optimizationSummary: parsed.optimizationSummary || undefined,
+      subtitle: normalizeRichMathString(parsed.subtitle || `Bài giảng Toán ${params.grade} — THPT Bình Long`),
+      optimizationSummary: parsed.optimizationSummary
+        ? normalizeRichMathString(parsed.optimizationSummary)
+        : undefined,
       referencedSources: params.referenceNames?.length ? params.referenceNames : undefined,
       slides: normalizedSlides,
     };
@@ -2147,10 +2170,12 @@ ${SLIDE_JSON_CONCISENESS_RULES}`;
   );
 
   return {
-    topic: params.topic,
+    topic: normalizeRichMathString(params.topic),
     grade: params.grade,
-    subtitle: outlineData.subtitle,
-    optimizationSummary: outlineData.optimizationSummary,
+    subtitle: normalizeRichMathString(outlineData.subtitle),
+    optimizationSummary: outlineData.optimizationSummary
+      ? normalizeRichMathString(outlineData.optimizationSummary)
+      : undefined,
     referencedSources: outlineData.referencedSources,
     slides: allSlides,
   };
@@ -3896,15 +3921,19 @@ YÊU CẦU BIÊN TẬP:
   const validCats: MaterialCategory[] = ['Bài giảng số', 'Học liệu số', 'Bài giảng tự học'];
 
   return {
-    title: parsed.title?.trim() || params.titleHint?.trim() || 'Bài giảng Toán THPT',
+    title: normalizeRichMathString(parsed.title?.trim() || params.titleHint?.trim() || 'Bài giảng Toán THPT'),
     grade: validGrades.includes(parsed.grade as GradeLevel) ? (parsed.grade as GradeLevel) : defaultGrade,
     chapter: parsed.chapter?.trim() || 'Chuyên đề Toán THPT',
     category: validCats.includes(parsed.category as MaterialCategory)
       ? (parsed.category as MaterialCategory)
       : defaultCat,
-    description: parsed.description?.trim() || 'Bài giảng số chuẩn hóa từ tài liệu chuyên môn THPT Bình Long.',
+    description: normalizeRichMathString(
+      parsed.description?.trim() || 'Bài giảng số chuẩn hóa từ tài liệu chuyên môn THPT Bình Long.'
+    ),
     durationMinutes: Math.max(10, Math.min(180, Number(parsed.durationMinutes || 35))),
-    contentMarkdown: parsed.contentMarkdown?.trim() || 'Nội dung bài giảng đang được cập nhật.',
+    contentMarkdown: normalizeRichMathString(
+      parsed.contentMarkdown?.trim() || 'Nội dung bài giảng đang được cập nhật.'
+    ),
     slides: (parsed.slides || []).slice(0, 12).map((s, idx) => normalizeSlideItem(s, idx + 1)),
   };
 }

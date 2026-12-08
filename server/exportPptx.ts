@@ -6,7 +6,20 @@ import type {
   SlideVisualStyle,
   SlideVisualTheme,
 } from '../src/types.ts';
-import { convertTextWithLatexToUnicode, latexToReadableMath } from './latexToUnicode.ts';
+import {
+  normalizeRichMathString,
+  normalizeTexExpression,
+  safeMathTruncate,
+  splitBulletMathSafe,
+} from '../src/lib/mathFormat.ts';
+import {
+  buildPptxBulletRuns,
+  buildPptxMathRuns,
+  convertTextWithLatexToUnicode,
+  latexToReadableMath,
+  texExpressionToPptxRuns,
+  tokenizeFormulaForPptxStackedLayout,
+} from './latexToUnicode.ts';
 
 interface ThemePalette {
   id: SlideVisualTheme;
@@ -183,13 +196,13 @@ function resolveVisualStyle(item: SlideItem, hasImage: boolean): SlideVisualStyl
 }
 
 function parseBulletIntoCard(bullet: string, index: number, defaultTagPrefix: string): SlideHighlightCard {
-  const clean = convertTextWithLatexToUnicode(bullet).trim();
-  const sepMatch = clean.match(/^([^:—–-]{3,42})\s*[:—–-]\s+(.+)$/);
-  if (sepMatch) {
+  const clean = normalizeRichMathString(bullet).trim();
+  const split = splitBulletMathSafe(clean);
+  if (split) {
     return {
       tag: `${defaultTagPrefix} ${index + 1}`,
-      heading: sepMatch[1].trim(),
-      body: sepMatch[2].trim(),
+      heading: split.heading,
+      body: split.body,
     };
   }
   return {
@@ -202,9 +215,9 @@ function parseBulletIntoCard(bullet: string, index: number, defaultTagPrefix: st
 function deriveCards(item: SlideItem, tagPrefix = 'Ý chính'): SlideHighlightCard[] {
   if (Array.isArray(item.highlightCards) && item.highlightCards.length > 0) {
     return item.highlightCards.slice(0, 4).map((c, idx) => ({
-      tag: c.tag ? convertTextWithLatexToUnicode(c.tag) : `${tagPrefix} ${idx + 1}`,
-      heading: convertTextWithLatexToUnicode(c.heading || `${tagPrefix} ${idx + 1}`),
-      body: convertTextWithLatexToUnicode(c.body || ''),
+      tag: c.tag ? normalizeRichMathString(c.tag) : `${tagPrefix} ${idx + 1}`,
+      heading: normalizeRichMathString(c.heading || `${tagPrefix} ${idx + 1}`),
+      body: normalizeRichMathString(c.body || ''),
     }));
   }
 
@@ -214,7 +227,7 @@ function deriveCards(item: SlideItem, tagPrefix = 'Ý chính'): SlideHighlightCa
   }
 
   // Anti-empty-void fallback for legacy 1-bullet slides
-  const primaryText = convertTextWithLatexToUnicode(
+  const primaryText = normalizeRichMathString(
     bullets[0] || item.title || 'Nội dung trọng tâm của bài học.'
   );
   return [
@@ -309,17 +322,23 @@ function addHeaderAndFooter(
   });
 
   // Main slide title
-  slide.addText(convertTextWithLatexToUnicode(item.title), {
-    x: 0.6,
-    y: 0.42,
-    w: 10.35,
-    h: 0.54,
-    fontSize: item.title.length > 52 ? 18.5 : 21,
-    bold: true,
-    color: theme.headerTitle,
-    fontFace: 'Arial',
-    valign: 'middle',
-  });
+  const titlePlainLen = convertTextWithLatexToUnicode(item.title).length;
+  const titleFontSize = titlePlainLen > 52 ? 18.5 : 21;
+  slide.addText(
+    buildPptxMathRuns(item.title, {
+      fontSize: titleFontSize,
+      bold: true,
+      color: theme.headerTitle,
+      fontFace: 'Arial',
+    }),
+    {
+      x: 0.6,
+      y: 0.42,
+      w: 10.35,
+      h: 0.54,
+      valign: 'middle',
+    }
+  );
 
   // Footer
   slide.addShape(pptx.ShapeType.line, {
@@ -370,17 +389,22 @@ function addCalloutBar(
     line: { color: theme.calloutBorder, width: 1.2 },
     rectRadius: 0.08,
   });
-  slide.addText(convertTextWithLatexToUnicode(text), {
-    x: x + 0.22,
-    y: y + 0.05,
-    w: w - 0.44,
-    h: h - 0.1,
-    fontSize: text.length > 105 ? 11.5 : 12.5,
-    bold: true,
-    color: theme.calloutText,
-    fontFace: 'Arial',
-    valign: 'middle',
-  });
+  const calloutFontSize = convertTextWithLatexToUnicode(text).length > 105 ? 11.5 : 12.5;
+  slide.addText(
+    buildPptxMathRuns(text, {
+      fontSize: calloutFontSize,
+      bold: true,
+      color: theme.calloutText,
+      fontFace: 'Arial',
+    }),
+    {
+      x: x + 0.22,
+      y: y + 0.05,
+      w: w - 0.44,
+      h: h - 0.1,
+      valign: 'middle',
+    }
+  );
 }
 
 function addFormulaBox(
@@ -403,7 +427,9 @@ function addFormulaBox(
     line: { color: theme.formulaBorder, width: 1.5 },
     rectRadius: 0.1,
   });
-  if (label) {
+
+  const showLabel = Boolean(label && h >= 1.12);
+  if (showLabel && label) {
     slide.addText(label, {
       x: x + 0.22,
       y: y + 0.08,
@@ -416,19 +442,118 @@ function addFormulaBox(
       charSpacing: 1,
     });
   }
-  const readable = latexToReadableMath(formula);
-  slide.addText(readable, {
-    x: x + 0.22,
-    y: label ? y + 0.3 : y + 0.08,
-    w: w - 0.44,
-    h: label ? h - 0.36 : h - 0.16,
+
+  const innerTop = showLabel ? y + 0.34 : y + 0.06;
+  const innerH = y + h - 0.06 - innerTop;
+  const innerW = w - 0.4;
+  const normalizedTex = normalizeTexExpression(formula);
+  const readable = latexToReadableMath(normalizedTex);
+  const stacked = tokenizeFormulaForPptxStackedLayout(normalizedTex);
+
+  if (stacked.canStack && innerH >= 0.72) {
+    const baseFont = innerH >= 1.05 ? 18 : 15;
+    const fracFont = innerH >= 1.05 ? 14 : 12;
+    const widths = stacked.tokens.map((tok) => {
+      if (tok.kind === 'frac') {
+        const chars = Math.max(tok.numDisplay.length, tok.denDisplay.length, 2);
+        return Math.max(0.42, chars * (fracFont * 0.0112) + 0.18);
+      }
+      return Math.max(0.14, tok.displayText.length * (baseFont * 0.0108));
+    });
+    const totalW = widths.reduce((sum, v) => sum + v, 0);
+
+    if (totalW <= innerW) {
+      let curX = x + (w - totalW) / 2;
+      const fracH = Math.min(innerH, 0.84);
+      const fracTop = innerTop + (innerH - fracH) / 2;
+      const midY = fracTop + fracH / 2;
+      const halfH = fracH / 2 - 0.02;
+
+      stacked.tokens.forEach((tok, idx) => {
+        const tokW = widths[idx];
+        if (tok.kind === 'text') {
+          const runs = texExpressionToPptxRuns(tok.tex, {
+            fontSize: baseFont,
+            bold: true,
+            color: theme.formulaText,
+            fontFace: 'Cambria Math',
+          });
+          if (runs.length > 0) {
+            slide.addText(runs, {
+              x: curX - 0.02,
+              y: innerTop,
+              w: tokW + 0.06,
+              h: innerH,
+              align: 'center',
+              valign: 'middle',
+            });
+          }
+        } else {
+          const numRuns = texExpressionToPptxRuns(tok.numTex, {
+            fontSize: fracFont,
+            bold: true,
+            color: theme.formulaText,
+            fontFace: 'Cambria Math',
+          });
+          const denRuns = texExpressionToPptxRuns(tok.denTex, {
+            fontSize: fracFont,
+            bold: true,
+            color: theme.formulaText,
+            fontFace: 'Cambria Math',
+          });
+          if (numRuns.length > 0) {
+            slide.addText(numRuns, {
+              x: curX,
+              y: fracTop,
+              w: tokW,
+              h: halfH,
+              align: 'center',
+              valign: 'bottom',
+            });
+          }
+          slide.addShape(pptx.ShapeType.line, {
+            x: curX + 0.05,
+            y: midY,
+            w: Math.max(0.24, tokW - 0.1),
+            h: 0,
+            line: { color: theme.formulaText, width: 1.5 },
+          });
+          if (denRuns.length > 0) {
+            slide.addText(denRuns, {
+              x: curX,
+              y: midY + 0.02,
+              w: tokW,
+              h: halfH,
+              align: 'center',
+              valign: 'top',
+            });
+          }
+        }
+        curX += tokW;
+      });
+      return;
+    }
+  }
+
+  const fallbackRuns = texExpressionToPptxRuns(normalizedTex, {
     fontSize: readable.length > 48 ? 16 : w > 9 ? 22 : 17.5,
     bold: true,
     color: theme.formulaText,
-    align: 'center',
-    valign: 'middle',
     fontFace: 'Cambria Math',
   });
+  slide.addText(
+    fallbackRuns.length > 0
+      ? fallbackRuns
+      : [{ text: readable, options: { fontSize: 17.5, bold: true, color: theme.formulaText, fontFace: 'Cambria Math' } }],
+    {
+      x: x + 0.22,
+      y: innerTop,
+      w: w - 0.44,
+      h: innerH,
+      align: 'center',
+      valign: 'middle',
+    }
+  );
 }
 
 function renderTitleSlide(
@@ -491,30 +616,39 @@ function renderTitleSlide(
   });
 
   // Display Title
-  slide.addText(convertTextWithLatexToUnicode(item.title), {
-    x: 0.75,
-    y: 1.32,
-    w: 9.4,
-    h: 1.75,
-    fontSize: item.title.length > 42 ? 30 : 36,
-    bold: true,
-    color: 'FFFFFF',
-    fontFace: 'Arial',
-    valign: 'top',
-  });
+  const coverTitleLen = convertTextWithLatexToUnicode(item.title).length;
+  slide.addText(
+    buildPptxMathRuns(item.title, {
+      fontSize: coverTitleLen > 42 ? 30 : 36,
+      bold: true,
+      color: 'FFFFFF',
+      fontFace: 'Arial',
+    }),
+    {
+      x: 0.75,
+      y: 1.32,
+      w: 9.4,
+      h: 1.75,
+      valign: 'top',
+    }
+  );
 
   // Subtitle
   if (deck.subtitle) {
-    slide.addText(convertTextWithLatexToUnicode(deck.subtitle), {
-      x: 0.75,
-      y: 3.16,
-      w: 9.4,
-      h: 0.65,
-      fontSize: 16.5,
-      color: theme.coverSubText,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
+    slide.addText(
+      buildPptxMathRuns(deck.subtitle, {
+        fontSize: 16.5,
+        color: theme.coverSubText,
+        fontFace: 'Arial',
+      }),
+      {
+        x: 0.75,
+        y: 3.16,
+        w: 9.4,
+        h: 0.65,
+        valign: 'top',
+      }
+    );
   }
 
   // Objective Cards row at bottom of cover (instead of dull bullet list)
@@ -556,27 +690,35 @@ function renderTitleSlide(
       color: theme.accents[2],
       fontFace: 'Arial',
     });
-    slide.addText(card.heading, {
-      x: cx + 0.2,
-      y: cy + 0.48,
-      w: cardW - 0.4,
-      h: 0.42,
-      fontSize: 13.5,
-      bold: true,
-      color: 'FFFFFF',
-      fontFace: 'Arial',
-      valign: 'top',
-    });
-    slide.addText(card.body, {
-      x: cx + 0.2,
-      y: cy + 0.94,
-      w: cardW - 0.4,
-      h: 1.05,
-      fontSize: 11.5,
-      color: theme.coverSubText,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
+    slide.addText(
+      buildPptxMathRuns(card.heading, {
+        fontSize: 13.5,
+        bold: true,
+        color: 'FFFFFF',
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.2,
+        y: cy + 0.48,
+        w: cardW - 0.4,
+        h: 0.42,
+        valign: 'top',
+      }
+    );
+    slide.addText(
+      buildPptxMathRuns(card.body, {
+        fontSize: 11.5,
+        color: theme.coverSubText,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.2,
+        y: cy + 0.94,
+        w: cardW - 0.4,
+        h: 1.05,
+        valign: 'top',
+      }
+    );
   });
 
   // Footer attribution
@@ -603,9 +745,9 @@ function renderStoryJourneySlide(
   hasImage: boolean
 ) {
   const cards = deriveCards(item, 'Chặng');
-  const leadText = convertTextWithLatexToUnicode(
-    item.bulletPoints[0] || `Khám phá lộ trình chinh phục "${item.title}" qua từng chặng thử thách.`
-  );
+  const leadRaw =
+    item.bulletPoints[0] || `Khám phá lộ trình chinh phục "${item.title}" qua từng chặng thử thách.`;
+  const leadTextLen = convertTextWithLatexToUnicode(leadRaw).length;
 
   if (hasImage && item.imageDataUrl) {
     renderSplitVisualSlide(pptx, slide, item, theme);
@@ -633,17 +775,21 @@ function renderStoryJourneySlide(
     fontFace: 'Arial',
     charSpacing: 1,
   });
-  slide.addText(leadText, {
-    x: 0.85,
-    y: 1.58,
-    w: 11.6,
-    h: 0.62,
-    fontSize: leadText.length > 110 ? 13 : 14.5,
-    bold: true,
-    color: theme.textPrimary,
-    fontFace: 'Arial',
-    valign: 'middle',
-  });
+  slide.addText(
+    buildPptxMathRuns(leadRaw, {
+      fontSize: leadTextLen > 110 ? 13 : 14.5,
+      bold: true,
+      color: theme.textPrimary,
+      fontFace: 'Arial',
+    }),
+    {
+      x: 0.85,
+      y: 1.58,
+      w: 11.6,
+      h: 0.62,
+      valign: 'middle',
+    }
+  );
 
   // Connected Horizontal Stage Track
   const stageCards = cards.slice(0, 4);
@@ -724,28 +870,36 @@ function renderStoryJourneySlide(
       color: accent,
       fontFace: 'Arial',
     });
-    slide.addText(card.heading, {
-      x: cx + 0.16,
-      y: cardY + 0.46,
-      w: cardW - 0.32,
-      h: 0.56,
-      fontSize: n >= 4 ? 13 : 14.5,
-      bold: true,
-      color: theme.textPrimary,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
-    slide.addText(card.body, {
-      x: cx + 0.16,
-      y: cardY + 1.06,
-      w: cardW - 0.32,
-      h: cardH - 1.2,
-      fontSize: n >= 4 ? 11.5 : 12.5,
-      color: theme.textMuted,
-      fontFace: 'Arial',
-      valign: 'top',
-      lineSpacingMultiple: 1.25,
-    });
+    slide.addText(
+      buildPptxMathRuns(card.heading, {
+        fontSize: n >= 4 ? 13 : 14.5,
+        bold: true,
+        color: theme.textPrimary,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.16,
+        y: cardY + 0.46,
+        w: cardW - 0.32,
+        h: 0.56,
+        valign: 'top',
+      }
+    );
+    slide.addText(
+      buildPptxMathRuns(card.body, {
+        fontSize: n >= 4 ? 11.5 : 12.5,
+        color: theme.textMuted,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.16,
+        y: cardY + 1.06,
+        w: cardW - 0.32,
+        h: cardH - 1.2,
+        valign: 'top',
+        lineSpacingMultiple: 1.25,
+      }
+    );
   });
 
   if (item.mathFormula && item.callout) {
@@ -813,28 +967,36 @@ function renderBentoCardsSlide(
         color: accent,
         fontFace: 'Arial',
       });
-      slide.addText(card.heading, {
-        x: cx + 0.22,
-        y: cy + 0.44,
-        w: cardW - 0.44,
-        h: 0.42,
-        fontSize: 15,
-        bold: true,
-        color: theme.textPrimary,
-        fontFace: 'Arial',
-        valign: 'top',
-      });
-      slide.addText(card.body, {
-        x: cx + 0.22,
-        y: cy + 0.9,
-        w: cardW - 0.44,
-        h: cardH - 1.05,
-        fontSize: 12.5,
-        color: theme.textMuted,
-        fontFace: 'Arial',
-        valign: 'top',
-        lineSpacingMultiple: 1.25,
-      });
+      slide.addText(
+        buildPptxMathRuns(card.heading, {
+          fontSize: 15,
+          bold: true,
+          color: theme.textPrimary,
+          fontFace: 'Arial',
+        }),
+        {
+          x: cx + 0.22,
+          y: cy + 0.44,
+          w: cardW - 0.44,
+          h: 0.42,
+          valign: 'top',
+        }
+      );
+      slide.addText(
+        buildPptxMathRuns(card.body, {
+          fontSize: 12.5,
+          color: theme.textMuted,
+          fontFace: 'Arial',
+        }),
+        {
+          x: cx + 0.22,
+          y: cy + 0.9,
+          w: cardW - 0.44,
+          h: cardH - 1.05,
+          valign: 'top',
+          lineSpacingMultiple: 1.25,
+        }
+      );
     });
   } else {
     // 2 or 3 Column Infographic Pillars
@@ -894,17 +1056,21 @@ function renderBentoCardsSlide(
         color: accent,
         fontFace: 'Arial',
       });
-      slide.addText(card.heading, {
-        x: cx + 0.24,
-        y: gridTop + 0.88,
-        w: cardW - 0.48,
-        h: 0.65,
-        fontSize: 16,
-        bold: true,
-        color: theme.textPrimary,
-        fontFace: 'Arial',
-        valign: 'top',
-      });
+      slide.addText(
+        buildPptxMathRuns(card.heading, {
+          fontSize: 16,
+          bold: true,
+          color: theme.textPrimary,
+          fontFace: 'Arial',
+        }),
+        {
+          x: cx + 0.24,
+          y: gridTop + 0.88,
+          w: cardW - 0.48,
+          h: 0.65,
+          valign: 'top',
+        }
+      );
       slide.addShape(pptx.ShapeType.line, {
         x: cx + 0.24,
         y: gridTop + 1.56,
@@ -912,17 +1078,21 @@ function renderBentoCardsSlide(
         h: 0,
         line: { color: theme.cardBorder, width: 0.8 },
       });
-      slide.addText(card.body, {
-        x: cx + 0.24,
-        y: gridTop + 1.72,
-        w: cardW - 0.48,
-        h: gridH - 1.92,
-        fontSize: 13.5,
-        color: theme.textMuted,
-        fontFace: 'Arial',
-        valign: 'top',
-        lineSpacingMultiple: 1.32,
-      });
+      slide.addText(
+        buildPptxMathRuns(card.body, {
+          fontSize: 13.5,
+          color: theme.textMuted,
+          fontFace: 'Arial',
+        }),
+        {
+          x: cx + 0.24,
+          y: gridTop + 1.72,
+          w: cardW - 0.48,
+          h: gridH - 1.92,
+          valign: 'top',
+          lineSpacingMultiple: 1.32,
+        }
+      );
     });
   }
 
@@ -994,28 +1164,36 @@ function renderFormulaSpotlightSlide(
       color: accent,
       fontFace: 'Arial',
     });
-    slide.addText(card.heading, {
-      x: cx + 0.2,
-      y: cardY + 0.48,
-      w: cardW - 0.4,
-      h: 0.5,
-      fontSize: 14.5,
-      bold: true,
-      color: theme.textPrimary,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
-    slide.addText(card.body, {
-      x: cx + 0.2,
-      y: cardY + 1.04,
-      w: cardW - 0.4,
-      h: cardH - 1.2,
-      fontSize: 12.5,
-      color: theme.textMuted,
-      fontFace: 'Arial',
-      valign: 'top',
-      lineSpacingMultiple: 1.28,
-    });
+    slide.addText(
+      buildPptxMathRuns(card.heading, {
+        fontSize: 14.5,
+        bold: true,
+        color: theme.textPrimary,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.2,
+        y: cardY + 0.48,
+        w: cardW - 0.4,
+        h: 0.5,
+        valign: 'top',
+      }
+    );
+    slide.addText(
+      buildPptxMathRuns(card.body, {
+        fontSize: 12.5,
+        color: theme.textMuted,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.2,
+        y: cardY + 1.04,
+        w: cardW - 0.4,
+        h: cardH - 1.2,
+        valign: 'top',
+        lineSpacingMultiple: 1.28,
+      }
+    );
   });
 
   if (item.callout) {
@@ -1029,10 +1207,9 @@ function renderStepSolutionSlide(
   item: SlideItem,
   theme: ThemePalette
 ) {
-  // Problem statement box at top
-  const problemText = convertTextWithLatexToUnicode(
-    item.bulletPoints[0] || `Giải bài toán minh họa cho chuyên đề "${item.title}".`
-  );
+  const problemRaw =
+    item.bulletPoints[0] || `Giải bài toán minh họa cho chuyên đề "${item.title}".`;
+  const problemTextLen = convertTextWithLatexToUnicode(problemRaw).length;
   slide.addShape(pptx.ShapeType.roundRect, {
     x: 0.6,
     y: 1.26,
@@ -1053,17 +1230,21 @@ function renderStepSolutionSlide(
     fontFace: 'Arial',
     charSpacing: 1,
   });
-  slide.addText(problemText, {
-    x: 0.84,
-    y: 1.6,
-    w: 11.6,
-    h: 0.72,
-    fontSize: problemText.length > 125 ? 12.5 : 14,
-    bold: true,
-    color: theme.textPrimary,
-    fontFace: 'Arial',
-    valign: 'middle',
-  });
+  slide.addText(
+    buildPptxMathRuns(problemRaw, {
+      fontSize: problemTextLen > 125 ? 12.5 : 14,
+      bold: true,
+      color: theme.textPrimary,
+      fontFace: 'Arial',
+    }),
+    {
+      x: 0.84,
+      y: 1.6,
+      w: 11.6,
+      h: 0.72,
+      valign: 'middle',
+    }
+  );
 
   // Steps cards
   const stepCards =
@@ -1112,28 +1293,36 @@ function renderStepSolutionSlide(
       fontFace: 'Arial',
     });
 
-    slide.addText(step.heading, {
-      x: cx + 0.18,
-      y: cardY + 0.56,
-      w: cardW - 0.36,
-      h: 0.52,
-      fontSize: n >= 4 ? 13 : 14.5,
-      bold: true,
-      color: theme.textPrimary,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
-    slide.addText(step.body, {
-      x: cx + 0.18,
-      y: cardY + 1.14,
-      w: cardW - 0.36,
-      h: cardH - 1.3,
-      fontSize: n >= 4 ? 11.5 : 12.5,
-      color: theme.textMuted,
-      fontFace: 'Arial',
-      valign: 'top',
-      lineSpacingMultiple: 1.26,
-    });
+    slide.addText(
+      buildPptxMathRuns(step.heading, {
+        fontSize: n >= 4 ? 13 : 14.5,
+        bold: true,
+        color: theme.textPrimary,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.18,
+        y: cardY + 0.56,
+        w: cardW - 0.36,
+        h: 0.52,
+        valign: 'top',
+      }
+    );
+    slide.addText(
+      buildPptxMathRuns(step.body, {
+        fontSize: n >= 4 ? 11.5 : 12.5,
+        color: theme.textMuted,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.18,
+        y: cardY + 1.14,
+        w: cardW - 0.36,
+        h: cardH - 1.3,
+        valign: 'top',
+        lineSpacingMultiple: 1.26,
+      }
+    );
   });
 
   if (item.mathFormula && item.callout) {
@@ -1187,26 +1376,34 @@ function renderSplitVisualSlide(
         h: 0.06,
         fill: { color: accent },
       });
-      slide.addText(`${c.tag ? `${convertTextWithLatexToUnicode(c.tag)} · ` : ''}${convertTextWithLatexToUnicode(c.heading)}`, {
-        x: 0.8,
-        y: cy + 0.12,
-        w: leftW - 0.4,
-        h: 0.32,
-        fontSize: 12.5,
-        bold: true,
-        color: accent,
-        fontFace: 'Arial',
-      });
-      slide.addText(convertTextWithLatexToUnicode(c.body), {
-        x: 0.8,
-        y: cy + 0.44,
-        w: leftW - 0.4,
-        h: Math.max(0.45, eachH - 0.52),
-        fontSize: 11.5,
-        color: theme.textPrimary,
-        fontFace: 'Arial',
-        valign: 'top',
-      });
+      slide.addText(
+        buildPptxMathRuns(`${c.tag ? `${c.tag} · ` : ''}${c.heading}`, {
+          fontSize: 12.5,
+          bold: true,
+          color: accent,
+          fontFace: 'Arial',
+        }),
+        {
+          x: 0.8,
+          y: cy + 0.12,
+          w: leftW - 0.4,
+          h: 0.32,
+        }
+      );
+      slide.addText(
+        buildPptxMathRuns(c.body, {
+          fontSize: 11.5,
+          color: theme.textPrimary,
+          fontFace: 'Arial',
+        }),
+        {
+          x: 0.8,
+          y: cy + 0.44,
+          w: leftW - 0.4,
+          h: Math.max(0.45, eachH - 0.52),
+          valign: 'top',
+        }
+      );
     });
   } else {
     slide.addShape(pptx.ShapeType.roundRect, {
@@ -1228,21 +1425,17 @@ function renderSplitVisualSlide(
 
     const totalChars = item.bulletPoints.join(' ').length;
     const bodyFontSize = totalChars > 320 || item.bulletPoints.length >= 5 ? 12.5 : 14;
-    const bulletRows = item.bulletPoints.map((pt) => ({
-      text: convertTextWithLatexToUnicode(pt),
-      options: {
-        bullet: { code: '2022' },
-        color: theme.textPrimary,
-        fontSize: bodyFontSize,
-      },
-    }));
-    if (bulletRows.length > 0) {
-      slide.addText(bulletRows, {
+    const bulletRuns = buildPptxBulletRuns(item.bulletPoints, {
+      color: theme.textPrimary,
+      fontSize: bodyFontSize,
+      fontFace: 'Arial',
+    });
+    if (bulletRuns.length > 0) {
+      slide.addText(bulletRuns, {
         x: 0.84,
         y: leftTop + 0.24,
         w: leftW - 0.48,
         h: leftMainH - 0.4,
-        fontFace: 'Arial',
         valign: 'top',
         lineSpacingMultiple: 1.32,
       });
@@ -1299,9 +1492,10 @@ function renderSplitVisualSlide(
     });
   }
 
-  const captionText = convertTextWithLatexToUnicode(
-    item.imageCaption || item.visualSpec?.caption || 'Hình minh họa Toán học'
-  ).slice(0, 96);
+  const captionRaw = safeMathTruncate(
+    normalizeRichMathString(item.imageCaption || item.visualSpec?.caption || 'Hình minh họa Toán học'),
+    110
+  );
   slide.addShape(pptx.ShapeType.roundRect, {
     x: rightX + 0.18,
     y: 6.22,
@@ -1311,18 +1505,22 @@ function renderSplitVisualSlide(
     line: { color: 'BFDBFE', width: 0.8 },
     rectRadius: 0.06,
   });
-  slide.addText(captionText, {
-    x: rightX + 0.26,
-    y: 6.24,
-    w: rightW - 0.52,
-    h: 0.44,
-    fontSize: 10.5,
-    bold: true,
-    color: '0F2D7A',
-    align: 'center',
-    valign: 'middle',
-    fontFace: 'Arial',
-  });
+  slide.addText(
+    buildPptxMathRuns(captionRaw, {
+      fontSize: 10.5,
+      bold: true,
+      color: '0F2D7A',
+      fontFace: 'Arial',
+    }),
+    {
+      x: rightX + 0.26,
+      y: 6.24,
+      w: rightW - 0.52,
+      h: 0.44,
+      align: 'center',
+      valign: 'middle',
+    }
+  );
 }
 
 function renderQuizArenaSlide(
@@ -1359,18 +1557,22 @@ function renderQuizArenaSlide(
     charSpacing: 1.2,
   });
 
-  const qText = convertTextWithLatexToUnicode(q.question);
-  slide.addText(qText, {
-    x: 0.88,
-    y: 1.64,
-    w: 11.55,
-    h: 1.14,
-    fontSize: qText.length > 140 ? 15 : 17.5,
-    bold: true,
-    color: 'FFFFFF',
-    fontFace: 'Arial',
-    valign: 'middle',
-  });
+  const qPlainLen = convertTextWithLatexToUnicode(q.question).length;
+  slide.addText(
+    buildPptxMathRuns(q.question, {
+      fontSize: qPlainLen > 140 ? 15 : 17.5,
+      bold: true,
+      color: 'FFFFFF',
+      fontFace: 'Arial',
+    }),
+    {
+      x: 0.88,
+      y: 1.64,
+      w: 11.55,
+      h: 1.14,
+      valign: 'middle',
+    }
+  );
 
   // 2x2 Kahoot-style Option Grid
   const optionLabels = ['A', 'B', 'C', 'D'];
@@ -1420,23 +1622,28 @@ function renderQuizArenaSlide(
       fontFace: 'Arial',
     });
 
-    const optText = convertTextWithLatexToUnicode(opt);
-    slide.addText(optText, {
-      x: tx + 1.12,
-      y: ty + 0.14,
-      w: tileW - 1.32,
-      h: tileH - 0.28,
-      fontSize: optText.length > 68 ? 13 : 15,
-      bold: true,
-      color: theme.textPrimary,
-      fontFace: 'Arial',
-      valign: 'middle',
-    });
+    const optPlainLen = convertTextWithLatexToUnicode(opt).length;
+    slide.addText(
+      buildPptxMathRuns(opt, {
+        fontSize: optPlainLen > 68 ? 13 : 15,
+        bold: true,
+        color: theme.textPrimary,
+        fontFace: 'Arial',
+      }),
+      {
+        x: tx + 1.12,
+        y: ty + 0.14,
+        w: tileW - 1.32,
+        h: tileH - 0.28,
+        valign: 'middle',
+      }
+    );
   });
 
   // Bottom Answer & Quick Explanation Ribbon
   const correctLetter = optionLabels[q.correctIndex] ?? 'A';
-  const explanationShort = convertTextWithLatexToUnicode(q.explanation || '').slice(0, 140);
+  const explanationRaw = (q.explanation || '').trim();
+  const ribbonRaw = `ĐÁP ÁN ĐÚNG: ${correctLetter}${explanationRaw ? `  ·  ${explanationRaw}` : ''}`;
   slide.addShape(pptx.ShapeType.roundRect, {
     x: 0.6,
     y: 6.08,
@@ -1447,16 +1654,17 @@ function renderQuizArenaSlide(
     rectRadius: 0.08,
   });
   slide.addText(
-    `ĐÁP ÁN ĐÚNG: ${correctLetter}${explanationShort ? `  ·  ${explanationShort}` : ''}`,
+    buildPptxMathRuns(safeMathTruncate(normalizeRichMathString(ribbonRaw), 210), {
+      fontSize: 12,
+      bold: true,
+      color: theme.isDarkBody ? 'A7F3D0' : '065F46',
+      fontFace: 'Arial',
+    }),
     {
       x: 0.84,
       y: 6.14,
       w: 11.65,
       h: 0.68,
-      fontSize: 12,
-      bold: true,
-      color: theme.isDarkBody ? 'A7F3D0' : '065F46',
-      fontFace: 'Arial',
       valign: 'middle',
     }
   );
@@ -1507,28 +1715,36 @@ function renderSummaryPillarsSlide(
       fontFace: 'Arial',
     });
 
-    slide.addText(pillar.heading, {
-      x: cx + 0.22,
-      y: topY + 0.74,
-      w: cardW - 0.44,
-      h: 0.68,
-      fontSize: 16,
-      bold: true,
-      color: theme.textPrimary,
-      fontFace: 'Arial',
-      valign: 'top',
-    });
-    slide.addText(pillar.body, {
-      x: cx + 0.22,
-      y: topY + 1.5,
-      w: cardW - 0.44,
-      h: cardH - 1.72,
-      fontSize: 13,
-      color: theme.textMuted,
-      fontFace: 'Arial',
-      valign: 'top',
-      lineSpacingMultiple: 1.32,
-    });
+    slide.addText(
+      buildPptxMathRuns(pillar.heading, {
+        fontSize: 16,
+        bold: true,
+        color: theme.textPrimary,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.22,
+        y: topY + 0.74,
+        w: cardW - 0.44,
+        h: 0.68,
+        valign: 'top',
+      }
+    );
+    slide.addText(
+      buildPptxMathRuns(pillar.body, {
+        fontSize: 13,
+        color: theme.textMuted,
+        fontFace: 'Arial',
+      }),
+      {
+        x: cx + 0.22,
+        y: topY + 1.5,
+        w: cardW - 0.44,
+        h: cardH - 1.72,
+        valign: 'top',
+        lineSpacingMultiple: 1.32,
+      }
+    );
   });
 
   // Bottom Homework / Next Mission Action Bar

@@ -68,7 +68,7 @@ export const MathText: React.FC<MathTextProps> = memo(({ text, className = '' })
           return (
             <span
               key={idx}
-              className="inline-block align-baseline mx-0.5"
+              className="inline align-baseline mx-0.5"
               dangerouslySetInnerHTML={{ __html: html }}
             />
           );
