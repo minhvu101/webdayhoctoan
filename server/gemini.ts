@@ -1076,7 +1076,7 @@ QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
         },
       },
     },
-    { fallback: {} as LessonPlanData, maxFieldLen: 22000 }
+    { fallback: {} as LessonPlanData, maxFieldLen: 22000, fastMode: Boolean(process.env.VERCEL) }
   );
   return {
     ...parsed,
@@ -1705,6 +1705,7 @@ ${hasBinaryFiles ? '- Trường pdfDigest: tóm tắt ngắn gọn (≤ 1200 ký
       fallback: {},
       maxFieldLen: 3000,
       salvageObjectArrayKey: 'outline',
+      fastMode: Boolean(process.env.VERCEL),
     }
   );
 
@@ -2094,6 +2095,7 @@ ${SLIDE_JSON_CONCISENESS_RULES}`;
         fallback: {} as SlideDeckData,
         maxFieldLen: 4000,
         salvageObjectArrayKey: 'slides',
+        fastMode: Boolean(process.env.VERCEL),
       }
     );
 

@@ -708,7 +708,8 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         }
         if (!isFinal && chunkBuffer.length % (8 * 1024 * 1024) !== 0) {
           res.status(400).json({
-            error: 'Kích thước mảnh trung gian phải là bội số của 8 MiB (8.388.608 bytes).',
+            error:
+              'Trình duyệt đang giữ phiên bản trang web cũ trước lúc nâng cấp tải tệp 250 MB. Thầy/cô vui lòng bấm tải lại trang (F5 hoặc Ctrl+R) một lần rồi thực hiện lại nhé!',
           });
           return;
         }
