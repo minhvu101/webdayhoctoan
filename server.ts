@@ -2081,18 +2081,41 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   };
 
   app.post('/api/exams/prepare-matrix', requireTeacher, async (req: AuthedRequest, res) => {
-    const { title, matrix, strictMatrixMode } = req.body as {
+    const { title, matrix, strictMatrixMode, extraBankQuestions } = req.body as {
       title?: string;
       matrix?: MatrixRow[];
       strictMatrixMode?: boolean;
+      extraBankQuestions?: Question[];
     };
     if (!title?.trim() || !Array.isArray(matrix) || matrix.length === 0) {
       res.status(400).json({ error: 'Vui lòng nhập tên đề thi và ít nhất 1 dòng ma trận.' });
       return;
     }
     const db = getDb();
+    const mergedMap = new Map<string, Question>();
+    for (const q of db.questions) {
+      mergedMap.set(q.id, q);
+    }
+    if (!strictMatrixMode && Array.isArray(extraBankQuestions)) {
+      for (const raw of extraBankQuestions.slice(0, 500)) {
+        if (
+          raw &&
+          typeof raw === 'object' &&
+          typeof raw.id === 'string' &&
+          raw.id.trim().length > 0 &&
+          typeof raw.content === 'string' &&
+          raw.content.trim().length > 0 &&
+          typeof raw.topic === 'string' &&
+          typeof raw.grade === 'string' &&
+          typeof raw.difficulty === 'string' &&
+          !mergedMap.has(raw.id)
+        ) {
+          mergedMap.set(raw.id, raw);
+        }
+      }
+    }
     const { matched, matchedWithIndex, missingSlots } = await matchQuestionsFromBank(
-      db.questions,
+      Array.from(mergedMap.values()),
       matrix,
       { strictMatrixMode: Boolean(strictMatrixMode) }
     );

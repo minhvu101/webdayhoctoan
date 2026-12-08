@@ -554,6 +554,17 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
   );
   const [matrixLoading, setMatrixLoading] = useState(false);
   const [matrixProgress, setMatrixProgress] = useState<{ done: number; total: number } | null>(null);
+  const [matrixStatusNote, setMatrixStatusNote] = useState<string | null>(null);
+  const matrixCheckpointRef = useRef<{
+    signature: string;
+    prep: {
+      matchedCount: number;
+      matchedWithIndex: Array<{ question: Question; rowIndex: number }>;
+      missingSlots: Array<MatrixRow & { rowIndex: number }>;
+    };
+    expandedSlots: Array<MatrixRow & { rowIndex: number }>;
+    completedByBatch: Record<number, Array<{ question: Question; rowIndex: number }>>;
+  } | null>(null);
   const [strictMatrixMode, setStrictMatrixMode] = useState(false);
   const [includeVisuals, setIncludeVisuals] = useState(true);
   const [generatingVisualIds, setGeneratingVisualIds] = useState<Set<string>>(new Set());
@@ -1478,6 +1489,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     }
     setMatrixLoading(true);
     setMatrixProgress(null);
+    setMatrixStatusNote('Đang đối chiếu ngân hàng câu hỏi & chuẩn bị ma trận...');
     setError('');
     setNotice('');
     setPublishedExamPath(null);
@@ -1486,97 +1498,204 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       type IndexedSlot = MatrixRow & { rowIndex: number };
       type IndexedQuestionPair = { question: Question; rowIndex: number };
 
-      const prep = await apiFetch<{
-        matchedCount: number;
-        matchedWithIndex: IndexedQuestionPair[];
-        missingSlots: IndexedSlot[];
-      }>('/api/exams/prepare-matrix', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: examTitle,
-          matrix: matrixRows,
-          strictMatrixMode,
-        }),
+      const matrixSignature = JSON.stringify({
+        title: examTitle.trim(),
+        grade: examGrade,
+        strictMatrixMode,
+        includeVisuals,
+        rows: matrixRows,
       });
 
-      const expandedSlots: IndexedSlot[] = [];
-      for (const slot of prep.missingSlots) {
-        const qType = slot.questionType || 'mcq';
-        const maxPerBatch = qType === 'true_false' || qType === 'essay' ? 1 : 2;
-        let remaining = Math.max(1, Math.round(slot.count || 1));
-        while (remaining > 0) {
-          const take = Math.min(remaining, maxPerBatch);
-          expandedSlots.push({ ...slot, count: take });
-          remaining -= take;
+      let checkpoint = matrixCheckpointRef.current;
+      if (!checkpoint || checkpoint.signature !== matrixSignature) {
+        const targetGrades = new Set(matrixRows.map((r) => r.grade));
+        const candidatePool = !strictMatrixMode
+          ? allQuestionsPool
+              .filter((q) => targetGrades.has(q.grade))
+              .slice(0, 400)
+              .map((q) => ({
+                id: q.id,
+                grade: q.grade,
+                chapter: q.chapter,
+                topic: q.topic,
+                difficulty: q.difficulty,
+                questionType: q.questionType || 'mcq',
+                content: q.content,
+                options: q.options,
+                correctIndex: q.correctIndex,
+                trueFalseItems: q.trueFalseItems,
+                shortAnswer: q.shortAnswer,
+                points: q.points,
+                explanation: q.explanation,
+                solutionVisualSpec: q.solutionVisualSpec,
+                createdBy: q.createdBy,
+                createdByName: q.createdByName,
+                createdAt: q.createdAt,
+                source: q.source,
+              }))
+          : [];
+
+        const prep = await apiFetch<{
+          matchedCount: number;
+          matchedWithIndex: IndexedQuestionPair[];
+          missingSlots: IndexedSlot[];
+        }>('/api/exams/prepare-matrix', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: examTitle,
+            matrix: matrixRows,
+            strictMatrixMode,
+            extraBankQuestions: candidatePool,
+          }),
+        });
+
+        const expandedSlots: IndexedSlot[] = [];
+        for (const slot of prep.missingSlots) {
+          const qType = slot.questionType || 'mcq';
+          const maxPerBatch = qType === 'true_false' || qType === 'essay' ? 1 : 4;
+          let remaining = Math.max(1, Math.round(slot.count || 1));
+          while (remaining > 0) {
+            const take = Math.min(remaining, maxPerBatch);
+            expandedSlots.push({ ...slot, count: take });
+            remaining -= take;
+          }
         }
+
+        checkpoint = {
+          signature: matrixSignature,
+          prep,
+          expandedSlots,
+          completedByBatch: {},
+        };
+        matrixCheckpointRef.current = checkpoint;
       }
 
-      // Send 1 small slot per HTTP request so every Vercel serverless invocation completes fast (<6s)
+      const { prep, expandedSlots, completedByBatch } = checkpoint;
+      // Send 1 compact slot per HTTP request so every Vercel serverless invocation finishes quickly
       const batches: IndexedSlot[][] = expandedSlots.map((slot) => [slot]);
 
       const totalExpected =
         prep.matchedWithIndex.length + expandedSlots.reduce((sum, s) => sum + s.count, 0);
-      let completedQuestions = prep.matchedWithIndex.length;
-      setMatrixProgress({ done: completedQuestions, total: totalExpected });
 
-      const batchResults: IndexedQuestionPair[][] = new Array(batches.length).fill([]);
-      const concurrency = 2;
-      let cursor = 0;
+      const countCompleted = () =>
+        prep.matchedWithIndex.length +
+        Object.values(completedByBatch).reduce((sum, list) => sum + list.length, 0);
 
-      const workers = Array.from(
-        { length: Math.min(concurrency, batches.length) },
-        async () => {
-          while (cursor < batches.length) {
-            const batchIdx = cursor++;
-            const slots = batches[batchIdx];
-            const isEssayBatch = slots.some((s) => s.questionType === 'essay');
-            let lastErr: unknown = null;
-            let generatedBatch: IndexedQuestionPair[] | null = null;
+      setMatrixProgress({ done: countCompleted(), total: totalExpected });
 
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              try {
-                // If an essay with inline diagram schema failed twice, fallback to text-only on final attempt
-                const useVisualsThisAttempt =
-                  attempt === 3 && isEssayBatch ? false : includeVisuals;
-                const batchRes = await apiFetch<{
-                  generatedWithIndex: IndexedQuestionPair[];
-                }>('/api/exams/generate-slot-batch', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    title: examTitle,
-                    slots,
-                    includeVisuals: useVisualsThisAttempt,
-                  }),
-                });
-                generatedBatch = batchRes.generatedWithIndex || [];
-                lastErr = null;
-                break;
-              } catch (err) {
-                lastErr = err;
-                if (attempt < 3) {
-                  await new Promise((r) => setTimeout(r, attempt * 900));
-                }
-              }
-            }
+      const pendingIndices = batches
+        .map((_, idx) => idx)
+        .filter((idx) => !completedByBatch[idx]);
 
-            if (!generatedBatch) {
-              throw lastErr instanceof Error
-                ? lastErr
-                : new Error('Lỗi khi AI sinh một phần câu hỏi từ ma trận.');
-            }
+      const runSingleBatch = async (
+        batchIdx: number,
+        maxAttempts: number,
+        baseDelayMs: number
+      ): Promise<void> => {
+        const slots = batches[batchIdx];
+        const isEssayBatch = slots.some((s) => s.questionType === 'essay');
+        let lastErr: unknown = null;
 
-            batchResults[batchIdx] = generatedBatch;
-            completedQuestions += generatedBatch.length;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            // If an essay with inline diagram schema fails on earlier tries, fallback to text-only on final attempt
+            const useVisualsThisAttempt =
+              attempt === maxAttempts && isEssayBatch ? false : includeVisuals;
+            const batchRes = await apiFetch<{
+              generatedWithIndex: IndexedQuestionPair[];
+            }>('/api/exams/generate-slot-batch', {
+              method: 'POST',
+              body: JSON.stringify({
+                title: examTitle,
+                slots,
+                includeVisuals: useVisualsThisAttempt,
+              }),
+            });
+            completedByBatch[batchIdx] = batchRes.generatedWithIndex || [];
             setMatrixProgress({
-              done: Math.min(completedQuestions, totalExpected),
+              done: Math.min(countCompleted(), totalExpected),
               total: totalExpected,
             });
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < maxAttempts) {
+              await new Promise((r) => setTimeout(r, attempt * baseDelayMs));
+            }
           }
         }
-      );
-      await Promise.all(workers);
 
-      const generatedWithIndex = batchResults.flat();
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error('Máy chủ AI đang quá tải tạm thời.');
+      };
+
+      // Pass 1: parallel (concurrency 2) for pending batches; collect failed indices without discarding completed ones
+      const failedInPass1: Array<{ batchIdx: number; err: unknown }> = [];
+      if (pendingIndices.length > 0) {
+        setMatrixStatusNote(
+          countCompleted() > prep.matchedWithIndex.length
+            ? `Khôi phục ${countCompleted()} câu đã có · Đang sinh nốt ${pendingIndices.length} phần...`
+            : prep.matchedWithIndex.length > 0
+              ? `Đã ghép ${prep.matchedWithIndex.length} câu từ ngân hàng · AI đang sinh phần còn thiếu...`
+              : 'AI đang sinh song song các phần của đề thi...'
+        );
+        let cursor = 0;
+        const concurrency = 2;
+        const workers = Array.from(
+          { length: Math.min(concurrency, pendingIndices.length) },
+          async () => {
+            while (cursor < pendingIndices.length) {
+              const batchIdx = pendingIndices[cursor++];
+              try {
+                await runSingleBatch(batchIdx, 2, 1300);
+              } catch (err) {
+                failedInPass1.push({ batchIdx, err });
+              }
+            }
+          }
+        );
+        await Promise.all(workers);
+      }
+
+      // Pass 2: sequential rescue pass with 3s cooldown when transient 503 overload spikes hit Pass 1
+      let lastRescueError: unknown = null;
+      const stillFailedIndices: number[] = [];
+      if (failedInPass1.length > 0) {
+        setMatrixStatusNote(
+          `Máy chủ AI hơi bận, tự động chờ 3 giây rồi thử lại tuần tự ${failedInPass1.length} phần còn thiếu...`
+        );
+        await new Promise((r) => setTimeout(r, 3000));
+        for (let i = 0; i < failedInPass1.length; i += 1) {
+          const { batchIdx } = failedInPass1[i];
+          setMatrixStatusNote(
+            `Đang thử lại phần ${i + 1}/${failedInPass1.length} còn thiếu...`
+          );
+          try {
+            await runSingleBatch(batchIdx, 2, 2400);
+            if (i < failedInPass1.length - 1) {
+              await new Promise((r) => setTimeout(r, 600));
+            }
+          } catch (err) {
+            lastRescueError = err;
+            stillFailedIndices.push(batchIdx);
+          }
+        }
+      }
+
+      if (stillFailedIndices.length > 0) {
+        const savedSoFar = countCompleted();
+        const reason =
+          lastRescueError instanceof Error
+            ? lastRescueError.message
+            : 'Máy chủ AI đang quá tải tạm thời.';
+        throw new Error(
+          `Đã sinh & lưu tạm ${savedSoFar}/${totalExpected} câu. Còn ${stillFailedIndices.length} phần chưa sinh xong vì: ${reason} — Thầy/cô đợi 10–15 giây rồi bấm lại nút "Sinh Đề Thi Theo Ma Trận", hệ thống sẽ giữ nguyên ${savedSoFar} câu đã có và chỉ sinh nốt phần còn thiếu!`
+        );
+      }
+
+      setMatrixStatusNote('Đang ghép đề thi hoàn chỉnh & lưu lên hệ thống...');
+      const generatedWithIndex = batches.flatMap((_, idx) => completedByBatch[idx] || []);
       const res = await apiFetch<{
         exam: Exam & { questions?: Question[] };
         matchedQuestions?: Question[];
@@ -1648,6 +1767,9 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
         }
       }
 
+      // Exam finalized cleanly; clear temporary checkpoint
+      matrixCheckpointRef.current = null;
+
       let autoPath = '';
       if (autoPublishExam) {
         try {
@@ -1691,6 +1813,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     } finally {
       setMatrixLoading(false);
       setMatrixProgress(null);
+      setMatrixStatusNote(null);
     }
   };
 
@@ -3930,6 +4053,11 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
             </label>
 
             <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+              {matrixLoading && matrixStatusNote && (
+                <span className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
+                  {matrixStatusNote}
+                </span>
+              )}
               <button
                 type="button"
                 disabled={matrixLoading || matrixRows.length === 0}

@@ -451,13 +451,15 @@ function buildAdaptiveModelPlan(fastMode = false): ModelStage[] {
   if (fastMode) {
     if (primaryHot && !fallbackHot) {
       return [
-        { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 650 },
-        { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 900 },
+        { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 1200 },
+        { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 1800 },
+        { model: FALLBACK_MODEL, maxAttempts: 1, stripThinking: true, baseDelayMs: 2200 },
       ];
     }
     return [
-      { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 650 },
-      { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 750 },
+      { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 1200 },
+      { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 1400 },
+      { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 2200 },
     ];
   }
 
