@@ -642,7 +642,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         })
       );
 
-      res.json({ uploadSession, directUploadUrl: uploadUrl });
+      res.json({ uploadSession });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Không thể khởi tạo phiên tải tệp lớn.',
@@ -813,6 +813,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
                 mimeType: resolvedMime,
                 fileUri: doc.fileUri,
               });
+              if (doc.rawText && doc.rawText.trim()) {
+                extractedTexts.push(
+                  `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+                );
+              }
               referenceNames.push(doc.fileName);
             } else if (doc.contentBase64) {
               binaryFiles.push({
@@ -820,6 +825,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
                 mimeType: resolvedMime,
                 dataBase64: doc.contentBase64,
               });
+              if (doc.rawText && doc.rawText.trim()) {
+                extractedTexts.push(
+                  `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+                );
+              }
               referenceNames.push(doc.fileName);
             }
           } else {
@@ -962,6 +972,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
               mimeType: resolvedMime,
               fileUri: doc.fileUri,
             });
+            if (doc.rawText && doc.rawText.trim()) {
+              extractedTexts.push(
+                `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+              );
+            }
             referenceNames.push(doc.fileName);
           } else if (doc.contentBase64) {
             binaryFiles.push({
@@ -969,6 +984,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
               mimeType: resolvedMime,
               dataBase64: doc.contentBase64,
             });
+            if (doc.rawText && doc.rawText.trim()) {
+              extractedTexts.push(
+                `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+              );
+            }
             referenceNames.push(doc.fileName);
           }
         } else {

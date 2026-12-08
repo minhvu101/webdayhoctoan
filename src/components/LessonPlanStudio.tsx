@@ -15,7 +15,12 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile, uploadFileInChunksToGemini } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial, type AutoClassificationResult } from '../lib/autoClassify.ts';
-import { extractDocxInBrowser, fileToBase64, prepareImageForUpload } from '../lib/clientDocExtractor.ts';
+import {
+  extractDocxInBrowser,
+  fileToBase64,
+  prepareImageForUpload,
+  prepareLargePdfForGemini,
+} from '../lib/clientDocExtractor.ts';
 import { MathText } from './MathText.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type { GradeLevel, LessonPlanData, ReferenceDocumentInput, User } from '../types.ts';
@@ -31,6 +36,7 @@ interface AttachedFile extends ReferenceDocumentInput {
   sizeBytes: number;
   kind: 'pdf' | 'image' | 'docx' | 'text';
   rawFile?: File;
+  cachedTopic?: string;
 }
 
 const MAX_FILES = 3;
@@ -211,38 +217,65 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
       for (let i = 0; i < preparedFiles.length; i++) {
         const f = preparedFiles[i];
         if ((f.kind === 'pdf' || f.kind === 'image') && f.rawFile) {
-          if (f.fileUri) continue;
+          const isLargePdf = f.kind === 'pdf' && f.sizeBytes > 3 * 1024 * 1024;
+          const topicKey = topic.trim().toLowerCase();
+          if (f.fileUri && (!isLargePdf || f.cachedTopic === topicKey)) continue;
 
           const shouldUseChunkedUpload =
             f.sizeBytes > INLINE_BINARY_THRESHOLD_BYTES ||
             inlineBinaryBudgetBytes + f.sizeBytes > 1.8 * 1024 * 1024;
 
           if (shouldUseChunkedUpload) {
+            let blobToUpload: Blob = f.rawFile;
+            let uploadMime = f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg');
+            let pdfDigestText = f.rawText || '';
+
+            if (isLargePdf) {
+              const pdfPrep = await prepareLargePdfForGemini(f.rawFile, topic, (stageText) => {
+                setUploadStatus(stageText);
+              });
+              blobToUpload = pdfPrep.uploadBlob;
+              uploadMime = pdfPrep.uploadMimeType;
+              if (pdfPrep.extractedText) {
+                pdfDigestText = pdfPrep.extractedText;
+              }
+            }
+
             setUploadStatus(`Đang tải tài liệu "${f.fileName}" lên AI (0%)...`);
             const uploaded = await uploadFileInChunksToGemini(
-              f.rawFile,
+              blobToUpload,
               f.fileName,
-              f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg'),
+              uploadMime,
               (pct, phase) => {
                 setUploadStatus(
                   phase === 'processing' || pct >= 99
                     ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
                     : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`
                 );
-              }
+              },
+              topic
             );
+            const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
             preparedFiles[i] = {
               ...f,
               fileUri: uploaded.fileUri,
               mimeType: uploaded.mimeType,
               contentBase64: undefined,
+              ...(finalText ? { rawText: finalText } : {}),
+              cachedTopic: topicKey,
             };
             // Cache fileUri on component state so subsequent runs skip re-uploading
             const cachedId = f.id;
             setAttachedFiles((prev) =>
               prev.map((item) =>
                 item.id === cachedId
-                  ? { ...item, fileUri: uploaded.fileUri, mimeType: uploaded.mimeType }
+                  ? {
+                      ...item,
+                      fileUri: uploaded.fileUri,
+                      mimeType: uploaded.mimeType,
+                      ...(finalText ? { rawText: finalText } : {}),
+                      cachedTopic: topicKey,
+                    }
                   : item
               )
             );

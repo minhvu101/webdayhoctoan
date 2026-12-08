@@ -33,6 +33,7 @@ import {
   extractPptxInBrowser,
   fileToBase64,
   prepareImageForUpload,
+  prepareLargePdfForGemini,
 } from '../lib/clientDocExtractor.ts';
 import { prepareDeckImagesForPptx } from '../lib/mathDiagramSvg.ts';
 import {
@@ -72,6 +73,7 @@ interface AttachedSlideSource extends ReferenceDocumentInput {
   rawFile?: File;
   metaNote?: string;
   extractedImages?: ExtractedDocImage[];
+  cachedTopic?: string;
 }
 
 const MAX_FILES = 3;
@@ -442,22 +444,43 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
       for (let i = 0; i < preparedFiles.length; i += 1) {
         const f = preparedFiles[i];
         if ((f.kind === 'pdf' || f.kind === 'image') && f.rawFile) {
-          if (f.fileUri) continue;
+          const isLargePdf = f.kind === 'pdf' && f.sizeBytes > 3 * 1024 * 1024;
+          const topicKey = topic.trim().toLowerCase();
+          if (f.fileUri && (!isLargePdf || f.cachedTopic === topicKey)) continue;
 
           const shouldUseChunkedUpload =
             f.sizeBytes > INLINE_PDF_THRESHOLD_BYTES ||
             inlineBinaryBudgetBytes + f.sizeBytes > MAX_TOTAL_BINARY_BYTES;
 
           if (shouldUseChunkedUpload) {
+            let blobToUpload: Blob = f.rawFile;
+            let uploadMime = f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg');
+            let pdfDigestText = f.rawText || '';
+
+            if (isLargePdf) {
+              const pdfPrep = await prepareLargePdfForGemini(f.rawFile, topic, (stageText) => {
+                setGenProgress({
+                  stage: stageText,
+                  completed: 0,
+                  total: safeCount,
+                });
+              });
+              blobToUpload = pdfPrep.uploadBlob;
+              uploadMime = pdfPrep.uploadMimeType;
+              if (pdfPrep.extractedText) {
+                pdfDigestText = pdfPrep.extractedText;
+              }
+            }
+
             setGenProgress({
               stage: `Đang tải tài liệu "${f.fileName}" lên AI (0%)...`,
               completed: 0,
               total: safeCount,
             });
             const uploaded = await uploadFileInChunksToGemini(
-              f.rawFile,
+              blobToUpload,
               f.fileName,
-              f.mimeType || (f.kind === 'pdf' ? 'application/pdf' : 'image/jpeg'),
+              uploadMime,
               (pct, phase) => {
                 setGenProgress({
                   stage:
@@ -467,19 +490,29 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                   completed: 0,
                   total: safeCount,
                 });
-              }
+              },
+              topic
             );
+            const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
             preparedFiles[i] = {
               ...f,
               fileUri: uploaded.fileUri,
               mimeType: uploaded.mimeType,
               contentBase64: undefined,
+              ...(finalText ? { rawText: finalText } : {}),
+              cachedTopic: topicKey,
             };
             const cachedId = f.id;
             setAttachedFiles((prev) =>
               prev.map((item) =>
                 item.id === cachedId
-                  ? { ...item, fileUri: uploaded.fileUri, mimeType: uploaded.mimeType }
+                  ? {
+                      ...item,
+                      fileUri: uploaded.fileUri,
+                      mimeType: uploaded.mimeType,
+                      ...(finalText ? { rawText: finalText } : {}),
+                      cachedTopic: topicKey,
+                    }
                   : item
               )
             );

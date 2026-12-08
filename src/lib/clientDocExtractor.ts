@@ -396,3 +396,314 @@ export async function prepareImageForUpload(
     URL.revokeObjectURL(objectUrl);
   }
 }
+
+export async function compressImageBlobToMaxBytes(
+  file: Blob,
+  maxBytes = 3 * 1024 * 1024
+): Promise<{ blob: Blob; mimeType: string }> {
+  if (file.size <= maxBytes || typeof document === 'undefined' || typeof Image === 'undefined') {
+    return { blob: file, mimeType: file.type || 'image/jpeg' };
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Không thể đọc ảnh tải lên.'));
+      image.src = objectUrl;
+    });
+
+    const attempts = [
+      { maxDim: 2200, quality: 0.85 },
+      { maxDim: 1700, quality: 0.78 },
+      { maxDim: 1300, quality: 0.72 },
+    ];
+
+    for (const cfg of attempts) {
+      const scale = Math.min(1, cfg.maxDim / Math.max(img.width, img.height, 1));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) break;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const compressedBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', cfg.quality)
+      );
+      if (compressedBlob && compressedBlob.size <= maxBytes) {
+        return { blob: compressedBlob, mimeType: 'image/jpeg' };
+      }
+    }
+
+    return { blob: file, mimeType: file.type || 'image/jpeg' };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function normalizeVietnameseForMatch(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const PDF_SINGLE_CHUNK_TARGET_BYTES = 3 * 1024 * 1024; // 3.0 MiB (always fits single finalize chunk under Vercel 4.5 MB limit)
+
+/**
+ * Extracts text across all pages of a large PDF (up to 250 MB) directly in the browser,
+ * locates pages best matching the teacher's topic, and produces a focused <= 3.0 MiB PDF subset
+ * (falling back to JPEG-rendered pages for heavy scanned PDFs) so upload never hits CORS, 413, or 8 MiB chunk limits.
+ */
+export async function prepareLargePdfForGemini(
+  file: File,
+  topicHint?: string,
+  onProgress?: (stageText: string) => void
+): Promise<{
+  uploadBlob: Blob;
+  uploadMimeType: string;
+  extractedText: string;
+  totalPages: number;
+  selectedPages: number[];
+}> {
+  if (file.size <= PDF_SINGLE_CHUNK_TARGET_BYTES) {
+    return {
+      uploadBlob: file,
+      uploadMimeType: 'application/pdf',
+      extractedText: '',
+      totalPages: 0,
+      selectedPages: [],
+    };
+  }
+
+  onProgress?.(`Đang đọc & phân tích nội dung "${file.name}" trên máy...`);
+
+  const [{ default: workerUrl }, pdfjsLib, { PDFDocument }] = await Promise.all([
+    import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    import('pdfjs-dist'),
+    import('pdf-lib'),
+  ]);
+
+  if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+  }
+
+  const rawBuffer = await file.arrayBuffer();
+  const pdfJsBytes = new Uint8Array(rawBuffer.slice(0));
+  const pdfLibBytes = new Uint8Array(rawBuffer);
+
+  const loadingTask = pdfjsLib.getDocument({ data: pdfJsBytes });
+  const pdfDoc = await loadingTask.promise;
+  const totalPages = pdfDoc.numPages;
+
+  const maxPagesToScan = Math.min(totalPages, 350);
+  const pageTexts: string[] = new Array(maxPagesToScan).fill('');
+
+  for (let p = 1; p <= maxPagesToScan; p += 1) {
+    if (p === 1 || p % 20 === 0 || p === maxPagesToScan) {
+      onProgress?.(`Đang quét nội dung trang ${p}/${maxPagesToScan} của "${file.name}"...`);
+    }
+    try {
+      const page = await pdfDoc.getPage(p);
+      const content = await page.getTextContent();
+      const text = content.items
+        .map((it) => ('str' in it && typeof it.str === 'string' ? it.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      pageTexts[p - 1] = text;
+    } catch {
+      pageTexts[p - 1] = '';
+    }
+  }
+
+  const normTopic = normalizeVietnameseForMatch(topicHint || '');
+  const topicWords = Array.from(
+    new Set(
+      normTopic
+        .split(' ')
+        .filter((w) => w.length >= 2 && !['toan', 'lop', 'bai', 'chuong', 'phan', 'on', 'tap'].includes(w))
+    )
+  );
+
+  const scores = pageTexts.map((txt, idx) => {
+    if (!txt) return 0;
+    const norm = normalizeVietnameseForMatch(txt);
+    let score = 0;
+    if (normTopic.length >= 4 && norm.includes(normTopic)) {
+      score += 35;
+    }
+    if (topicWords.length > 0) {
+      const head = norm.slice(0, 260);
+      for (const w of topicWords) {
+        if (norm.includes(w)) score += 3;
+        if (head.includes(w)) score += 5;
+      }
+    }
+    if (idx < 8 && norm.includes('muc luc')) {
+      score += 8;
+    }
+    return score;
+  });
+
+  const maxScore = Math.max(0, ...scores);
+  const selectedSet = new Set<number>();
+
+  if (maxScore >= 6) {
+    const ranked = scores
+      .map((s, idx) => ({ s, idx }))
+      .filter((x) => x.s > 0)
+      .sort((a, b) => b.s - a.s);
+
+    // Pick top matching pages plus continuous following pages so full lesson sections stay intact
+    for (const item of ranked.slice(0, 6)) {
+      for (let delta = 0; delta <= 3; delta += 1) {
+        const pageIdx = item.idx + delta;
+        if (pageIdx >= 0 && pageIdx < maxPagesToScan) {
+          selectedSet.add(pageIdx);
+        }
+      }
+      if (selectedSet.size >= 14) break;
+    }
+    // Include TOC pages 1-4 if space remains
+    for (let i = 0; i < Math.min(4, maxPagesToScan) && selectedSet.size < 16; i += 1) {
+      if (pageTexts[i].length > 30) selectedSet.add(i);
+    }
+  } else {
+    // Generic topic or image-only PDF: keep opening pages + evenly spaced pages across the book
+    const targetSampleCount = Math.min(12, maxPagesToScan);
+    for (let i = 0; i < targetSampleCount; i += 1) {
+      const idx =
+        targetSampleCount <= 1
+          ? 0
+          : Math.round((i * (maxPagesToScan - 1)) / (targetSampleCount - 1));
+      selectedSet.add(idx);
+    }
+  }
+
+  const selectedIndices = Array.from(selectedSet).sort((a, b) => a - b);
+  const selectedPages = selectedIndices.map((i) => i + 1);
+
+  // Build concise text digest from selected pages + TOC (up to 36,000 chars)
+  const textParts: string[] = [];
+  let charBudget = 36000;
+  for (const idx of selectedIndices) {
+    const t = pageTexts[idx];
+    if (!t) continue;
+    const entry = `[Trang ${idx + 1}/${totalPages}]\n${t}`;
+    if (entry.length > charBudget) break;
+    textParts.push(entry);
+    charBudget -= entry.length;
+  }
+  const extractedText = textParts.join('\n\n');
+
+  onProgress?.(`Đang trích ${selectedPages.length} trang trọng tâm để gửi AI nhanh (< 3 MB)...`);
+
+  // Create a <= 3.0 MiB focused PDF with pdf-lib
+  try {
+    const srcDoc = await PDFDocument.load(pdfLibBytes, { ignoreEncryption: true });
+    const tryCounts = [
+      selectedIndices.length,
+      Math.min(8, selectedIndices.length),
+      Math.min(5, selectedIndices.length),
+      Math.min(3, selectedIndices.length),
+      1,
+    ];
+
+    // Sort indices by highest relevance first when trimming count
+    const relevanceOrder = [...selectedIndices].sort((a, b) => scores[b] - scores[a]);
+
+    for (const keepCount of tryCounts) {
+      if (keepCount <= 0) continue;
+      const subset = relevanceOrder.slice(0, keepCount).sort((a, b) => a - b);
+      const outDoc = await PDFDocument.create();
+      const copied = await outDoc.copyPages(srcDoc, subset);
+      copied.forEach((p) => outDoc.addPage(p));
+      const outBytes = await outDoc.save();
+      if (outBytes.byteLength <= PDF_SINGLE_CHUNK_TARGET_BYTES) {
+        return {
+          uploadBlob: new Blob([new Uint8Array(outBytes)], { type: 'application/pdf' }),
+          uploadMimeType: 'application/pdf',
+          extractedText,
+          totalPages,
+          selectedPages: subset.map((i) => i + 1),
+        };
+      }
+    }
+
+    // Fallback for heavy scanned PDFs where even 1 raw page exceeds 3 MiB:
+    // render matching pages via canvas into crisp compressed JPEGs packed into a <= 3 MiB PDF.
+    const renderAttempts = [
+      { count: 4, maxDim: 1200, quality: 0.78 },
+      { count: 2, maxDim: 960, quality: 0.68 },
+      { count: 1, maxDim: 860, quality: 0.62 },
+    ];
+    for (const cfg of renderAttempts) {
+      const renderDoc = await PDFDocument.create();
+      const pagesToRender = relevanceOrder.slice(0, cfg.count).sort((a, b) => a - b);
+      for (const idx of pagesToRender) {
+        const page = await pdfDoc.getPage(idx + 1);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const scale = Math.min(1.6, cfg.maxDim / Math.max(baseViewport.width, baseViewport.height, 1));
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        const jpegDataUrl = canvas.toDataURL('image/jpeg', cfg.quality);
+        const jpegBase64 = jpegDataUrl.split(',')[1] || '';
+        const binStr = atob(jpegBase64);
+        const jpegBytes = new Uint8Array(binStr.length);
+        for (let k = 0; k < binStr.length; k += 1) {
+          jpegBytes[k] = binStr.charCodeAt(k);
+        }
+        const jpgImg = await renderDoc.embedJpg(jpegBytes);
+        const newPage = renderDoc.addPage([jpgImg.width, jpgImg.height]);
+        newPage.drawImage(jpgImg, { x: 0, y: 0, width: jpgImg.width, height: jpgImg.height });
+      }
+      const renderedPdfBytes = await renderDoc.save();
+      if (
+        renderedPdfBytes.byteLength <= PDF_SINGLE_CHUNK_TARGET_BYTES ||
+        cfg === renderAttempts[renderAttempts.length - 1]
+      ) {
+        return {
+          uploadBlob: new Blob([new Uint8Array(renderedPdfBytes)], { type: 'application/pdf' }),
+          uploadMimeType: 'application/pdf',
+          extractedText,
+          totalPages,
+          selectedPages: pagesToRender.map((i) => i + 1),
+        };
+      }
+    }
+
+    return {
+      uploadBlob: file,
+      uploadMimeType: 'application/pdf',
+      extractedText,
+      totalPages,
+      selectedPages,
+    };
+  } finally {
+    const destroyFn = (pdfDoc as unknown as { destroy?: () => Promise<void> }).destroy;
+    if (typeof destroyFn === 'function') {
+      void destroyFn.call(pdfDoc);
+    } else {
+      void loadingTask.destroy();
+    }
+  }
+}
+

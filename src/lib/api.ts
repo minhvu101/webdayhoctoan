@@ -183,231 +183,158 @@ export async function apiFetch<T>(
 }
 
 const GEMINI_PROXY_SINGLE_CHUNK_MAX = Math.floor(3.5 * 1024 * 1024); // <= 3.5 MiB fits comfortably in Vercel's 4.5 MB limit as a single finalize chunk
-const GEMINI_DIRECT_CHUNK_BYTES = 8 * 1024 * 1024; // Exact 8 MiB (8,388,608 bytes) required by Google UploadServer for intermediate chunks
-
-function isValidDirectGeminiUploadUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'generativelanguage.googleapis.com' &&
-      parsed.pathname.startsWith('/upload/') &&
-      !parsed.searchParams.has('key')
-    );
-  } catch {
-    return false;
-  }
-}
 
 export async function uploadFileInChunksToGemini(
   blob: Blob,
   fileName: string,
   mimeType: string,
-  onProgress?: (percent: number, phase?: 'uploading' | 'processing' | 'active') => void
-): Promise<{ fileUri: string; mimeType: string }> {
-  const totalBytes = blob.size;
-  if (totalBytes <= 0) {
+  onProgress?: (percent: number, phase?: 'uploading' | 'processing' | 'active') => void,
+  topicHint?: string
+): Promise<{ fileUri: string; mimeType: string; extractedText?: string }> {
+  if (blob.size <= 0) {
     throw new Error(`Tệp "${fileName}" bị rỗng.`);
   }
 
-  const { uploadSession, directUploadUrl } = await apiFetch<{
+  let uploadBlob: Blob = blob;
+  let effectiveMime = mimeType;
+  let extractedText = '';
+
+  if (uploadBlob.size > GEMINI_PROXY_SINGLE_CHUNK_MAX) {
+    const lowerName = fileName.toLowerCase();
+    const isPdf = effectiveMime === 'application/pdf' || lowerName.endsWith('.pdf');
+    const isImage = effectiveMime.startsWith('image/');
+
+    if (isPdf) {
+      const { prepareLargePdfForGemini } = await import('./clientDocExtractor.ts');
+      const pdfFile =
+        blob instanceof File
+          ? blob
+          : new File([blob], fileName, { type: 'application/pdf' });
+      const prepared = await prepareLargePdfForGemini(pdfFile, topicHint);
+      uploadBlob = prepared.uploadBlob;
+      effectiveMime = prepared.uploadMimeType;
+      extractedText = prepared.extractedText;
+    } else if (isImage) {
+      const { compressImageBlobToMaxBytes } = await import('./clientDocExtractor.ts');
+      const compressed = await compressImageBlobToMaxBytes(uploadBlob, 3 * 1024 * 1024);
+      uploadBlob = compressed.blob;
+      effectiveMime = compressed.mimeType;
+    }
+  }
+
+  if (uploadBlob.size > GEMINI_PROXY_SINGLE_CHUNK_MAX) {
+    throw new Error(
+      `Tệp "${fileName}" sau khi tối ưu vẫn vượt quá giới hạn 3,5 MB mỗi lượt gửi. Thầy/cô vui lòng tách bớt trang hoặc chọn tệp nhỏ hơn nhé!`
+    );
+  }
+
+  const totalBytes = uploadBlob.size;
+
+  const { uploadSession } = await apiFetch<{
     uploadSession: string;
-    directUploadUrl?: string;
   }>('/api/uploads/gemini/start', {
     method: 'POST',
     body: JSON.stringify({
       fileName,
-      mimeType,
+      mimeType: effectiveMime,
       totalBytes,
     }),
   });
 
-  onProgress?.(1, 'uploading');
+  onProgress?.(10, 'uploading');
 
-  let finalResult: { status: string; fileName?: string; fileUri?: string; mimeType?: string } | null =
-    null;
+  let chunkResData: {
+    status?: string;
+    fileName?: string;
+    fileUri?: string;
+    mimeType?: string;
+  } | null = null;
+  let lastChunkErr: unknown = null;
 
-  const canDirectUpload =
-    typeof directUploadUrl === 'string' && isValidDirectGeminiUploadUrl(directUploadUrl);
-
-  if (totalBytes > GEMINI_PROXY_SINGLE_CHUNK_MAX && canDirectUpload) {
-    // Large files (> 3.5 MiB, up to 250 MB): upload directly to Google's ephemeral session URL
-    // in exact 8 MiB (8,388,608 bytes) chunks — satisfies Google's 8 MiB granularity AND bypasses Vercel's 4.5 MB limit!
-    let offset = 0;
-    while (offset < totalBytes) {
-      const end = Math.min(offset + GEMINI_DIRECT_CHUNK_BYTES, totalBytes);
-      const slice = blob.slice(offset, end);
-      const isFinal = end >= totalBytes;
-
-      let chunkSucceeded = false;
-      let lastDirectErr: unknown = null;
-
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        try {
-          const res = await fetch(directUploadUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'X-Goog-Upload-Offset': String(offset),
-              'X-Goog-Upload-Command': isFinal ? 'upload, finalize' : 'upload',
-            },
-            body: slice,
-          });
-
-          if (!res.ok) {
-            const errText = await res.text().catch(() => '');
-            const isTransient = res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429;
-            if (isTransient && attempt < 3) {
-              await new Promise((r) => setTimeout(r, attempt * 1500));
-              continue;
-            }
-            throw new Error(`Lỗi đẩy mảnh dữ liệu lên AI (${res.status}): ${errText.slice(0, 180)}`);
-          }
-
-          if (isFinal) {
-            const payload = (await res.json().catch(() => ({}))) as {
-              file?: {
-                name?: string;
-                uri?: string;
-                mimeType?: string;
-                state?: string;
-              };
-            };
-            const fileMeta = payload.file;
-            if (!fileMeta?.uri) {
-              throw new Error('Máy chủ AI chưa trả về định danh tệp sau khi tải xong.');
-            }
-            const stateLower = (fileMeta.state || 'ACTIVE').toLowerCase();
-            finalResult = {
-              status: stateLower === 'processing' ? 'processing' : 'active',
-              fileName: fileMeta.name,
-              fileUri: fileMeta.uri,
-              mimeType: fileMeta.mimeType || mimeType,
-            };
-          }
-
-          chunkSucceeded = true;
-          lastDirectErr = null;
-          break;
-        } catch (err) {
-          lastDirectErr = err;
-          if (isNetworkFetchError(err) && attempt < 3) {
-            await new Promise((r) => setTimeout(r, attempt * 1500));
-            continue;
-          }
-          break;
-        }
-      }
-
-      if (!chunkSucceeded) {
-        if (isNetworkFetchError(lastDirectErr)) {
-          throw new Error(
-            'Kết nối tới máy chủ lưu trữ AI bị gián đoạn khi đang tải tệp lớn. Thầy/cô vui lòng kiểm tra mạng và bấm thử lại nhé!'
-          );
-        }
-        throw lastDirectErr instanceof Error
-          ? lastDirectErr
-          : new Error('Lỗi tải mảnh dữ liệu lớn lên máy chủ AI.');
-      }
-
-      offset = end;
-      onProgress?.(Math.min(99, Math.round((offset / totalBytes) * 100)), 'uploading');
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const token = getAuthToken();
+    const headers = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'X-Requested-With': 'XMLHttpRequest',
+      'x-upload-session': uploadSession,
+      'x-upload-offset': '0',
+      'x-upload-final': '1',
+    });
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
     }
-  } else {
-    // Compact files (<= 3.5 MiB) upload in 1 single finalize request through backend proxy
-    let chunkResData: {
-      status?: string;
-      fileName?: string;
-      fileUri?: string;
-      mimeType?: string;
-    } | null = null;
-    let lastChunkErr: unknown = null;
 
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      const token = getAuthToken();
-      const headers = new Headers({
-        'Content-Type': 'application/octet-stream',
-        'X-Requested-With': 'XMLHttpRequest',
-        'x-upload-session': uploadSession,
-        'x-upload-offset': '0',
-        'x-upload-final': '1',
+    try {
+      const res = await fetch('/api/uploads/gemini/chunk', {
+        method: 'POST',
+        headers,
+        body: uploadBlob,
+        credentials: 'include',
       });
-      if (token) {
-        headers.set('Authorization', `Bearer ${token}`);
+
+      const rawText = await res.text();
+      let parsed: {
+        error?: string;
+        status?: string;
+        fileName?: string;
+        fileUri?: string;
+        mimeType?: string;
+      } = {};
+      try {
+        parsed = JSON.parse(rawText) as typeof parsed;
+      } catch {
+        parsed = {};
       }
 
-      try {
-        const res = await fetch('/api/uploads/gemini/chunk', {
-          method: 'POST',
-          headers,
-          body: blob,
-          credentials: 'include',
-        });
-
-        const rawText = await res.text();
-        let parsed: {
-          error?: string;
-          status?: string;
-          fileName?: string;
-          fileUri?: string;
-          mimeType?: string;
-        } = {};
-        try {
-          parsed = JSON.parse(rawText) as typeof parsed;
-        } catch {
-          parsed = {};
-        }
-
-        if (!res.ok) {
-          if (res.status === 401 && attempt === 1) {
-            const refreshedToken = await refreshSessionToken();
-            if (refreshedToken) {
-              continue;
-            }
-          }
-          const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
-          if (isTransientStatus && attempt < 3) {
-            await new Promise((r) => setTimeout(r, attempt * 1200));
+      if (!res.ok) {
+        if (res.status === 401 && attempt === 1) {
+          const refreshedToken = await refreshSessionToken();
+          if (refreshedToken) {
             continue;
           }
-          if (res.status === 413) {
-            throw new Error('Mảnh tải lên vượt quá giới hạn máy chủ. Vui lòng thử lại.');
-          }
-          throw new Error(parsed.error || `Lỗi tải tệp lên AI (${res.status}).`);
         }
-
-        chunkResData = parsed;
-        lastChunkErr = null;
-        break;
-      } catch (err) {
-        lastChunkErr = err;
-        if (isNetworkFetchError(err) && attempt < 3) {
+        const isTransientStatus = res.status === 502 || res.status === 503 || res.status === 504;
+        if (isTransientStatus && attempt < 3) {
           await new Promise((r) => setTimeout(r, attempt * 1200));
           continue;
         }
-        break;
+        if (res.status === 413) {
+          throw new Error('Dữ liệu tải lên vượt quá giới hạn máy chủ. Vui lòng thử lại.');
+        }
+        throw new Error(parsed.error || `Lỗi tải tệp lên AI (${res.status}).`);
       }
-    }
 
-    if (!chunkResData) {
-      if (isNetworkFetchError(lastChunkErr)) {
-        throw new Error(formatNetworkFetchError('/api/uploads/gemini/chunk'));
+      chunkResData = parsed;
+      lastChunkErr = null;
+      break;
+    } catch (err) {
+      lastChunkErr = err;
+      if (isNetworkFetchError(err) && attempt < 3) {
+        await new Promise((r) => setTimeout(r, attempt * 1200));
+        continue;
       }
-      throw lastChunkErr instanceof Error
-        ? lastChunkErr
-        : new Error('Lỗi tải tệp lên AI.');
+      break;
     }
-
-    onProgress?.(99, 'uploading');
-    finalResult = {
-      status: chunkResData.status || 'active',
-      fileName: chunkResData.fileName,
-      fileUri: chunkResData.fileUri,
-      mimeType: chunkResData.mimeType,
-    };
   }
 
-  if (!finalResult?.fileUri) {
+  if (!chunkResData) {
+    if (isNetworkFetchError(lastChunkErr)) {
+      throw new Error(formatNetworkFetchError('/api/uploads/gemini/chunk'));
+    }
+    throw lastChunkErr instanceof Error
+      ? lastChunkErr
+      : new Error('Lỗi tải tệp lên AI.');
+  }
+
+  onProgress?.(99, 'uploading');
+  const finalResult = {
+    status: chunkResData.status || 'active',
+    fileName: chunkResData.fileName,
+    fileUri: chunkResData.fileUri,
+    mimeType: chunkResData.mimeType,
+  };
+
+  if (!finalResult.fileUri) {
     throw new Error('Không nhận được định danh tệp từ máy chủ AI sau khi tải xong.');
   }
 
@@ -436,7 +363,8 @@ export async function uploadFileInChunksToGemini(
   onProgress?.(100, 'active');
   return {
     fileUri: finalResult.fileUri,
-    mimeType: finalResult.mimeType || mimeType,
+    mimeType: finalResult.mimeType || effectiveMime,
+    ...(extractedText ? { extractedText } : {}),
   };
 }
 
