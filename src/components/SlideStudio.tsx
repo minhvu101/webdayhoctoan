@@ -647,24 +647,42 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           subChunk: SlideOutlineItemClient[],
           refSlice?: string
         ): Promise<SlideItem[] | null> => {
-          try {
-            const chunkRes = await apiFetch<{ slides?: SlideItem[] }>('/api/ai/slides/chunk', {
-              method: 'POST',
-              body: JSON.stringify({
-                topic: outlineData.topic || topic,
-                grade: outlineData.grade || grade,
-                totalSlides: safeCount,
-                chunk: subChunk,
-                extraNotes: extraNotes.trim() || undefined,
-                referenceSlice: refSlice,
-                availableImages: availableImages.length > 0 ? availableImages : undefined,
-              }),
-            });
-            if (Array.isArray(chunkRes?.slides) && chunkRes.slides.length > 0) {
-              return chunkRes.slides;
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            try {
+              const chunkRes = await apiFetch<{ slides?: SlideItem[] }>('/api/ai/slides/chunk', {
+                method: 'POST',
+                body: JSON.stringify({
+                  topic: outlineData.topic || topic,
+                  grade: outlineData.grade || grade,
+                  totalSlides: safeCount,
+                  chunk: subChunk,
+                  extraNotes: extraNotes.trim() || undefined,
+                  referenceSlice: refSlice,
+                  availableImages: availableImages.length > 0 ? availableImages : undefined,
+                }),
+              });
+              if (Array.isArray(chunkRes?.slides) && chunkRes.slides.length > 0) {
+                return chunkRes.slides;
+              }
+              return null;
+            } catch (err) {
+              const errStatus = (err as { status?: number })?.status;
+              const msg = (err instanceof Error ? err.message : '').toLowerCase();
+              const isRateLimit =
+                errStatus === 429 || msg.includes('429') || msg.includes('giới hạn lượt gọi');
+              if (attempt === 1 && isRateLimit) {
+                for (let sec = 15; sec >= 1; sec -= 1) {
+                  setGenProgress({
+                    stage: `AI chạm giới hạn lượt/phút — tự động đợi ${sec}s để sinh tiếp slide (${completedSlides} / ${safeCount})...`,
+                    completed: completedSlides,
+                    total: safeCount,
+                  });
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+                continue;
+              }
+              return null;
             }
-          } catch {
-            return null;
           }
           return null;
         };
@@ -708,10 +726,11 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           if (firstTry) return firstTry;
 
           // If a 4-slide chunk timed out/failed, split into two 2-slide requests before ever falling back!
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 1000));
           if (chunk.length > 2) {
             const mid = Math.ceil(chunk.length / 2);
             const left = (await requestChunkOnce(chunk.slice(0, mid))) || buildRichFallback(chunk.slice(0, mid));
+            await new Promise((r) => setTimeout(r, 800));
             const right = (await requestChunkOnce(chunk.slice(mid))) || buildRichFallback(chunk.slice(mid));
             return [...left, ...right];
           }
@@ -732,11 +751,13 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               completed: completedSlides,
               total: safeCount,
             });
+            if (nextChunkIdx < chunks.length) {
+              await new Promise((r) => setTimeout(r, 900));
+            }
           }
         };
 
-        const concurrency = Math.min(2, chunks.length);
-        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        await worker();
 
         const mergedSlides: SlideItem[] = chunkResults.flat().map((s, idx) => ({
           ...s,

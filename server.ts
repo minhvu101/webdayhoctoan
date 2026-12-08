@@ -642,7 +642,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         })
       );
 
-      res.json({ uploadSession });
+      res.json({ uploadSession, directUploadUrl: uploadUrl });
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Không thể khởi tạo phiên tải tệp lớn.',
@@ -653,7 +653,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   app.post(
     '/api/uploads/gemini/chunk',
     requireTeacher,
-    express.raw({ type: 'application/octet-stream', limit: '4mb' }),
+    express.raw({ type: 'application/octet-stream', limit: IS_VERCEL ? '4mb' : '16mb' }),
     async (req: AuthedRequest, res) => {
       try {
         const sessionToken = String(req.headers['x-upload-session'] || '').trim();
@@ -706,8 +706,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           res.status(400).json({ error: 'Trạng thái kết thúc tệp không khớp tổng dung lượng.' });
           return;
         }
-        if (!isFinal && chunkBuffer.length % (256 * 1024) !== 0) {
-          res.status(400).json({ error: 'Kích thước mảnh trung gian phải là bội số của 256 KiB.' });
+        if (!isFinal && chunkBuffer.length % (8 * 1024 * 1024) !== 0) {
+          res.status(400).json({
+            error: 'Kích thước mảnh trung gian phải là bội số của 8 MiB (8.388.608 bytes).',
+          });
           return;
         }
 

@@ -788,6 +788,10 @@ export async function startGeminiResumableUpload(params: {
   if (!uploadUrl || !isValidGeminiUploadUrl(uploadUrl)) {
     throw new Error('Máy chủ AI không trả về đường dẫn tải tệp hợp lệ.');
   }
+  const parsedUploadUrl = new URL(uploadUrl);
+  if (parsedUploadUrl.searchParams.has('key') || uploadUrl.includes(apiKey)) {
+    throw new Error('Đường dẫn tải tệp AI không hợp lệ.');
+  }
 
   return { uploadUrl };
 }

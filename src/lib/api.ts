@@ -182,7 +182,22 @@ export async function apiFetch<T>(
   return data as T;
 }
 
-const GEMINI_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024; // 3 MiB (strictly 12 * 256 KiB, comfortably under Vercel's 4.5 MB limit)
+const GEMINI_PROXY_SINGLE_CHUNK_MAX = Math.floor(3.5 * 1024 * 1024); // <= 3.5 MiB fits comfortably in Vercel's 4.5 MB limit as a single finalize chunk
+const GEMINI_DIRECT_CHUNK_BYTES = 8 * 1024 * 1024; // Exact 8 MiB (8,388,608 bytes) required by Google UploadServer for intermediate chunks
+
+function isValidDirectGeminiUploadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'generativelanguage.googleapis.com' &&
+      parsed.pathname.startsWith('/upload/') &&
+      !parsed.searchParams.has('key')
+    );
+  } catch {
+    return false;
+  }
+}
 
 export async function uploadFileInChunksToGemini(
   blob: Blob,
@@ -195,7 +210,10 @@ export async function uploadFileInChunksToGemini(
     throw new Error(`Tệp "${fileName}" bị rỗng.`);
   }
 
-  const { uploadSession } = await apiFetch<{ uploadSession: string }>('/api/uploads/gemini/start', {
+  const { uploadSession, directUploadUrl } = await apiFetch<{
+    uploadSession: string;
+    directUploadUrl?: string;
+  }>('/api/uploads/gemini/start', {
     method: 'POST',
     body: JSON.stringify({
       fileName,
@@ -206,15 +224,97 @@ export async function uploadFileInChunksToGemini(
 
   onProgress?.(1, 'uploading');
 
-  let offset = 0;
   let finalResult: { status: string; fileName?: string; fileUri?: string; mimeType?: string } | null =
     null;
 
-  while (offset < totalBytes) {
-    const end = Math.min(offset + GEMINI_UPLOAD_CHUNK_BYTES, totalBytes);
-    const slice = blob.slice(offset, end);
-    const isFinal = end >= totalBytes;
+  const canDirectUpload =
+    typeof directUploadUrl === 'string' && isValidDirectGeminiUploadUrl(directUploadUrl);
 
+  if (totalBytes > GEMINI_PROXY_SINGLE_CHUNK_MAX && canDirectUpload) {
+    // Large files (> 3.5 MiB, up to 250 MB): upload directly to Google's ephemeral session URL
+    // in exact 8 MiB (8,388,608 bytes) chunks — satisfies Google's 8 MiB granularity AND bypasses Vercel's 4.5 MB limit!
+    let offset = 0;
+    while (offset < totalBytes) {
+      const end = Math.min(offset + GEMINI_DIRECT_CHUNK_BYTES, totalBytes);
+      const slice = blob.slice(offset, end);
+      const isFinal = end >= totalBytes;
+
+      let chunkSucceeded = false;
+      let lastDirectErr: unknown = null;
+
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const res = await fetch(directUploadUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Goog-Upload-Offset': String(offset),
+              'X-Goog-Upload-Command': isFinal ? 'upload, finalize' : 'upload',
+            },
+            body: slice,
+          });
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            const isTransient = res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429;
+            if (isTransient && attempt < 3) {
+              await new Promise((r) => setTimeout(r, attempt * 1500));
+              continue;
+            }
+            throw new Error(`Lỗi đẩy mảnh dữ liệu lên AI (${res.status}): ${errText.slice(0, 180)}`);
+          }
+
+          if (isFinal) {
+            const payload = (await res.json().catch(() => ({}))) as {
+              file?: {
+                name?: string;
+                uri?: string;
+                mimeType?: string;
+                state?: string;
+              };
+            };
+            const fileMeta = payload.file;
+            if (!fileMeta?.uri) {
+              throw new Error('Máy chủ AI chưa trả về định danh tệp sau khi tải xong.');
+            }
+            const stateLower = (fileMeta.state || 'ACTIVE').toLowerCase();
+            finalResult = {
+              status: stateLower === 'processing' ? 'processing' : 'active',
+              fileName: fileMeta.name,
+              fileUri: fileMeta.uri,
+              mimeType: fileMeta.mimeType || mimeType,
+            };
+          }
+
+          chunkSucceeded = true;
+          lastDirectErr = null;
+          break;
+        } catch (err) {
+          lastDirectErr = err;
+          if (isNetworkFetchError(err) && attempt < 3) {
+            await new Promise((r) => setTimeout(r, attempt * 1500));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (!chunkSucceeded) {
+        if (isNetworkFetchError(lastDirectErr)) {
+          throw new Error(
+            'Kết nối tới máy chủ lưu trữ AI bị gián đoạn khi đang tải tệp lớn. Thầy/cô vui lòng kiểm tra mạng và bấm thử lại nhé!'
+          );
+        }
+        throw lastDirectErr instanceof Error
+          ? lastDirectErr
+          : new Error('Lỗi tải mảnh dữ liệu lớn lên máy chủ AI.');
+      }
+
+      offset = end;
+      onProgress?.(Math.min(99, Math.round((offset / totalBytes) * 100)), 'uploading');
+    }
+  } else {
+    // Compact files (<= 3.5 MiB) upload in 1 single finalize request through backend proxy
     let chunkResData: {
       status?: string;
       fileName?: string;
@@ -229,8 +329,8 @@ export async function uploadFileInChunksToGemini(
         'Content-Type': 'application/octet-stream',
         'X-Requested-With': 'XMLHttpRequest',
         'x-upload-session': uploadSession,
-        'x-upload-offset': String(offset),
-        'x-upload-final': isFinal ? '1' : '0',
+        'x-upload-offset': '0',
+        'x-upload-final': '1',
       });
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
@@ -240,7 +340,7 @@ export async function uploadFileInChunksToGemini(
         const res = await fetch('/api/uploads/gemini/chunk', {
           method: 'POST',
           headers,
-          body: slice,
+          body: blob,
           credentials: 'include',
         });
 
@@ -295,19 +395,16 @@ export async function uploadFileInChunksToGemini(
       }
       throw lastChunkErr instanceof Error
         ? lastChunkErr
-        : new Error('Lỗi tải mảnh tệp lên AI.');
+        : new Error('Lỗi tải tệp lên AI.');
     }
 
-    offset = end;
-    onProgress?.(Math.min(99, Math.round((offset / totalBytes) * 100)), 'uploading');
-    if (isFinal) {
-      finalResult = {
-        status: chunkResData.status || 'active',
-        fileName: chunkResData.fileName,
-        fileUri: chunkResData.fileUri,
-        mimeType: chunkResData.mimeType,
-      };
-    }
+    onProgress?.(99, 'uploading');
+    finalResult = {
+      status: chunkResData.status || 'active',
+      fileName: chunkResData.fileName,
+      fileUri: chunkResData.fileUri,
+      mimeType: chunkResData.mimeType,
+    };
   }
 
   if (!finalResult?.fileUri) {
@@ -316,7 +413,7 @@ export async function uploadFileInChunksToGemini(
 
   if (finalResult.status === 'processing' && finalResult.fileName) {
     onProgress?.(99, 'processing');
-    for (let poll = 0; poll < 35; poll += 1) {
+    for (let poll = 0; poll < 45; poll += 1) {
       await new Promise((r) => setTimeout(r, 1500));
       const statusRes = await apiFetch<{
         status: 'active' | 'processing' | 'failed';
@@ -336,7 +433,7 @@ export async function uploadFileInChunksToGemini(
     }
   }
 
-  onProgress?.(100, 'active' as unknown as 'processing');
+  onProgress?.(100, 'active');
   return {
     fileUri: finalResult.fileUri,
     mimeType: finalResult.mimeType || mimeType,
