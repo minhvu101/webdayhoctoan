@@ -553,6 +553,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     getExpandableIndices(MATRIX_PRESETS[0].rows)
   );
   const [matrixLoading, setMatrixLoading] = useState(false);
+  const [matrixProgress, setMatrixProgress] = useState<{ done: number; total: number } | null>(null);
   const [strictMatrixMode, setStrictMatrixMode] = useState(false);
   const [includeVisuals, setIncludeVisuals] = useState(true);
   const [generatingVisualIds, setGeneratingVisualIds] = useState<Set<string>>(new Set());
@@ -1476,18 +1477,123 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       return;
     }
     setMatrixLoading(true);
+    setMatrixProgress(null);
     setError('');
     setNotice('');
     setPublishedExamPath(null);
     try {
       const useCloud = Boolean(auth.currentUser && user);
+      type IndexedSlot = MatrixRow & { rowIndex: number };
+      type IndexedQuestionPair = { question: Question; rowIndex: number };
+
+      const prep = await apiFetch<{
+        matchedCount: number;
+        matchedWithIndex: IndexedQuestionPair[];
+        missingSlots: IndexedSlot[];
+      }>('/api/exams/prepare-matrix', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: examTitle,
+          matrix: matrixRows,
+          strictMatrixMode,
+        }),
+      });
+
+      const expandedSlots: IndexedSlot[] = [];
+      for (const slot of prep.missingSlots) {
+        let remaining = Math.max(1, Math.round(slot.count || 1));
+        while (remaining > 0) {
+          const take = Math.min(remaining, 3);
+          expandedSlots.push({ ...slot, count: take });
+          remaining -= take;
+        }
+      }
+
+      const batches: IndexedSlot[][] = [];
+      let currentBatch: IndexedSlot[] = [];
+      let currentBatchQCount = 0;
+      for (const slot of expandedSlots) {
+        if (
+          currentBatch.length >= 2 ||
+          (currentBatch.length > 0 && currentBatchQCount + slot.count > 4)
+        ) {
+          batches.push(currentBatch);
+          currentBatch = [];
+          currentBatchQCount = 0;
+        }
+        currentBatch.push(slot);
+        currentBatchQCount += slot.count;
+      }
+      if (currentBatch.length > 0) {
+        batches.push(currentBatch);
+      }
+
+      const totalExpected =
+        prep.matchedWithIndex.length + expandedSlots.reduce((sum, s) => sum + s.count, 0);
+      let completedQuestions = prep.matchedWithIndex.length;
+      setMatrixProgress({ done: completedQuestions, total: totalExpected });
+
+      const batchResults: IndexedQuestionPair[][] = new Array(batches.length).fill([]);
+      const concurrency = 3;
+      let cursor = 0;
+
+      const workers = Array.from(
+        { length: Math.min(concurrency, batches.length) },
+        async () => {
+          while (cursor < batches.length) {
+            const batchIdx = cursor++;
+            const slots = batches[batchIdx];
+            let lastErr: unknown = null;
+            let generatedBatch: IndexedQuestionPair[] | null = null;
+
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+              try {
+                const batchRes = await apiFetch<{
+                  generatedWithIndex: IndexedQuestionPair[];
+                }>('/api/exams/generate-slot-batch', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    title: examTitle,
+                    slots,
+                    includeVisuals,
+                  }),
+                });
+                generatedBatch = batchRes.generatedWithIndex || [];
+                lastErr = null;
+                break;
+              } catch (err) {
+                lastErr = err;
+                if (attempt < 3) {
+                  await new Promise((r) => setTimeout(r, attempt * 900));
+                }
+              }
+            }
+
+            if (!generatedBatch) {
+              throw lastErr instanceof Error
+                ? lastErr
+                : new Error('Lỗi khi AI sinh một phần câu hỏi từ ma trận.');
+            }
+
+            batchResults[batchIdx] = generatedBatch;
+            completedQuestions += generatedBatch.length;
+            setMatrixProgress({
+              done: Math.min(completedQuestions, totalExpected),
+              total: totalExpected,
+            });
+          }
+        }
+      );
+      await Promise.all(workers);
+
+      const generatedWithIndex = batchResults.flat();
       const res = await apiFetch<{
         exam: Exam & { questions?: Question[] };
         matchedQuestions?: Question[];
         generatedQuestions?: Question[];
         reusedFromBankCount: number;
         generatedByAICount: number;
-      }>('/api/exams/generate-from-matrix', {
+      }>('/api/exams/finalize-matrix', {
         method: 'POST',
         body: JSON.stringify({
           title: examTitle,
@@ -1496,8 +1602,8 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
           matrix: matrixRows,
           isPracticePublic: true,
           saveToBank: !useCloud,
-          strictMatrixMode,
-          includeVisuals,
+          matchedWithIndex: prep.matchedWithIndex,
+          generatedWithIndex,
         }),
       });
 
@@ -1586,6 +1692,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       setError(err instanceof Error ? err.message : 'Lỗi sinh đề từ ma trận.');
     } finally {
       setMatrixLoading(false);
+      setMatrixProgress(null);
     }
   };
 
@@ -3833,7 +3940,9 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
               >
                 {matrixLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                 {matrixLoading
-                  ? 'Đang sinh đề đủ 4 phần từ ngân hàng & AI...'
+                  ? matrixProgress && matrixProgress.total > 0
+                    ? `Đang sinh đề 4 phần (${matrixProgress.done}/${matrixProgress.total} câu)...`
+                    : 'Đang sinh đề đủ 4 phần từ ngân hàng & AI...'
                   : `Sinh Đề Thi Theo Ma Trận (${totalQuestions} câu · ${fmtVnNum(totalPoints)} điểm)`}
               </button>
             </div>

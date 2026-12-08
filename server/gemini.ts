@@ -444,9 +444,22 @@ export function getGeminiErrorStatus(err: unknown): number {
   return 500;
 }
 
-function buildAdaptiveModelPlan(): ModelStage[] {
+function buildAdaptiveModelPlan(fastMode = false): ModelStage[] {
   const primaryHot = isModelInCooldown(PRIMARY_MODEL);
   const fallbackHot = isModelInCooldown(FALLBACK_MODEL);
+
+  if (fastMode) {
+    if (primaryHot && !fallbackHot) {
+      return [
+        { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 650 },
+        { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 900 },
+      ];
+    }
+    return [
+      { model: PRIMARY_MODEL, maxAttempts: 1, stripThinking: false, baseDelayMs: 650 },
+      { model: FALLBACK_MODEL, maxAttempts: 2, stripThinking: true, baseDelayMs: 750 },
+    ];
+  }
 
   if (primaryHot && !fallbackHot) {
     return [
@@ -518,13 +531,14 @@ export async function generateJsonResilient<T>(
     salvageArray?: boolean;
     salvageObjectArrayKey?: string;
     minSalvageCount?: number;
+    fastMode?: boolean;
   }
 ): Promise<T> {
   const maxFieldLen = options.maxFieldLen ?? 18000;
   let lastError: unknown = null;
   let previousJsonFailure = false;
   let bestSalvageRaw = '';
-  const plan = buildAdaptiveModelPlan();
+  const plan = buildAdaptiveModelPlan(Boolean(options.fastMode));
 
   for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
     const stage = plan[stageIdx];
@@ -2130,6 +2144,7 @@ export async function generateQuestionsAI(params: {
   pointsPerQuestion?: number;
   subItems?: MatrixSubItem[];
   includeVisuals?: boolean;
+  fastMode?: boolean;
 }): Promise<
   Array<{
     grade: GradeLevel;
@@ -2263,36 +2278,43 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
             },
           },
         },
-        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: params.fastMode }
       );
 
-      return arr.map((q) => {
-        const rawItems = Array.isArray(q.trueFalseItems) ? q.trueFalseItems : [];
-        const tfItems: [
-          TrueFalseStatement,
-          TrueFalseStatement,
-          TrueFalseStatement,
-          TrueFalseStatement,
-        ] = [
-          { text: (rawItems[0]?.text || 'Mệnh đề a').trim(), isTrue: Boolean(rawItems[0]?.isTrue) },
-          { text: (rawItems[1]?.text || 'Mệnh đề b').trim(), isTrue: Boolean(rawItems[1]?.isTrue) },
-          { text: (rawItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(rawItems[2]?.isTrue) },
-          { text: (rawItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(rawItems[3]?.isTrue) },
-        ];
-        return {
-          grade: params.grade,
-          chapter: chapterLabel,
-          topic: topicLabel,
-          difficulty: params.difficulty,
-          questionType: 'true_false',
-          content: q.content,
-          options: [tfItems[0].text, tfItems[1].text, tfItems[2].text, tfItems[3].text],
-          correctIndex: 0,
-          trueFalseItems: tfItems,
-          points,
-          explanation: q.explanation,
-        };
-      });
+      return arr
+        .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
+        .map((q) => {
+          const rawItems = Array.isArray(q.trueFalseItems) ? q.trueFalseItems : [];
+          const tfItems: [
+            TrueFalseStatement,
+            TrueFalseStatement,
+            TrueFalseStatement,
+            TrueFalseStatement,
+          ] = [
+            { text: (rawItems[0]?.text || 'Mệnh đề a').trim(), isTrue: Boolean(rawItems[0]?.isTrue) },
+            { text: (rawItems[1]?.text || 'Mệnh đề b').trim(), isTrue: Boolean(rawItems[1]?.isTrue) },
+            { text: (rawItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(rawItems[2]?.isTrue) },
+            { text: (rawItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(rawItems[3]?.isTrue) },
+          ];
+          return {
+            grade: params.grade,
+            chapter: chapterLabel,
+            topic: topicLabel,
+            difficulty: params.difficulty,
+            questionType: 'true_false' as QuestionType,
+            content: q.content.trim(),
+            options: [tfItems[0].text, tfItems[1].text, tfItems[2].text, tfItems[3].text] as [
+              string,
+              string,
+              string,
+              string,
+            ],
+            correctIndex: 0,
+            trueFalseItems: tfItems,
+            points,
+            explanation: (q.explanation || 'Đáp án theo hướng dẫn giải chuẩn GDPT 2018.').trim(),
+          };
+        });
     }
 
     if (questionType === 'short_answer') {
@@ -2335,22 +2357,24 @@ Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn 
             },
           },
         },
-        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: params.fastMode }
       );
 
-      return arr.map((q) => ({
-        grade: params.grade,
-        chapter: chapterLabel,
-        topic: topicLabel,
-        difficulty: params.difficulty,
-        questionType: 'short_answer',
-        content: q.content,
-        options: ['', '', '', ''],
-        correctIndex: 0,
-        shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
-        points,
-        explanation: q.explanation,
-      }));
+      return arr
+        .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
+        .map((q) => ({
+          grade: params.grade,
+          chapter: chapterLabel,
+          topic: topicLabel,
+          difficulty: params.difficulty,
+          questionType: 'short_answer' as QuestionType,
+          content: q.content.trim(),
+          options: ['', '', '', ''] as [string, string, string, string],
+          correctIndex: 0,
+          shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
+          points,
+          explanation: (q.explanation || 'Lời giải chi tiết theo chương trình Toán THPT.').trim(),
+        }));
     }
 
     if (questionType === 'essay') {
@@ -2403,25 +2427,27 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
             },
           },
         },
-        { fallback: [], maxFieldLen: 6000, salvageArray: true }
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: params.fastMode }
       );
 
-      return arr.map((q) => {
-        const cleanVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
-        return {
-          grade: params.grade,
-          chapter: chapterLabel,
-          topic: topicLabel,
-          difficulty: params.difficulty,
-          questionType: 'essay',
-          content: q.content,
-          options: ['', '', '', ''],
-          correctIndex: 0,
-          points,
-          explanation: q.explanation,
-          ...(cleanVisual ? { solutionVisualSpec: cleanVisual } : {}),
-        };
-      });
+      return arr
+        .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
+        .map((q) => {
+          const cleanVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
+          return {
+            grade: params.grade,
+            chapter: chapterLabel,
+            topic: topicLabel,
+            difficulty: params.difficulty,
+            questionType: 'essay' as QuestionType,
+            content: q.content.trim(),
+            options: ['', '', '', ''] as [string, string, string, string],
+            correctIndex: 0,
+            points,
+            explanation: (q.explanation || 'Hướng dẫn chấm chi tiết theo thang điểm.').trim(),
+            ...(cleanVisual ? { solutionVisualSpec: cleanVisual } : {}),
+          };
+        });
     }
 
     // Default: Phần I — Trắc nghiệm nhiều lựa chọn (4 phương án A, B, C, D)
@@ -2466,29 +2492,32 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
           },
         },
       },
-      { fallback: [], maxFieldLen: 6000, salvageArray: true }
+      { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: params.fastMode }
     );
 
-    return arr.map((q) => {
-      const opts: [string, string, string, string] = [
-        q.options[0] ?? 'Đáp án A',
-        q.options[1] ?? 'Đáp án B',
-        q.options[2] ?? 'Đáp án C',
-        q.options[3] ?? 'Đáp án D',
-      ];
-      return {
-        grade: params.grade,
-        chapter: chapterLabel,
-        topic: topicLabel,
-        difficulty: params.difficulty,
-        questionType: 'mcq',
-        content: q.content,
-        options: opts,
-        correctIndex: Math.min(Math.max(q.correctIndex ?? 0, 0), 3),
-        points,
-        explanation: q.explanation,
-      };
-    });
+    return arr
+      .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
+      .map((q) => {
+        const rawOpts = Array.isArray(q.options) ? q.options : [];
+        const opts: [string, string, string, string] = [
+          String(rawOpts[0] ?? 'Đáp án A'),
+          String(rawOpts[1] ?? 'Đáp án B'),
+          String(rawOpts[2] ?? 'Đáp án C'),
+          String(rawOpts[3] ?? 'Đáp án D'),
+        ];
+        return {
+          grade: params.grade,
+          chapter: chapterLabel,
+          topic: topicLabel,
+          difficulty: params.difficulty,
+          questionType: 'mcq' as QuestionType,
+          content: q.content.trim(),
+          options: opts,
+          correctIndex: Math.min(Math.max(Number(q.correctIndex ?? 0) || 0, 0), 3),
+          points,
+          explanation: (q.explanation || 'Đáp án chuẩn theo chương trình Toán THPT.').trim(),
+        };
+      });
   };
 
   // Chunk large single-slot requests (>8) and guarantee exact targetCount with up to 1 top-up call

@@ -42,7 +42,11 @@ import {
   resetActiveAIPersona,
   updateActiveAIPersona,
 } from './server/aiPersona.ts';
-import type { SlideOutlineItem } from './server/gemini.ts';
+import type {
+  IndexedMatrixSlot,
+  MatchedBankQuestion,
+  SlideOutlineItem,
+} from './server/gemini.ts';
 import type {
   Assignment,
   DigitalMaterial,
@@ -2008,6 +2012,209 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     });
   });
 
+  const buildSortedExamBundle = (params: {
+    title: string;
+    grade?: GradeLevel;
+    durationMinutes?: number;
+    matrix: MatrixRow[];
+    isPracticePublic?: boolean;
+    saveToBank?: boolean;
+    matchedWithIndex: MatchedBankQuestion[];
+    generatedWithIndex: Array<{ question: Question; rowIndex: number }>;
+    user: { id: string; name: string };
+  }) => {
+    const partOrder: Record<QuestionType, number> = {
+      mcq: 0,
+      true_false: 1,
+      short_answer: 2,
+      essay: 3,
+    };
+    const allExamQuestions = [...params.matchedWithIndex, ...params.generatedWithIndex]
+      .sort((a, b) => {
+        const partDiff =
+          partOrder[a.question.questionType || 'mcq'] - partOrder[b.question.questionType || 'mcq'];
+        if (partDiff !== 0) return partDiff;
+        return a.rowIndex - b.rowIndex;
+      })
+      .map((x) => x.question);
+
+    const matched = params.matchedWithIndex.map((x) => x.question);
+    const newlyGenerated = params.generatedWithIndex.map((x) => x.question);
+
+    const exam: Exam = {
+      id: `exam_${Date.now().toString(36)}`,
+      title: params.title.trim(),
+      grade: params.grade || '12',
+      durationMinutes: params.durationMinutes || 90,
+      matrixSummary: params.matrix,
+      questionIds: allExamQuestions.map((q) => q.id),
+      createdBy: params.user.id,
+      createdByName: params.user.name,
+      createdAt: new Date().toISOString(),
+      isPracticePublic: params.isPracticePublic !== false,
+    };
+
+    return { exam, allExamQuestions, matched, newlyGenerated };
+  };
+
+  app.post('/api/exams/prepare-matrix', requireTeacher, async (req: AuthedRequest, res) => {
+    const { title, matrix, strictMatrixMode } = req.body as {
+      title?: string;
+      matrix?: MatrixRow[];
+      strictMatrixMode?: boolean;
+    };
+    if (!title?.trim() || !Array.isArray(matrix) || matrix.length === 0) {
+      res.status(400).json({ error: 'Vui lòng nhập tên đề thi và ít nhất 1 dòng ma trận.' });
+      return;
+    }
+    const db = getDb();
+    const { matched, matchedWithIndex, missingSlots } = await matchQuestionsFromBank(
+      db.questions,
+      matrix,
+      { strictMatrixMode: Boolean(strictMatrixMode) }
+    );
+    res.json({
+      matchedCount: matched.length,
+      matchedWithIndex,
+      missingSlots,
+    });
+  });
+
+  app.post('/api/exams/generate-slot-batch', requireTeacher, async (req: AuthedRequest, res) => {
+    const { title, slots, includeVisuals } = req.body as {
+      title?: string;
+      slots?: IndexedMatrixSlot[];
+      includeVisuals?: boolean;
+    };
+    if (!title?.trim() || !Array.isArray(slots) || slots.length === 0) {
+      res.status(400).json({ error: 'Thiếu danh sách dòng ma trận cần AI sinh câu hỏi.' });
+      return;
+    }
+    const safeSlots = slots.slice(0, 4);
+
+    await runWithKeepAliveJson(res, async () => {
+      const runTs = `${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+      const slotResults = await Promise.all(
+        safeSlots.map(async (slot, slotIdx) => {
+          const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 6);
+          const aiQuestions = await generateQuestionsAI({
+            grade: slot.grade,
+            chapter: slot.chapter?.trim() || slot.topic,
+            topic: slot.topic,
+            specification: slot.specification,
+            difficulty: slot.difficulty,
+            count: safeCount,
+            questionType: slot.questionType || 'mcq',
+            pointsPerQuestion: slot.pointsPerQuestion,
+            subItems: slot.subItems,
+            includeVisuals: includeVisuals !== false,
+            fastMode: true,
+          });
+          return aiQuestions.map((aq, idx) => ({
+            rowIndex: Number(slot.rowIndex) || 0,
+            question: {
+              ...aq,
+              id: `q_mx_${runTs}_${slotIdx}_${idx}`,
+              createdBy: req.user!.id,
+              createdByName: req.user!.name,
+              createdAt: new Date().toISOString(),
+              source: `Sinh từ ma trận: ${title.trim()}`,
+            } as Question,
+          }));
+        })
+      );
+
+      return {
+        body: {
+          generatedWithIndex: slotResults.flat(),
+        },
+      };
+    });
+  });
+
+  app.post('/api/exams/finalize-matrix', requireTeacher, async (req: AuthedRequest, res) => {
+    const {
+      title,
+      grade,
+      durationMinutes,
+      matrix,
+      isPracticePublic,
+      saveToBank,
+      matchedWithIndex,
+      generatedWithIndex,
+    } = req.body as {
+      title?: string;
+      grade?: GradeLevel;
+      durationMinutes?: number;
+      matrix?: MatrixRow[];
+      isPracticePublic?: boolean;
+      saveToBank?: boolean;
+      matchedWithIndex?: MatchedBankQuestion[];
+      generatedWithIndex?: Array<{ question: Question; rowIndex: number }>;
+    };
+
+    if (!title?.trim() || !Array.isArray(matrix) || matrix.length === 0) {
+      res.status(400).json({ error: 'Vui lòng nhập tên đề thi và ma trận hợp lệ.' });
+      return;
+    }
+
+    const safeMatched = Array.isArray(matchedWithIndex) ? matchedWithIndex : [];
+    const safeGenerated = (Array.isArray(generatedWithIndex) ? generatedWithIndex : []).map(
+      (item, idx) => ({
+        rowIndex: Number(item.rowIndex) || 0,
+        question: {
+          ...item.question,
+          id: item.question?.id || `q_mx_${Date.now().toString(36)}_${idx}`,
+          createdBy: req.user!.id,
+          createdByName: req.user!.name,
+          createdAt: item.question?.createdAt || new Date().toISOString(),
+          source: item.question?.source || `Sinh từ ma trận: ${title.trim()}`,
+        } as Question,
+      })
+    );
+
+    const { exam, allExamQuestions, matched, newlyGenerated } = buildSortedExamBundle({
+      title,
+      grade,
+      durationMinutes,
+      matrix,
+      isPracticePublic,
+      saveToBank,
+      matchedWithIndex: safeMatched,
+      generatedWithIndex: safeGenerated,
+      user: { id: req.user!.id, name: req.user!.name },
+    });
+
+    if (allExamQuestions.length === 0) {
+      res.status(422).json({
+        error: 'Chưa sinh được câu hỏi nào từ ma trận. Thầy/cô vui lòng kiểm tra lại cấu hình ma trận và thử lại.',
+      });
+      return;
+    }
+
+    if (saveToBank !== false) {
+      const db = getDb();
+      const existingIds = new Set(db.questions.map((q) => q.id));
+      const freshQuestions = newlyGenerated.filter((q) => !existingIds.has(q.id));
+      if (freshQuestions.length > 0) {
+        db.questions.push(...freshQuestions);
+      }
+      db.exams.push(exam);
+      saveDb(db);
+      if (IS_VERCEL) {
+        await flushAutoSyncNow(db);
+      }
+    }
+
+    res.status(201).json({
+      exam: { ...exam, questions: allExamQuestions },
+      matchedQuestions: matched,
+      generatedQuestions: newlyGenerated,
+      reusedFromBankCount: matched.length,
+      generatedByAICount: newlyGenerated.length,
+    });
+  });
+
   app.post('/api/exams/generate-from-matrix', requireTeacher, async (req: AuthedRequest, res) => {
     const {
       title,
@@ -2043,18 +2250,18 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         }
       );
 
-      // Generate missing slots concurrently (up to 4 in parallel with gentle stagger)
+      // Generate missing slots concurrently (up to 6 in parallel with brief stagger)
       const slotBuckets: Array<{ question: Question; rowIndex: number }[]> = new Array(
         missingSlots.length
       ).fill([]);
-      const concurrency = 4;
+      const concurrency = 6;
       let cursor = 0;
       const runTs = Date.now().toString(36);
       const workers = Array.from(
         { length: Math.min(concurrency, missingSlots.length) },
         async (_, workerIdx) => {
           if (workerIdx > 0) {
-            await new Promise((r) => setTimeout(r, workerIdx * 150));
+            await new Promise((r) => setTimeout(r, workerIdx * 80));
           }
           while (cursor < missingSlots.length) {
             const slotIdx = cursor++;
@@ -2070,6 +2277,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
               pointsPerQuestion: slot.pointsPerQuestion,
               subItems: slot.subItems,
               includeVisuals: includeVisuals !== false,
+              fastMode: true,
             });
             slotBuckets[slotIdx] = aiQuestions.map((aq, idx) => ({
               rowIndex: slot.rowIndex,
@@ -2088,45 +2296,27 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       await Promise.all(workers);
 
       const generatedWithIndex = slotBuckets.flat();
-      const newlyGenerated: Question[] = generatedWithIndex.map((x) => x.question);
+      const { exam, allExamQuestions, newlyGenerated } = buildSortedExamBundle({
+        title,
+        grade,
+        durationMinutes,
+        matrix,
+        isPracticePublic,
+        saveToBank,
+        matchedWithIndex,
+        generatedWithIndex,
+        user: { id: req.user!.id, name: req.user!.name },
+      });
 
-      if (newlyGenerated.length > 0 && saveToBank !== false) {
-        db.questions.push(...newlyGenerated);
-      }
-
-      // Sort final exam questions in official Vietnamese 4-part structure order:
-      // Phần I (mcq) -> Phần II (true_false) -> Phần III (short_answer) -> Phần IV (essay),
-      // preserving exact row order from the teacher's matrix within each part!
-      const partOrder: Record<QuestionType, number> = {
-        mcq: 0,
-        true_false: 1,
-        short_answer: 2,
-        essay: 3,
-      };
-      const allExamQuestions = [...matchedWithIndex, ...generatedWithIndex]
-        .sort((a, b) => {
-          const partDiff =
-            partOrder[a.question.questionType || 'mcq'] - partOrder[b.question.questionType || 'mcq'];
-          if (partDiff !== 0) return partDiff;
-          return a.rowIndex - b.rowIndex;
-        })
-        .map((x) => x.question);
-
-      const exam: Exam = {
-        id: `exam_${Date.now().toString(36)}`,
-        title: title.trim(),
-        grade: grade || '12',
-        durationMinutes: durationMinutes || 90,
-        matrixSummary: matrix,
-        questionIds: allExamQuestions.map((q) => q.id),
-        createdBy: req.user!.id,
-        createdByName: req.user!.name,
-        createdAt: new Date().toISOString(),
-        isPracticePublic: isPracticePublic !== false,
-      };
       if (saveToBank !== false) {
+        if (newlyGenerated.length > 0) {
+          db.questions.push(...newlyGenerated);
+        }
         db.exams.push(exam);
         saveDb(db);
+        if (IS_VERCEL) {
+          await flushAutoSyncNow(db);
+        }
       }
 
       return {
