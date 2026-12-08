@@ -1904,6 +1904,29 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res: express.Response,
     task: () => Promise<{ status?: number; body: Record<string, unknown> }>
   ) => {
+    // On Vercel serverless (@vercel/node), flushing 200 headers early with whitespace chunks
+    // masks timeouts/errors as truncated HTTP 200 empty bodies. Send atomic JSON on Vercel instead.
+    if (IS_VERCEL) {
+      try {
+        const result = await task();
+        const status = result.status ?? 200;
+        if (!res.headersSent) {
+          res.status(status).json(result.body);
+        }
+      } catch (err) {
+        const status = await getGeminiErrorStatus(err);
+        if (!res.headersSent) {
+          res.status(status).json({
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Hệ thống gặp gián đoạn khi xử lý AI, thầy/cô vui lòng thử lại nhé.',
+          });
+        }
+      }
+      return;
+    }
+
     res.status(200);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -2090,13 +2113,13 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       res.status(400).json({ error: 'Thiếu danh sách dòng ma trận cần AI sinh câu hỏi.' });
       return;
     }
-    const safeSlots = slots.slice(0, 4);
+    const safeSlots = slots.slice(0, 3);
 
-    await runWithKeepAliveJson(res, async () => {
+    try {
       const runTs = `${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
       const slotResults = await Promise.all(
         safeSlots.map(async (slot, slotIdx) => {
-          const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 6);
+          const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 4);
           const aiQuestions = await generateQuestionsAI({
             grade: slot.grade,
             chapter: slot.chapter?.trim() || slot.topic,
@@ -2124,12 +2147,18 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         })
       );
 
-      return {
-        body: {
-          generatedWithIndex: slotResults.flat(),
-        },
-      };
-    });
+      res.json({
+        generatedWithIndex: slotResults.flat(),
+      });
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Hệ thống gặp gián đoạn khi sinh câu hỏi từ ma trận, thầy/cô vui lòng thử lại.',
+      });
+    }
   });
 
   app.post('/api/exams/finalize-matrix', requireTeacher, async (req: AuthedRequest, res) => {

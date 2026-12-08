@@ -165,7 +165,16 @@ export async function apiFetch<T>(
   }
 
   if (data === null) {
-    throw new Error('Phản hồi từ máy chủ bị gián đoạn giữa chừng. Thầy/cô vui lòng thử lại!');
+    if (trimmedText.startsWith('<')) {
+      throw new Error(
+        `Máy chủ trả về trang lỗi thay vì dữ liệu JSON (HTTP ${res.status}). Thầy/cô vui lòng thử lại sau giây lát!`
+      );
+    }
+    throw new Error(
+      `Phản hồi từ máy chủ bị gián đoạn giữa chừng (HTTP ${res.status}${
+        trimmedText.length === 0 ? ', dữ liệu trống' : ', dữ liệu chưa hoàn tất'
+      }). Thầy/cô vui lòng thử lại!`
+    );
   }
 
   return data as T;

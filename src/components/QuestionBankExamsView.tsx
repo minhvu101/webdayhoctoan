@@ -1501,32 +1501,18 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
 
       const expandedSlots: IndexedSlot[] = [];
       for (const slot of prep.missingSlots) {
+        const qType = slot.questionType || 'mcq';
+        const maxPerBatch = qType === 'true_false' || qType === 'essay' ? 1 : 2;
         let remaining = Math.max(1, Math.round(slot.count || 1));
         while (remaining > 0) {
-          const take = Math.min(remaining, 3);
+          const take = Math.min(remaining, maxPerBatch);
           expandedSlots.push({ ...slot, count: take });
           remaining -= take;
         }
       }
 
-      const batches: IndexedSlot[][] = [];
-      let currentBatch: IndexedSlot[] = [];
-      let currentBatchQCount = 0;
-      for (const slot of expandedSlots) {
-        if (
-          currentBatch.length >= 2 ||
-          (currentBatch.length > 0 && currentBatchQCount + slot.count > 4)
-        ) {
-          batches.push(currentBatch);
-          currentBatch = [];
-          currentBatchQCount = 0;
-        }
-        currentBatch.push(slot);
-        currentBatchQCount += slot.count;
-      }
-      if (currentBatch.length > 0) {
-        batches.push(currentBatch);
-      }
+      // Send 1 small slot per HTTP request so every Vercel serverless invocation completes fast (<6s)
+      const batches: IndexedSlot[][] = expandedSlots.map((slot) => [slot]);
 
       const totalExpected =
         prep.matchedWithIndex.length + expandedSlots.reduce((sum, s) => sum + s.count, 0);
@@ -1534,7 +1520,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       setMatrixProgress({ done: completedQuestions, total: totalExpected });
 
       const batchResults: IndexedQuestionPair[][] = new Array(batches.length).fill([]);
-      const concurrency = 3;
+      const concurrency = 2;
       let cursor = 0;
 
       const workers = Array.from(
@@ -1543,11 +1529,15 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
           while (cursor < batches.length) {
             const batchIdx = cursor++;
             const slots = batches[batchIdx];
+            const isEssayBatch = slots.some((s) => s.questionType === 'essay');
             let lastErr: unknown = null;
             let generatedBatch: IndexedQuestionPair[] | null = null;
 
             for (let attempt = 1; attempt <= 3; attempt += 1) {
               try {
+                // If an essay with inline diagram schema failed twice, fallback to text-only on final attempt
+                const useVisualsThisAttempt =
+                  attempt === 3 && isEssayBatch ? false : includeVisuals;
                 const batchRes = await apiFetch<{
                   generatedWithIndex: IndexedQuestionPair[];
                 }>('/api/exams/generate-slot-batch', {
@@ -1555,7 +1545,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                   body: JSON.stringify({
                     title: examTitle,
                     slots,
-                    includeVisuals,
+                    includeVisuals: useVisualsThisAttempt,
                   }),
                 });
                 generatedBatch = batchRes.generatedWithIndex || [];
@@ -1612,27 +1602,35 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
         res.exam.questions ?? [...(res.matchedQuestions ?? []), ...(res.generatedQuestions ?? [])];
 
       if (useCloud && auth.currentUser && user) {
+        const fbUid = auth.currentUser.uid;
         const tempToSavedMap = new Map<string, Question>();
-        for (const gq of res.generatedQuestions ?? []) {
-          const saved = await saveFirestoreQuestion({
-            grade: gq.grade,
-            chapter: gq.chapter,
-            topic: gq.topic,
-            difficulty: gq.difficulty,
-            questionType: gq.questionType || 'mcq',
-            content: gq.content,
-            options: gq.options,
-            correctIndex: gq.correctIndex,
-            trueFalseItems: gq.trueFalseItems,
-            shortAnswer: gq.shortAnswer,
-            points: gq.points,
-            explanation: gq.explanation,
-            solutionVisualSpec: gq.solutionVisualSpec,
-            createdBy: auth.currentUser.uid,
-            createdByName: user.name,
-            source: gq.source || `Sinh từ ma trận: ${examTitle.trim()}`,
-          });
-          tempToSavedMap.set(gq.id, saved);
+        const toSave = res.generatedQuestions ?? [];
+        for (let i = 0; i < toSave.length; i += 5) {
+          const chunk = toSave.slice(i, i + 5);
+          const savedChunk = await Promise.all(
+            chunk.map(async (gq) => {
+              const saved = await saveFirestoreQuestion({
+                grade: gq.grade,
+                chapter: gq.chapter,
+                topic: gq.topic,
+                difficulty: gq.difficulty,
+                questionType: gq.questionType || 'mcq',
+                content: gq.content,
+                options: gq.options,
+                correctIndex: gq.correctIndex,
+                trueFalseItems: gq.trueFalseItems,
+                shortAnswer: gq.shortAnswer,
+                points: gq.points,
+                explanation: gq.explanation,
+                solutionVisualSpec: gq.solutionVisualSpec,
+                createdBy: fbUid,
+                createdByName: user.name,
+                source: gq.source || `Sinh từ ma trận: ${examTitle.trim()}`,
+              });
+              return { tempId: gq.id, saved };
+            })
+          );
+          savedChunk.forEach(({ tempId, saved }) => tempToSavedMap.set(tempId, saved));
         }
         allExamQuestions = allExamQuestions.map((q) => tempToSavedMap.get(q.id) ?? q);
         const allQuestionIds = allExamQuestions.map((q) => q.id);
