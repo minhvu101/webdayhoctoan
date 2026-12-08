@@ -562,7 +562,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       matchedWithIndex: Array<{ question: Question; rowIndex: number }>;
       missingSlots: Array<MatrixRow & { rowIndex: number }>;
     };
-    expandedSlots: Array<MatrixRow & { rowIndex: number }>;
+    batches: Array<Array<MatrixRow & { rowIndex: number }>>;
     completedByBatch: Record<number, Array<{ question: Question; rowIndex: number }>>;
   } | null>(null);
   const [strictMatrixMode, setStrictMatrixMode] = useState(false);
@@ -1506,8 +1506,48 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
         rows: matrixRows,
       });
 
-      let checkpoint = matrixCheckpointRef.current;
-      if (!checkpoint || checkpoint.signature !== matrixSignature) {
+      const checkpointStorageKey = `bl_matrix_checkpoint_${user?.id || 'anon'}`;
+      type MatrixCheckpoint = NonNullable<typeof matrixCheckpointRef.current>;
+
+      const persistCheckpoint = (cp: MatrixCheckpoint | null) => {
+        matrixCheckpointRef.current = cp;
+        try {
+          if (cp) {
+            sessionStorage.setItem(checkpointStorageKey, JSON.stringify(cp));
+          } else {
+            sessionStorage.removeItem(checkpointStorageKey);
+          }
+        } catch {
+          // Ignore quota or storage restriction
+        }
+      };
+
+      const loadExistingCheckpoint = (sig: string): MatrixCheckpoint | null => {
+        if (matrixCheckpointRef.current?.signature === sig) {
+          return matrixCheckpointRef.current;
+        }
+        try {
+          const raw = sessionStorage.getItem(checkpointStorageKey);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw) as MatrixCheckpoint;
+          if (
+            parsed &&
+            parsed.signature === sig &&
+            parsed.prep &&
+            Array.isArray(parsed.batches) &&
+            parsed.completedByBatch
+          ) {
+            matrixCheckpointRef.current = parsed;
+            return parsed;
+          }
+        } catch {
+          // Ignore malformed storage
+        }
+        return null;
+      };
+
+      let checkpoint = loadExistingCheckpoint(matrixSignature);
+      if (!checkpoint) {
         const targetGrades = new Set(matrixRows.map((r) => r.grade));
         const candidatePool = !strictMatrixMode
           ? allQuestionsPool
@@ -1549,33 +1589,76 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
           }),
         });
 
+        // Step 1: Split oversized single rows into safe per-call chunks
         const expandedSlots: IndexedSlot[] = [];
         for (const slot of prep.missingSlots) {
           const qType = slot.questionType || 'mcq';
-          const maxPerBatch = qType === 'true_false' || qType === 'essay' ? 1 : 4;
+          const maxPerChunk =
+            qType === 'essay'
+              ? 1
+              : qType === 'true_false'
+                ? 2
+                : qType === 'short_answer'
+                  ? 6
+                  : 8;
           let remaining = Math.max(1, Math.round(slot.count || 1));
           while (remaining > 0) {
-            const take = Math.min(remaining, maxPerBatch);
+            const take = Math.min(remaining, maxPerChunk);
             expandedSlots.push({ ...slot, count: take });
             remaining -= take;
+          }
+        }
+
+        // Step 2: Pack multiple rows of the same questionType into compact multi-slot batches
+        // (cuts a 20-question 4-part exam from 12+ Gemini calls down to ~6 calls total!)
+        const batches: IndexedSlot[][] = [];
+        const batchLimits: Record<QuestionType, { maxCount: number; maxSlots: number }> = {
+          mcq: { maxCount: 8, maxSlots: 4 },
+          short_answer: { maxCount: 6, maxSlots: 4 },
+          true_false: { maxCount: 2, maxSlots: 2 },
+          essay: { maxCount: 1, maxSlots: 1 },
+        };
+
+        const orderedTypes: QuestionType[] = ['mcq', 'true_false', 'short_answer', 'essay'];
+        for (const qType of orderedTypes) {
+          const typeSlots = expandedSlots.filter((s) => (s.questionType || 'mcq') === qType);
+          const { maxCount, maxSlots } = batchLimits[qType];
+          let currentBatch: IndexedSlot[] = [];
+          let currentCount = 0;
+
+          for (const slot of typeSlots) {
+            if (
+              currentBatch.length > 0 &&
+              (currentCount + slot.count > maxCount || currentBatch.length >= maxSlots)
+            ) {
+              batches.push(currentBatch);
+              currentBatch = [];
+              currentCount = 0;
+            }
+            currentBatch.push(slot);
+            currentCount += slot.count;
+          }
+          if (currentBatch.length > 0) {
+            batches.push(currentBatch);
           }
         }
 
         checkpoint = {
           signature: matrixSignature,
           prep,
-          expandedSlots,
+          batches,
           completedByBatch: {},
         };
-        matrixCheckpointRef.current = checkpoint;
+        persistCheckpoint(checkpoint);
       }
 
-      const { prep, expandedSlots, completedByBatch } = checkpoint;
-      // Send 1 compact slot per HTTP request so every Vercel serverless invocation finishes quickly
-      const batches: IndexedSlot[][] = expandedSlots.map((slot) => [slot]);
-
+      const { prep, batches, completedByBatch } = checkpoint;
       const totalExpected =
-        prep.matchedWithIndex.length + expandedSlots.reduce((sum, s) => sum + s.count, 0);
+        prep.matchedWithIndex.length +
+        batches.reduce(
+          (sum, b) => sum + b.reduce((bSum, s) => bSum + Math.max(1, Math.round(s.count || 1)), 0),
+          0
+        );
 
       const countCompleted = () =>
         prep.matchedWithIndex.length +
@@ -1587,18 +1670,45 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
         .map((_, idx) => idx)
         .filter((idx) => !completedByBatch[idx]);
 
-      const runSingleBatch = async (
-        batchIdx: number,
-        maxAttempts: number,
-        baseDelayMs: number
-      ): Promise<void> => {
+      const waitWithCountdown = async (
+        seconds: number,
+        formatMsg: (secLeft: number) => string
+      ) => {
+        for (let s = seconds; s >= 1; s -= 1) {
+          setMatrixStatusNote(formatMsg(s));
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      };
+
+      // Sequential paced execution (concurrency = 1): eliminates simultaneous RPM bursts
+      // and auto-recovers from transient 429 rate-limit or 503 overload spikes via live countdown.
+      const totalBatches = batches.length;
+      for (let i = 0; i < pendingIndices.length; i += 1) {
+        const batchIdx = pendingIndices[i];
         const slots = batches[batchIdx];
         const isEssayBatch = slots.some((s) => s.questionType === 'essay');
+        const batchQuestionTotal = slots.reduce((sum, s) => sum + s.count, 0);
+        const typeLabel =
+          slots[0]?.questionType === 'true_false'
+            ? 'Đúng/Sai'
+            : slots[0]?.questionType === 'short_answer'
+              ? 'Trả lời ngắn'
+              : slots[0]?.questionType === 'essay'
+                ? 'Tự luận'
+                : 'Trắc nghiệm';
+
+        let batchSuccess = false;
         let lastErr: unknown = null;
+        const maxAttempts = 3;
 
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          setMatrixStatusNote(
+            attempt === 1
+              ? `Đang sinh phần ${batchIdx + 1}/${totalBatches} (${batchQuestionTotal} câu ${typeLabel})...`
+              : `Đang thử lại phần ${batchIdx + 1}/${totalBatches} (${typeLabel}) lần ${attempt}/${maxAttempts}...`
+          );
+
           try {
-            // If an essay with inline diagram schema fails on earlier tries, fallback to text-only on final attempt
             const useVisualsThisAttempt =
               attempt === maxAttempts && isEssayBatch ? false : includeVisuals;
             const batchRes = await apiFetch<{
@@ -1611,87 +1721,52 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                 includeVisuals: useVisualsThisAttempt,
               }),
             });
+
             completedByBatch[batchIdx] = batchRes.generatedWithIndex || [];
+            persistCheckpoint(checkpoint);
             setMatrixProgress({
               done: Math.min(countCompleted(), totalExpected),
               total: totalExpected,
             });
-            return;
+            batchSuccess = true;
+            break;
           } catch (err) {
             lastErr = err;
             if (attempt < maxAttempts) {
-              await new Promise((r) => setTimeout(r, attempt * baseDelayMs));
+              const errStatus = (err as { status?: number })?.status;
+              const lowerMsg = (err instanceof Error ? err.message : '').toLowerCase();
+              const isRateLimit =
+                errStatus === 429 ||
+                lowerMsg.includes('429') ||
+                lowerMsg.includes('giới hạn lượt gọi') ||
+                lowerMsg.includes('quota');
+              const waitSec = isRateLimit ? (attempt === 1 ? 18 : 28) : attempt === 1 ? 5 : 10;
+              const kept = countCompleted();
+
+              await waitWithCountdown(waitSec, (secLeft) =>
+                isRateLimit
+                  ? `AI chạm giới hạn lượt/phút — tự động đợi ${secLeft}s để hồi hạn mức rồi sinh tiếp (đã giữ ${kept}/${totalExpected} câu)...`
+                  : `Máy chủ AI hơi bận — tự động đợi ${secLeft}s rồi thử lại phần ${batchIdx + 1}/${totalBatches} (đã giữ ${kept}/${totalExpected} câu)...`
+              );
             }
           }
         }
 
-        throw lastErr instanceof Error
-          ? lastErr
-          : new Error('Máy chủ AI đang quá tải tạm thời.');
-      };
-
-      // Pass 1: parallel (concurrency 2) for pending batches; collect failed indices without discarding completed ones
-      const failedInPass1: Array<{ batchIdx: number; err: unknown }> = [];
-      if (pendingIndices.length > 0) {
-        setMatrixStatusNote(
-          countCompleted() > prep.matchedWithIndex.length
-            ? `Khôi phục ${countCompleted()} câu đã có · Đang sinh nốt ${pendingIndices.length} phần...`
-            : prep.matchedWithIndex.length > 0
-              ? `Đã ghép ${prep.matchedWithIndex.length} câu từ ngân hàng · AI đang sinh phần còn thiếu...`
-              : 'AI đang sinh song song các phần của đề thi...'
-        );
-        let cursor = 0;
-        const concurrency = 2;
-        const workers = Array.from(
-          { length: Math.min(concurrency, pendingIndices.length) },
-          async () => {
-            while (cursor < pendingIndices.length) {
-              const batchIdx = pendingIndices[cursor++];
-              try {
-                await runSingleBatch(batchIdx, 2, 1300);
-              } catch (err) {
-                failedInPass1.push({ batchIdx, err });
-              }
-            }
-          }
-        );
-        await Promise.all(workers);
-      }
-
-      // Pass 2: sequential rescue pass with 3s cooldown when transient 503 overload spikes hit Pass 1
-      let lastRescueError: unknown = null;
-      const stillFailedIndices: number[] = [];
-      if (failedInPass1.length > 0) {
-        setMatrixStatusNote(
-          `Máy chủ AI hơi bận, tự động chờ 3 giây rồi thử lại tuần tự ${failedInPass1.length} phần còn thiếu...`
-        );
-        await new Promise((r) => setTimeout(r, 3000));
-        for (let i = 0; i < failedInPass1.length; i += 1) {
-          const { batchIdx } = failedInPass1[i];
-          setMatrixStatusNote(
-            `Đang thử lại phần ${i + 1}/${failedInPass1.length} còn thiếu...`
+        if (!batchSuccess) {
+          const savedSoFar = countCompleted();
+          const remainingCount = pendingIndices.length - i;
+          const reason =
+            lastErr instanceof Error
+              ? lastErr.message
+              : 'Máy chủ AI đang quá tải tạm thời.';
+          throw new Error(
+            `Đã sinh & lưu tạm ${savedSoFar}/${totalExpected} câu. Còn ${remainingCount} phần chưa sinh xong vì: ${reason} — Thầy/cô đợi 15–20 giây rồi bấm lại nút "Sinh Đề Thi Theo Ma Trận", hệ thống sẽ giữ nguyên ${savedSoFar} câu đã có và chỉ sinh nốt phần còn thiếu!`
           );
-          try {
-            await runSingleBatch(batchIdx, 2, 2400);
-            if (i < failedInPass1.length - 1) {
-              await new Promise((r) => setTimeout(r, 600));
-            }
-          } catch (err) {
-            lastRescueError = err;
-            stillFailedIndices.push(batchIdx);
-          }
         }
-      }
 
-      if (stillFailedIndices.length > 0) {
-        const savedSoFar = countCompleted();
-        const reason =
-          lastRescueError instanceof Error
-            ? lastRescueError.message
-            : 'Máy chủ AI đang quá tải tạm thời.';
-        throw new Error(
-          `Đã sinh & lưu tạm ${savedSoFar}/${totalExpected} câu. Còn ${stillFailedIndices.length} phần chưa sinh xong vì: ${reason} — Thầy/cô đợi 10–15 giây rồi bấm lại nút "Sinh Đề Thi Theo Ma Trận", hệ thống sẽ giữ nguyên ${savedSoFar} câu đã có và chỉ sinh nốt phần còn thiếu!`
-        );
+        if (i < pendingIndices.length - 1) {
+          await new Promise((r) => setTimeout(r, 1200));
+        }
       }
 
       setMatrixStatusNote('Đang ghép đề thi hoàn chỉnh & lưu lên hệ thống...');
@@ -1768,7 +1843,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       }
 
       // Exam finalized cleanly; clear temporary checkpoint
-      matrixCheckpointRef.current = null;
+      persistCheckpoint(null);
 
       let autoPath = '';
       if (autoPublishExam) {

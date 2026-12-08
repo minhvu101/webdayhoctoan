@@ -161,7 +161,9 @@ export async function apiFetch<T>(
           : effectiveStatus === 504 || effectiveStatus === 502 || effectiveStatus === 503
             ? `Máy chủ xử lý quá thời gian chờ (${effectiveStatus}). Thầy/cô vui lòng thử lại nhé!`
             : `Lỗi máy chủ (${effectiveStatus})`;
-    throw new Error(errMsg);
+    const apiErr = new Error(errMsg) as Error & { status?: number };
+    apiErr.status = effectiveStatus;
+    throw apiErr;
   }
 
   if (data === null) {

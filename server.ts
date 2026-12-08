@@ -126,6 +126,9 @@ const enrichSingleSlideAI = async (...args: Parameters<GeminiModule['enrichSingl
   (await loadGemini()).enrichSingleSlideAI(...args);
 const generateQuestionsAI = async (...args: Parameters<GeminiModule['generateQuestionsAI']>) =>
   (await loadGemini()).generateQuestionsAI(...args);
+const generateMultiSlotQuestionsAI = async (
+  ...args: Parameters<GeminiModule['generateMultiSlotQuestionsAI']>
+) => (await loadGemini()).generateMultiSlotQuestionsAI(...args);
 const generateSolutionVisualAI = async (
   ...args: Parameters<GeminiModule['generateSolutionVisualAI']>
 ) => (await loadGemini()).generateSolutionVisualAI(...args);
@@ -2136,42 +2139,29 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       res.status(400).json({ error: 'Thiếu danh sách dòng ma trận cần AI sinh câu hỏi.' });
       return;
     }
-    const safeSlots = slots.slice(0, 3);
+    const safeSlots = slots.slice(0, 6);
 
     try {
       const runTs = `${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-      const slotResults = await Promise.all(
-        safeSlots.map(async (slot, slotIdx) => {
-          const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 4);
-          const aiQuestions = await generateQuestionsAI({
-            grade: slot.grade,
-            chapter: slot.chapter?.trim() || slot.topic,
-            topic: slot.topic,
-            specification: slot.specification,
-            difficulty: slot.difficulty,
-            count: safeCount,
-            questionType: slot.questionType || 'mcq',
-            pointsPerQuestion: slot.pointsPerQuestion,
-            subItems: slot.subItems,
-            includeVisuals: includeVisuals !== false,
-            fastMode: true,
-          });
-          return aiQuestions.map((aq, idx) => ({
-            rowIndex: Number(slot.rowIndex) || 0,
-            question: {
-              ...aq,
-              id: `q_mx_${runTs}_${slotIdx}_${idx}`,
-              createdBy: req.user!.id,
-              createdByName: req.user!.name,
-              createdAt: new Date().toISOString(),
-              source: `Sinh từ ma trận: ${title.trim()}`,
-            } as Question,
-          }));
-        })
-      );
+      const generatedItems = await generateMultiSlotQuestionsAI(safeSlots, {
+        includeVisuals: includeVisuals !== false,
+        fastMode: true,
+      });
+
+      const generatedWithIndex = generatedItems.map((item, idx) => ({
+        rowIndex: Number(item.rowIndex) || 0,
+        question: {
+          ...item.question,
+          id: `q_mx_${runTs}_${idx}`,
+          createdBy: req.user!.id,
+          createdByName: req.user!.name,
+          createdAt: new Date().toISOString(),
+          source: `Sinh từ ma trận: ${title.trim()}`,
+        } as Question,
+      }));
 
       res.json({
-        generatedWithIndex: slotResults.flat(),
+        generatedWithIndex,
       });
     } catch (err) {
       const status = await getGeminiErrorStatus(err);

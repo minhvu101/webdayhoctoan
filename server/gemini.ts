@@ -400,15 +400,24 @@ function isModelInCooldown(model: string): boolean {
   return true;
 }
 
+function isRateLimitError(err: unknown): boolean {
+  const msg = getRawErrorText(err).toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('giới hạn lượt gọi')
+  );
+}
+
 function isOverloadOrRateLimitError(err: unknown): boolean {
   const msg = getRawErrorText(err).toLowerCase();
   return (
     msg.includes('503') ||
-    msg.includes('429') ||
     msg.includes('unavailable') ||
-    msg.includes('resource_exhausted') ||
     msg.includes('high demand') ||
-    msg.includes('overloaded')
+    msg.includes('overloaded') ||
+    isRateLimitError(err)
   );
 }
 
@@ -485,9 +494,12 @@ async function generateContentResilient(
 ): Promise<GenerateContentResponse> {
   let lastError: unknown = null;
   const plan = buildAdaptiveModelPlan();
+  const rateLimitedInThisCall = new Set<string>();
 
   for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
     const stage = plan[stageIdx];
+    if (rateLimitedInThisCall.has(stage.model)) continue;
+
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
       try {
         const configCopy = request.config ? { ...request.config } : undefined;
@@ -503,6 +515,12 @@ async function generateContentResilient(
         return res;
       } catch (err) {
         lastError = err;
+        if (isRateLimitError(err)) {
+          markModelOverloaded(stage.model);
+          rateLimitedInThisCall.add(stage.model);
+          await sleep(450);
+          break;
+        }
         if (isOverloadOrRateLimitError(err)) {
           markModelOverloaded(stage.model);
         }
@@ -541,9 +559,12 @@ export async function generateJsonResilient<T>(
   let previousJsonFailure = false;
   let bestSalvageRaw = '';
   const plan = buildAdaptiveModelPlan(Boolean(options.fastMode));
+  const rateLimitedInThisCall = new Set<string>();
 
   for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
     const stage = plan[stageIdx];
+    if (rateLimitedInThisCall.has(stage.model)) continue;
+
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
       const effectiveRequest = previousJsonFailure ? appendRetryNoteToRequest(request) : request;
       const configCopy = effectiveRequest.config ? { ...effectiveRequest.config } : undefined;
@@ -572,6 +593,13 @@ export async function generateJsonResilient<T>(
         return parsed;
       } catch (err) {
         lastError = err;
+        if (isRateLimitError(err)) {
+          // Immediately rotate off a rate-limited model without burning more RPM retries on it
+          markModelOverloaded(stage.model);
+          rateLimitedInThisCall.add(stage.model);
+          await sleep(450);
+          break;
+        }
         if (isOverloadOrRateLimitError(err)) {
           markModelOverloaded(stage.model);
         }
@@ -2540,6 +2568,402 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
   }
 
   return collected.slice(0, targetCount);
+}
+
+/**
+ * Generates questions for multiple matrix slots of the same questionType in a SINGLE Gemini call
+ * (drastically lowering RPM calls to avoid 429 rate limits on Vercel/free-tier API keys),
+ * while preserving exact rowIndex, topic, grade, difficulty, specification, subItems, and points.
+ */
+export async function generateMultiSlotQuestionsAI(
+  slots: IndexedMatrixSlot[],
+  options?: { includeVisuals?: boolean; fastMode?: boolean }
+): Promise<
+  Array<{
+    rowIndex: number;
+    question: {
+      grade: GradeLevel;
+      chapter: string;
+      topic: string;
+      difficulty: DifficultyLevel;
+      questionType: QuestionType;
+      content: string;
+      options: [string, string, string, string];
+      correctIndex: number;
+      trueFalseItems?: [
+        TrueFalseStatement,
+        TrueFalseStatement,
+        TrueFalseStatement,
+        TrueFalseStatement,
+      ];
+      shortAnswer?: string;
+      points: number;
+      explanation: string;
+      solutionVisualSpec?: SlideVisualSpec;
+    };
+  }>
+> {
+  if (!Array.isArray(slots) || slots.length === 0) return [];
+
+  if (slots.length === 1) {
+    const slot = slots[0];
+    const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 10);
+    const items = await generateQuestionsAI({
+      grade: slot.grade,
+      chapter: slot.chapter?.trim() || slot.topic,
+      topic: slot.topic,
+      specification: slot.specification,
+      difficulty: slot.difficulty,
+      count: safeCount,
+      questionType: slot.questionType || 'mcq',
+      pointsPerQuestion: slot.pointsPerQuestion,
+      subItems: slot.subItems,
+      includeVisuals: options?.includeVisuals !== false,
+      fastMode: options?.fastMode,
+    });
+    return items.map((q) => ({ rowIndex: Number(slot.rowIndex) || 0, question: q }));
+  }
+
+  const ai = getClient();
+  const byType = new Map<QuestionType, IndexedMatrixSlot[]>();
+  for (const s of slots) {
+    const qt: QuestionType = s.questionType || 'mcq';
+    const arr = byType.get(qt) || [];
+    arr.push(s);
+    byType.set(qt, arr);
+  }
+
+  type GeneratedDraft = Awaited<ReturnType<typeof generateQuestionsAI>>[number];
+  const finalResults: Array<{ rowIndex: number; question: GeneratedDraft }> = [];
+
+  for (const [qType, groupSlots] of byType.entries()) {
+    if (qType === 'essay' || groupSlots.length === 1) {
+      for (const slot of groupSlots) {
+        const safeCount = Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 10);
+        const items = await generateQuestionsAI({
+          grade: slot.grade,
+          chapter: slot.chapter?.trim() || slot.topic,
+          topic: slot.topic,
+          specification: slot.specification,
+          difficulty: slot.difficulty,
+          count: safeCount,
+          questionType: qType,
+          pointsPerQuestion: slot.pointsPerQuestion,
+          subItems: slot.subItems,
+          includeVisuals: options?.includeVisuals !== false,
+          fastMode: options?.fastMode,
+        });
+        for (const q of items) {
+          finalResults.push({ rowIndex: Number(slot.rowIndex) || 0, question: q });
+        }
+      }
+      continue;
+    }
+
+    const slotPlans = groupSlots.map((slot, slotIndex) => ({
+      slotIndex,
+      slot,
+      count: Math.min(Math.max(Math.round(Number(slot.count) || 1), 1), 10),
+      chapterLabel: (slot.chapter || slot.topic || 'Tổng hợp').trim(),
+      topicLabel: (slot.topic || slot.chapter || 'Tổng hợp').trim(),
+      points:
+        typeof slot.pointsPerQuestion === 'number' && slot.pointsPerQuestion > 0
+          ? Number(slot.pointsPerQuestion.toFixed(2))
+          : getDefaultPointsForQuestionType(qType),
+    }));
+
+    const totalNeeded = slotPlans.reduce((sum, p) => sum + p.count, 0);
+    const slotManifest = slotPlans
+      .map((p) => {
+        const specLine = p.slot.specification?.trim()
+          ? ` | Đặc tả: "${p.slot.specification.trim()}"`
+          : '';
+        const subItemsLine =
+          qType === 'true_false' && Array.isArray(p.slot.subItems) && p.slot.subItems.length > 0
+            ? `\n  Các ý Đúng/Sai bắt buộc:\n${p.slot.subItems
+                .slice(0, 4)
+                .map(
+                  (si, idx) =>
+                    `    - ${si.label || `Ý ${['a', 'b', 'c', 'd'][idx]}`} [${si.difficulty}]: ${
+                      si.content || p.topicLabel
+                    }`
+                )
+                .join('\n')}`
+            : '';
+        return `- [NHÓM slotIndex=${p.slotIndex}] Sinh ĐÚNG ${p.count} câu · Lớp ${p.slot.grade} · Chương "${p.chapterLabel}" · Chủ đề "${p.topicLabel}" · Mức độ "${p.slot.difficulty}"${specLine}${subItemsLine}`;
+      })
+      .join('\n');
+
+    const buckets: GeneratedDraft[][] = slotPlans.map(() => []);
+
+    if (qType === 'true_false') {
+      const prompt = `Sinh ĐÚNG ${totalNeeded} câu hỏi TRẮC NGHIỆM ĐÚNG/SAI (Phần II chuẩn 2025) phân bổ chính xác theo từng nhóm dưới đây:\n${slotManifest}
+
+Với mỗi câu trả về JSON object gồm:
+- "slotIndex": số nguyên khớp đúng chỉ số NHÓM ở trên.
+- "content": đề dẫn bài toán ngắn gọn, sát đúng nội dung của nhóm đó.
+- "trueFalseItems": ĐÚNG 4 mệnh đề tương ứng a), b), c), d) (không ghi tiền tố a), b)...), mỗi mệnh đề có "text" và "isTrue" (boolean).
+- "explanation": giải thích ngắn gọn vì sao từng ý a, b, c, d Đúng/Sai.
+Mọi công thức toán bọc trong $...$ chuẩn LaTeX. Trả về đúng ${totalNeeded} phần tử JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          slotIndex: number;
+          content: string;
+          trueFalseItems: Array<{ text: string; isTrue: boolean }>;
+          explanation: string;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi Trắc nghiệm Đúng/Sai (Phần II) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Phân bổ đúng số lượng câu cho từng slotIndex. Tự kiểm chứng phép tính chính xác 100%, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  slotIndex: { type: Type.INTEGER },
+                  content: { type: Type.STRING },
+                  trueFalseItems: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        text: { type: Type.STRING },
+                        isTrue: { type: Type.BOOLEAN },
+                      },
+                      required: ['text', 'isTrue'],
+                    },
+                  },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['slotIndex', 'content', 'trueFalseItems', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: options?.fastMode }
+      );
+
+      for (const q of arr) {
+        if (!q || typeof q.content !== 'string' || !q.content.trim()) continue;
+        const sIdx = Math.round(Number(q.slotIndex));
+        const plan =
+          sIdx >= 0 && sIdx < slotPlans.length && buckets[sIdx].length < slotPlans[sIdx].count
+            ? slotPlans[sIdx]
+            : slotPlans.find((p) => buckets[p.slotIndex].length < p.count);
+        if (!plan) continue;
+        const rawItems = Array.isArray(q.trueFalseItems) ? q.trueFalseItems : [];
+        const tfItems: [
+          TrueFalseStatement,
+          TrueFalseStatement,
+          TrueFalseStatement,
+          TrueFalseStatement,
+        ] = [
+          { text: (rawItems[0]?.text || 'Mệnh đề a').trim(), isTrue: Boolean(rawItems[0]?.isTrue) },
+          { text: (rawItems[1]?.text || 'Mệnh đề b').trim(), isTrue: Boolean(rawItems[1]?.isTrue) },
+          { text: (rawItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(rawItems[2]?.isTrue) },
+          { text: (rawItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(rawItems[3]?.isTrue) },
+        ];
+        buckets[plan.slotIndex].push({
+          grade: plan.slot.grade,
+          chapter: plan.chapterLabel,
+          topic: plan.topicLabel,
+          difficulty: plan.slot.difficulty,
+          questionType: 'true_false',
+          content: q.content.trim(),
+          options: [tfItems[0].text, tfItems[1].text, tfItems[2].text, tfItems[3].text],
+          correctIndex: 0,
+          trueFalseItems: tfItems,
+          points: plan.points,
+          explanation: (q.explanation || 'Đáp án theo hướng dẫn giải chuẩn GDPT 2018.').trim(),
+        });
+      }
+    } else if (qType === 'short_answer') {
+      const prompt = `Sinh ĐÚNG ${totalNeeded} câu hỏi TRẢ LỜI NGẮN (Phần III chuẩn 2025) phân bổ chính xác theo từng nhóm dưới đây:\n${slotManifest}
+
+Với mỗi câu trả về JSON object gồm:
+- "slotIndex": số nguyên khớp đúng chỉ số NHÓM ở trên.
+- "content": đề bài rõ ràng, có yêu cầu làm tròn nếu ra số thập phân.
+- "shortAnswer": ĐÁP SỐ NGẮN GỌN là 1 con số duy nhất tối đa 4 ký tự tính cả dấu âm và dấu phẩy thập phân (ví dụ: "12", "-4", "2,5").
+- "explanation": lời giải ngắn gọn, chính xác dẫn đến đáp số trên.
+Mọi công thức toán bọc trong $...$ chuẩn LaTeX. Trả về đúng ${totalNeeded} phần tử JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          slotIndex: number;
+          content: string;
+          shortAnswer: string;
+          explanation: string;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi Trả lời ngắn (Phần III) Toán THPT chuẩn GDPT 2018. Phân bổ đúng số lượng câu cho từng slotIndex. Tính toán chính xác 100%, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  slotIndex: { type: Type.INTEGER },
+                  content: { type: Type.STRING },
+                  shortAnswer: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['slotIndex', 'content', 'shortAnswer', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: options?.fastMode }
+      );
+
+      for (const q of arr) {
+        if (!q || typeof q.content !== 'string' || !q.content.trim()) continue;
+        const sIdx = Math.round(Number(q.slotIndex));
+        const plan =
+          sIdx >= 0 && sIdx < slotPlans.length && buckets[sIdx].length < slotPlans[sIdx].count
+            ? slotPlans[sIdx]
+            : slotPlans.find((p) => buckets[p.slotIndex].length < p.count);
+        if (!plan) continue;
+        buckets[plan.slotIndex].push({
+          grade: plan.slot.grade,
+          chapter: plan.chapterLabel,
+          topic: plan.topicLabel,
+          difficulty: plan.slot.difficulty,
+          questionType: 'short_answer',
+          content: q.content.trim(),
+          options: ['', '', '', ''],
+          correctIndex: 0,
+          shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
+          points: plan.points,
+          explanation: (q.explanation || 'Lời giải chi tiết theo chương trình Toán THPT.').trim(),
+        });
+      }
+    } else {
+      // mcq multi-slot batch
+      const prompt = `Sinh ĐÚNG ${totalNeeded} câu hỏi TRẮC NGHIỆM 4 LỰA CHỌN (Phần I) phân bổ chính xác theo từng nhóm dưới đây:\n${slotManifest}
+
+Với mỗi câu trả về JSON object gồm:
+- "slotIndex": số nguyên khớp đúng chỉ số NHÓM ở trên.
+- "content": đề bài khác nhau, không trùng lặp, sát đúng chủ đề & mức độ của nhóm đó.
+- "options": ĐÚNG 4 phương án trả lời (KHÔNG ghi tiền tố A., B., C., D.).
+- "correctIndex": số nguyên từ 0 đến 3.
+- "explanation": lời giải chi tiết ngắn gọn, chính xác.
+Mọi công thức toán bọc trong $...$ chuẩn LaTeX. Trả về đúng ${totalNeeded} phần tử JSON.`;
+
+      const arr = await generateJsonResilient<
+        Array<{
+          slotIndex: number;
+          content: string;
+          options: string[];
+          correctIndex: number;
+          explanation: string;
+        }>
+      >(
+        ai,
+        {
+          contents: prompt,
+          config: {
+            systemInstruction: buildMasterSystemInstruction(
+              `Biên soạn câu hỏi trắc nghiệm Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Phân bổ đúng số lượng câu cho từng slotIndex. Tự kiểm chứng phép tính và chỉ có đúng 1 đáp án chính xác, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              'teacher',
+              { compactForJson: true }
+            ),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  slotIndex: { type: Type.INTEGER },
+                  content: { type: Type.STRING },
+                  options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  correctIndex: { type: Type.INTEGER },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['slotIndex', 'content', 'options', 'correctIndex', 'explanation'],
+              },
+            },
+          },
+        },
+        { fallback: [], maxFieldLen: 6000, salvageArray: true, fastMode: options?.fastMode }
+      );
+
+      for (const q of arr) {
+        if (!q || typeof q.content !== 'string' || !q.content.trim()) continue;
+        const sIdx = Math.round(Number(q.slotIndex));
+        const plan =
+          sIdx >= 0 && sIdx < slotPlans.length && buckets[sIdx].length < slotPlans[sIdx].count
+            ? slotPlans[sIdx]
+            : slotPlans.find((p) => buckets[p.slotIndex].length < p.count);
+        if (!plan) continue;
+        const rawOpts = Array.isArray(q.options) ? q.options : [];
+        const opts: [string, string, string, string] = [
+          String(rawOpts[0] ?? 'Đáp án A'),
+          String(rawOpts[1] ?? 'Đáp án B'),
+          String(rawOpts[2] ?? 'Đáp án C'),
+          String(rawOpts[3] ?? 'Đáp án D'),
+        ];
+        buckets[plan.slotIndex].push({
+          grade: plan.slot.grade,
+          chapter: plan.chapterLabel,
+          topic: plan.topicLabel,
+          difficulty: plan.slot.difficulty,
+          questionType: 'mcq',
+          content: q.content.trim(),
+          options: opts,
+          correctIndex: Math.min(Math.max(Number(q.correctIndex ?? 0) || 0, 0), 3),
+          points: plan.points,
+          explanation: (q.explanation || 'Đáp án chuẩn theo chương trình Toán THPT.').trim(),
+        });
+      }
+    }
+
+    // Surgical top-up only if AI returned fewer items than requested for any slot
+    for (const plan of slotPlans) {
+      const current = buckets[plan.slotIndex];
+      const missing = plan.count - current.length;
+      if (missing > 0) {
+        const extra = await generateQuestionsAI({
+          grade: plan.slot.grade,
+          chapter: plan.chapterLabel,
+          topic: plan.topicLabel,
+          specification: plan.slot.specification,
+          difficulty: plan.slot.difficulty,
+          count: missing,
+          questionType: qType,
+          pointsPerQuestion: plan.points,
+          subItems: plan.slot.subItems,
+          includeVisuals: options?.includeVisuals !== false,
+          fastMode: options?.fastMode,
+        });
+        current.push(...extra.slice(0, missing));
+      }
+      for (const q of current.slice(0, plan.count)) {
+        finalResults.push({ rowIndex: Number(plan.slot.rowIndex) || 0, question: q });
+      }
+    }
+  }
+
+  return finalResults;
 }
 
 /**
