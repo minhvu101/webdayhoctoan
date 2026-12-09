@@ -167,7 +167,14 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
 
     for (let c = 1; c <= maxCol; c++) {
       const norm = normalizeHeader(cellToString(row.getCell(c).value));
-      if (norm.includes('hovaten') || norm.includes('hoten') || norm === 'tenhocsinh') {
+      if (
+        norm.includes('hovaten') ||
+        norm.includes('hoten') ||
+        norm === 'tenhocsinh' ||
+        norm.includes('hodem') ||
+        norm.includes('holot') ||
+        norm === 'ho'
+      ) {
         fullNameCol = c;
         break;
       }
@@ -178,7 +185,7 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
     headerRowIdx = r;
     const nextRow = r + 1 <= sheet.rowCount ? sheet.getRow(r + 1) : null;
 
-    // Detect whether row r+1 is a vnEdu sub-header row (e.g. merged "Họ và tên" + sub-headers 1,2,3,4,5 / TX1..TX5 under merged "ĐĐGtx")
+    // Detect whether row r+1 is a vnEdu sub-header row (e.g. merged "Họ và tên" + "Họ đệm"/"Tên", or sub-headers 1..5 / TX1..TX5 under merged "ĐĐGtx")
     let hasSubHeaderRow = false;
     if (nextRow) {
       const nextNameNorm = normalizeHeader(cellToString(nextRow.getCell(fullNameCol).value));
@@ -186,13 +193,18 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
         !nextNameNorm ||
         nextNameNorm.includes('hovaten') ||
         nextNameNorm.includes('hoten') ||
-        nextNameNorm === 'tenhocsinh';
+        nextNameNorm === 'tenhocsinh' ||
+        nextNameNorm.includes('hodem') ||
+        nextNameNorm.includes('holot') ||
+        nextNameNorm === 'ho';
 
       if (nextNameBlankOrRepeated) {
         for (let c = 1; c <= maxCol; c++) {
           const topNorm = normalizeHeader(cellToString(row.getCell(c).value));
           const subNorm = normalizeHeader(cellToString(nextRow.getCell(c).value));
           if (
+            subNorm === 'ten' ||
+            subNorm === 'tenhs' ||
             matchExplicitTxKey(subNorm) ||
             (isGenericTxHeader(topNorm) && (/^[1-5]$/.test(subNorm) || subNorm.startsWith('tx'))) ||
             subNorm === 'gk' ||
@@ -207,7 +219,106 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
       }
     }
 
-    const tempMap: Record<string, number> = { fullName: fullNameCol };
+    const candidateDataStart = hasSubHeaderRow ? headerRowIdx + 2 : headerRowIdx + 1;
+
+    // Detect if student name is split across two columns: [Họ và tên đệm | Tên]
+    let firstNameCol = 0;
+    const adjCol = fullNameCol + 1;
+    if (adjCol <= maxCol) {
+      const fullTopNorm = normalizeHeader(cellToString(row.getCell(fullNameCol).value));
+      const adjTopCell = row.getCell(adjCol);
+      const adjTopNorm = normalizeHeader(cellToString(adjTopCell.value));
+      const adjSubNorm =
+        hasSubHeaderRow && nextRow ? normalizeHeader(cellToString(nextRow.getCell(adjCol).value)) : '';
+
+      const isKnownNonNameHeader =
+        adjTopNorm.includes('mahs') ||
+        adjTopNorm.includes('mahocsinh') ||
+        adjTopNorm.includes('ngaysinh') ||
+        adjTopNorm.includes('namsinh') ||
+        adjTopNorm.includes('gioitinh') ||
+        adjTopNorm === 'nu' ||
+        adjTopNorm === 'phai' ||
+        Boolean(matchExplicitTxKey(adjTopNorm)) ||
+        Boolean(matchExplicitTxKey(adjSubNorm)) ||
+        isGenericTxHeader(adjTopNorm) ||
+        isGenericTxHeader(adjSubNorm) ||
+        adjTopNorm.includes('gk') ||
+        adjTopNorm.includes('ck') ||
+        adjTopNorm.includes('dtb') ||
+        adjTopNorm.includes('nhanxet');
+
+      if (!isKnownNonNameHeader) {
+        const isExplicitTenHeader =
+          adjTopNorm === 'ten' ||
+          adjTopNorm === 'tenhs' ||
+          adjTopNorm === 'tenhocsinh' ||
+          adjSubNorm === 'ten' ||
+          adjSubNorm === 'tenhs';
+        const isMergedWithFullName = Boolean(
+          adjTopCell.isMerged &&
+            adjTopCell.master &&
+            adjTopCell.master.address === row.getCell(fullNameCol).master?.address
+        );
+        const isLastNameOnlyHeader =
+          fullTopNorm === 'ho' ||
+          fullTopNorm.includes('hodem') ||
+          fullTopNorm.includes('holot') ||
+          fullTopNorm.includes('tendem');
+
+        if (isExplicitTenHeader || isMergedWithFullName || isLastNameOnlyHeader) {
+          firstNameCol = adjCol;
+        } else if (!adjTopNorm || adjTopNorm === fullTopNorm) {
+          // Inspect sample data rows in adjCol to see if they contain Vietnamese given names
+          let nameLikeCount = 0;
+          let otherCount = 0;
+          for (let sr = candidateDataStart; sr <= Math.min(sheet.rowCount, candidateDataStart + 14); sr++) {
+            const sRow = sheet.getRow(sr);
+            const c2 = sRow.getCell(adjCol);
+            if (
+              c2.isMerged &&
+              c2.master &&
+              c2.master.address === sRow.getCell(fullNameCol).master?.address
+            ) {
+              continue;
+            }
+            const raw = cellToString(c2.value);
+            if (!raw) continue;
+            const normVal = normalizeHeader(raw);
+            const isNumeric = /^[\d.,]+$/.test(raw.trim());
+            const isDateLike = /^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}$/.test(raw.trim());
+            const isGenderFlag = normVal === 'nam' || normVal === 'nu' || normVal === 'x';
+            if (isNumeric || isDateLike || isGenderFlag || raw.length > 28) {
+              otherCount += 1;
+            } else if (/[a-zA-ZÀ-ỹ]/.test(raw)) {
+              nameLikeCount += 1;
+            }
+          }
+          if (nameLikeCount >= 2 && nameLikeCount >= otherCount * 2) {
+            firstNameCol = adjCol;
+          }
+        }
+      }
+    }
+
+    // Fallback: look for an explicit "Tên" column anywhere if not directly adjacent
+    if (!firstNameCol) {
+      for (let c = 1; c <= maxCol; c++) {
+        if (c === fullNameCol) continue;
+        const topNorm = normalizeHeader(cellToString(row.getCell(c).value));
+        const subNorm =
+          hasSubHeaderRow && nextRow ? normalizeHeader(cellToString(nextRow.getCell(c).value)) : '';
+        if (topNorm === 'ten' || subNorm === 'ten') {
+          firstNameCol = c;
+          break;
+        }
+      }
+    }
+
+    const tempMap: Record<string, number> = {
+      fullName: fullNameCol,
+      ...(firstNameCol ? { firstName: firstNameCol } : {}),
+    };
     const genericTxCols: number[] = [];
 
     for (let c = 1; c <= maxCol; c++) {
@@ -219,7 +330,7 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
 
       if (!topNorm && !subNorm) continue;
 
-      if (c === fullNameCol) continue;
+      if (c === fullNameCol || c === firstNameCol) continue;
 
       if (
         !tempMap.studentCode &&
@@ -318,7 +429,7 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
     }
 
     Object.assign(colMap, tempMap);
-    dataStartRow = hasSubHeaderRow ? headerRowIdx + 2 : headerRowIdx + 1;
+    dataStartRow = candidateDataStart;
     break;
   }
 
@@ -328,25 +439,114 @@ export async function parseGradebookExcelFile(contentBase64: string): Promise<Pa
     );
   }
 
+  const isVnEduFooterBanner = (norm: string): boolean =>
+    norm.startsWith('thongke') ||
+    norm.includes('thongkehocky') ||
+    norm.includes('thongkehocki') ||
+    norm.includes('thongkecanam') ||
+    norm.includes('bangthongke') ||
+    norm.includes('tongkethocky') ||
+    norm.includes('tongketnamhoc');
+
+  const isNonStudentRowText = (norm: string): boolean => {
+    if (!norm) return true;
+    if (isVnEduFooterBanner(norm)) return true;
+    if (
+      norm.includes('sohocsinhdat') ||
+      norm.includes('sohsdat') ||
+      norm.includes('soluongtile') ||
+      norm.includes('soluongtyle') ||
+      norm.includes('tilephantram') ||
+      norm.includes('tylephantram') ||
+      norm.includes('tongso') ||
+      norm.includes('tongcong') ||
+      norm.includes('trungbinh') ||
+      norm.includes('giaovien') ||
+      norm.includes('hieutruong') ||
+      norm.includes('kyten') ||
+      norm.includes('nguoilap') ||
+      norm.includes('hovaten') ||
+      norm === 'hoten' ||
+      norm === 'tenhocsinh' ||
+      norm === 'hodemten' ||
+      norm === 'hotenten'
+    ) {
+      return true;
+    }
+    return (
+      norm === 'tot' ||
+      norm === 'kha' ||
+      norm === 'dat' ||
+      norm === 'chua' ||
+      norm === 'chuadat' ||
+      norm === 'gioi' ||
+      norm === 'yeu' ||
+      norm === 'kem'
+    );
+  };
+
   const rows: ParsedGradebookImportRow[] = [];
   for (let r = dataStartRow; r <= sheet.rowCount; r++) {
     const row = sheet.getRow(r);
-    const fullName = cellToString(row.getCell(colMap.fullName).value);
+    const nameCell = row.getCell(colMap.fullName);
+    const codeCell = colMap.studentCode ? row.getCell(colMap.studentCode) : null;
+
+    // Check first few cells for vnEdu footer banner (even when merged from col A)
+    let rowBannerDetected = false;
+    for (let c = 1; c <= Math.min(sheet.columnCount || 10, colMap.fullName + 2); c++) {
+      const cNorm = normalizeHeader(cellToString(row.getCell(c).value));
+      if (isVnEduFooterBanner(cNorm)) {
+        rowBannerDetected = true;
+        break;
+      }
+    }
+    if (rowBannerDetected) {
+      if (rows.length > 0) break;
+      continue;
+    }
+
+    const part1 = cellToString(nameCell.value);
+    let part2 = '';
+    if (colMap.firstName) {
+      const cell2 = row.getCell(colMap.firstName);
+      const isMergedDuplicate = Boolean(
+        cell2.isMerged &&
+          cell2.master &&
+          cell2.master.address === nameCell.master?.address
+      );
+      if (!isMergedDuplicate) {
+        part2 = cellToString(cell2.value);
+      }
+    }
+    const fullName =
+      part2 && normalizeHeader(part2) !== normalizeHeader(part1)
+        ? `${part1} ${part2}`.replace(/\s+/g, ' ').trim()
+        : part1.replace(/\s+/g, ' ').trim();
+
     if (!fullName || fullName.length < 2) continue;
     const normName = normalizeHeader(fullName);
+    const rawCode = codeCell ? cellToString(codeCell.value).slice(0, 32) : '';
+    const normCode = normalizeHeader(rawCode);
+
+    // Detect merged banner spanning both studentCode and fullName columns
+    const isMergedBannerAcrossCodeAndName = Boolean(
+      codeCell &&
+        codeCell.isMerged &&
+        nameCell.isMerged &&
+        codeCell.master?.address &&
+        codeCell.master.address === nameCell.master?.address
+    );
+
     if (
-      normName.includes('tongso') ||
-      normName.includes('trungbinh') ||
-      normName.includes('giaovien') ||
-      normName.includes('hovaten') ||
-      normName === 'hoten' ||
-      normName === 'tenhocsinh'
+      isMergedBannerAcrossCodeAndName ||
+      isNonStudentRowText(normName) ||
+      (normCode && isNonStudentRowText(normCode))
     ) {
       continue;
     }
 
     rows.push({
-      studentCode: colMap.studentCode ? cellToString(row.getCell(colMap.studentCode).value).slice(0, 32) : '',
+      studentCode: rawCode,
       fullName: fullName.slice(0, 120),
       tx1: colMap.tx1 ? parseScoreCell(row.getCell(colMap.tx1).value) : null,
       tx2: colMap.tx2 ? parseScoreCell(row.getCell(colMap.tx2).value) : null,

@@ -16,11 +16,14 @@ import {
   Save,
   CloudCheck,
   AlertCircle,
+  Pencil,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { auth } from '../lib/firebase.ts';
 import {
   batchCreateFirestoreGradebookStudents,
+  batchDeleteFirestoreGradebookStudents,
+  batchReplaceFirestoreGradebookStudents,
   batchUpdateFirestoreGradebookComments,
   computeSubjectGradebookMetrics,
   createFirestoreGradebookClass,
@@ -137,6 +140,60 @@ function formatNowTime(): string {
   return new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
 }
 
+function normalizeTextKey(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function isVnEduStatsOrFooterRow(fullName: string, studentCode?: string): boolean {
+  const norm = normalizeTextKey(fullName);
+  const codeNorm = normalizeTextKey(studentCode || '');
+  if (!norm) return true;
+  if (
+    norm.startsWith('thongke') ||
+    norm.includes('thongkehocky') ||
+    norm.includes('thongkehocki') ||
+    norm.includes('thongkecanam') ||
+    norm.includes('bangthongke') ||
+    norm.includes('sohocsinhdat') ||
+    norm.includes('sohsdat') ||
+    norm.includes('soluongtile') ||
+    norm.includes('soluongtyle') ||
+    norm.includes('tilephantram') ||
+    norm.includes('tylephantram') ||
+    norm.includes('tongso') ||
+    norm.includes('tongcong') ||
+    norm.includes('giaovien') ||
+    norm.includes('hieutruong') ||
+    norm.includes('kyten') ||
+    norm.includes('hovaten') ||
+    norm === 'hoten' ||
+    norm === 'tenhocsinh'
+  ) {
+    return true;
+  }
+  if (
+    norm === 'tot' ||
+    norm === 'kha' ||
+    norm === 'dat' ||
+    norm === 'chua' ||
+    norm === 'chuadat' ||
+    norm === 'gioi' ||
+    norm === 'yeu' ||
+    norm === 'kem'
+  ) {
+    return true;
+  }
+  if (codeNorm && codeNorm === norm && /\s/.test(fullName.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   user,
   onRequireTeacherLogin,
@@ -183,6 +240,16 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
 
   const [classPendingDelete, setClassPendingDelete] = useState<SubjectGradebookClass | null>(null);
   const [deletingClass, setDeletingClass] = useState(false);
+
+  const [pendingImport, setPendingImport] = useState<{
+    sourceLabel: string;
+    rows: Array<Partial<SubjectGradebookStudent>>;
+  } | null>(null);
+  const [applyingImport, setApplyingImport] = useState(false);
+
+  const [editingNameId, setEditingNameId] = useState<string | null>(null);
+  const [editingNameValue, setEditingNameValue] = useState('');
+  const [cleaningStatsRows, setCleaningStatsRows] = useState(false);
 
   const excelInputRef = useRef<HTMLInputElement>(null);
   const debounceTimersRef = useRef<Record<string, number>>({});
@@ -855,12 +922,79 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     }
   };
 
+  const commitImportedRows = async (
+    rowsToImport: Array<Partial<SubjectGradebookStudent>>,
+    replaceExisting: boolean,
+    sourceLabel: string
+  ) => {
+    if (!selectedClass || rowsToImport.length === 0) return;
+    setApplyingImport(true);
+    setSaveStatus('saving');
+    try {
+      let savedStudents: SubjectGradebookStudent[];
+      if (useFirestore) {
+        savedStudents = replaceExisting
+          ? await batchReplaceFirestoreGradebookStudents(
+              selectedClass.id,
+              user.id,
+              selectedClass.term,
+              rowsToImport
+            )
+          : await batchCreateFirestoreGradebookStudents(
+              selectedClass.id,
+              user.id,
+              selectedClass.term,
+              rowsToImport
+            );
+      } else {
+        const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
+          `/api/gradebook/classes/${selectedClass.id}/students/batch`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              students: rowsToImport,
+              replaceExisting,
+              classMeta: selectedClass,
+            }),
+          }
+        );
+        savedStudents = saved.students;
+      }
+
+      if (replaceExisting) {
+        dirtyIdsRef.current.clear();
+        setScoreDrafts({});
+        setStudents(savedStudents);
+      } else {
+        setStudents((prev) => [...prev, ...savedStudents]);
+      }
+      setPendingImport(null);
+      markSavedNow();
+      showToast({
+        variant: 'success',
+        title: replaceExisting
+          ? `Đã cập nhật đủ ${savedStudents.length} học sinh (${sourceLabel})`
+          : `Đã nhập & tự động lưu ${savedStudents.length} học sinh (${sourceLabel})`,
+        description:
+          'Danh sách đầy đủ Họ và tên kèm điểm đã được lưu an toàn lên đám mây.',
+      });
+    } catch (err) {
+      setSaveStatus('error');
+      showToast({
+        variant: 'error',
+        title: 'Lỗi lưu danh sách học sinh',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setApplyingImport(false);
+    }
+  };
+
   const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !selectedClass) return;
     setImportingExcel(true);
-    setSaveStatus('saving');
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -880,37 +1014,11 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         }
       );
 
-      let addedStudents: SubjectGradebookStudent[];
-      if (useFirestore) {
-        addedStudents = await batchCreateFirestoreGradebookStudents(
-          selectedClass.id,
-          user.id,
-          selectedClass.term,
-          parsed.rows
-        );
+      if (studentsRef.current.length > 0) {
+        setPendingImport({ sourceLabel: 'từ Excel', rows: parsed.rows });
       } else {
-        const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
-          `/api/gradebook/classes/${selectedClass.id}/students/batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              students: parsed.rows,
-              replaceExisting: false,
-              classMeta: selectedClass,
-            }),
-          }
-        );
-        addedStudents = saved.students;
+        await commitImportedRows(parsed.rows, false, 'từ Excel');
       }
-
-      setStudents((prev) => [...prev, ...addedStudents]);
-      markSavedNow();
-      showToast({
-        variant: 'success',
-        title: `Đã nhập & tự động lưu ${addedStudents.length} học sinh từ Excel`,
-        description:
-          'Danh sách và điểm đã được lưu an toàn lên đám mây. Bấm "AI viết nhận xét" để tạo nhận xét tự động cho cả lớp!',
-      });
     } catch (err) {
       setSaveStatus('error');
       showToast({
@@ -926,71 +1034,96 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const handlePasteImport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedClass || !pasteText.trim()) return;
-    const lines = pasteText
+    const rawLines = pasteText
       .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
+      .map((l) => l.replace(/\r/g, ''))
+      .filter((l) => l.trim().length > 0);
+
+    const matrix = rawLines.map((line) => line.split('\t').map((c) => c.trim()));
+    if (matrix.length === 0) return;
+
+    // Detect optional leading STT column (1, 2, 3...)
+    const sttLikeCount = matrix.filter((cols) => cols.length >= 2 && /^\d{1,3}$/.test(cols[0])).length;
+    const hasLeadingStt = sttLikeCount >= Math.max(1, Math.ceil(matrix.length * 0.5));
+    const nameColIdx = hasLeadingStt ? 1 : 0;
+
+    // Detect whether name is split across [Họ và tên đệm | Tên]
+    const splitNameLikeCount = matrix.filter((cols) => {
+      const nextVal = cols[nameColIdx + 1] ?? '';
+      return (
+        cols.length > nameColIdx + 1 &&
+        nextVal.length > 0 &&
+        parseScoreField(nextVal) === null &&
+        /[a-zA-ZÀ-ỹ]/.test(nextVal)
+      );
+    }).length;
+    const hasSplitNameCols = splitNameLikeCount >= Math.max(1, Math.ceil(matrix.length * 0.5));
+    const scoreStartIdx = nameColIdx + (hasSplitNameCols ? 2 : 1);
 
     const parsedRows: Array<Partial<SubjectGradebookStudent>> = [];
-    for (const line of lines) {
-      const cols = line.split('\t').map((c) => c.trim());
-      if (cols.length === 1) {
-        parsedRows.push({ fullName: cols[0] });
-      } else {
-        // Format chuẩn vnEdu môn Toán (5 TX): Họ tên \t TX1 \t TX2 \t TX3 \t TX4 \t TX5 \t GK \t CK [\t HK1]
-        parsedRows.push({
-          fullName: cols[0],
-          tx1: parseScoreField(cols[1] ?? ''),
-          tx2: parseScoreField(cols[2] ?? ''),
-          tx3: parseScoreField(cols[3] ?? ''),
-          tx4: parseScoreField(cols[4] ?? ''),
-          tx5: parseScoreField(cols[5] ?? ''),
-          gk: parseScoreField(cols[6] ?? ''),
-          ck: parseScoreField(cols[7] ?? ''),
-          hk1Avg: parseScoreField(cols[8] ?? ''),
-        });
+    for (const cols of matrix) {
+      const firstCellNorm = normalizeTextKey(cols[0] ?? '');
+      const secondCellNorm = normalizeTextKey(cols[1] ?? '');
+      if (firstCellNorm.startsWith('thongke') || secondCellNorm.startsWith('thongke')) {
+        if (parsedRows.length > 0) break;
+        continue;
       }
+
+      const part1 = cols[nameColIdx] ?? '';
+      const part2 = hasSplitNameCols ? cols[nameColIdx + 1] ?? '' : '';
+      const fullName = `${part1} ${part2}`.replace(/\s+/g, ' ').trim();
+      if (!fullName || fullName.length < 2) continue;
+
+      const normCheck = normalizeTextKey(fullName);
+      if (
+        normCheck.includes('hovaten') ||
+        normCheck === 'hoten' ||
+        normCheck.includes('hodem') ||
+        isVnEduStatsOrFooterRow(fullName)
+      ) {
+        continue;
+      }
+
+      parsedRows.push({
+        fullName,
+        tx1: parseScoreField(cols[scoreStartIdx] ?? ''),
+        tx2: parseScoreField(cols[scoreStartIdx + 1] ?? ''),
+        tx3: parseScoreField(cols[scoreStartIdx + 2] ?? ''),
+        tx4: parseScoreField(cols[scoreStartIdx + 3] ?? ''),
+        tx5: parseScoreField(cols[scoreStartIdx + 4] ?? ''),
+        gk: parseScoreField(cols[scoreStartIdx + 5] ?? ''),
+        ck: parseScoreField(cols[scoreStartIdx + 6] ?? ''),
+        hk1Avg: parseScoreField(cols[scoreStartIdx + 7] ?? ''),
+      });
     }
 
     if (parsedRows.length === 0) return;
+    setPasteText('');
+    setShowPasteModal(false);
+
+    if (studentsRef.current.length > 0) {
+      setPendingImport({ sourceLabel: 'dán từ Excel', rows: parsedRows });
+    } else {
+      await commitImportedRows(parsedRows, false, 'dán từ Excel');
+    }
+  };
+
+  const handleSaveEditedName = async (st: SubjectGradebookStudent) => {
+    const clean = editingNameValue.replace(/\s+/g, ' ').trim();
+    setEditingNameId(null);
+    if (!selectedClass || !clean || clean === st.fullName) return;
+    const updatedLocal: SubjectGradebookStudent = { ...st, fullName: clean };
+    setStudents((prev) => prev.map((item) => (item.id === st.id ? updatedLocal : item)));
     setSaveStatus('saving');
     try {
-      let addedStudents: SubjectGradebookStudent[];
-      if (useFirestore) {
-        addedStudents = await batchCreateFirestoreGradebookStudents(
-          selectedClass.id,
-          user.id,
-          selectedClass.term,
-          parsedRows
-        );
-      } else {
-        const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
-          `/api/gradebook/classes/${selectedClass.id}/students/batch`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              students: parsedRows,
-              replaceExisting: false,
-              classMeta: selectedClass,
-            }),
-          }
-        );
-        addedStudents = saved.students;
-      }
-      setStudents((prev) => [...prev, ...addedStudents]);
-      setPasteText('');
-      setShowPasteModal(false);
+      const saved = await persistSingleStudent(selectedClass, updatedLocal);
+      setStudents((prev) => prev.map((item) => (item.id === st.id ? saved : item)));
       markSavedNow();
-      showToast({
-        variant: 'success',
-        title: `Đã dán & tự động lưu ${addedStudents.length} học sinh`,
-        description: 'Thầy/cô có thể bấm "AI viết nhận xét cả lớp" ngay bây giờ.',
-      });
     } catch (err) {
       setSaveStatus('error');
       showToast({
         variant: 'error',
-        title: 'Lỗi nhập danh sách',
+        title: 'Không thể cập nhật tên học sinh',
         description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
       });
     }
@@ -1047,6 +1180,44 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     });
   };
 
+  const detectedStatsRows = useMemo(
+    () => students.filter((s) => isVnEduStatsOrFooterRow(s.fullName, s.studentCode)),
+    [students]
+  );
+
+  const handleCleanDetectedStatsRows = async () => {
+    if (!selectedClass || detectedStatsRows.length === 0 || cleaningStatsRows) return;
+    setCleaningStatsRows(true);
+    setSaveStatus('saving');
+    try {
+      const targetIds = detectedStatsRows.map((s) => s.id);
+      if (useFirestore) {
+        await batchDeleteFirestoreGradebookStudents(selectedClass.id, targetIds);
+      } else {
+        await Promise.all(
+          targetIds.map((id) => apiFetch(`/api/gradebook/students/${id}`, { method: 'DELETE' }))
+        );
+      }
+      const removeSet = new Set(targetIds);
+      setStudents((prev) => prev.filter((s) => !removeSet.has(s.id)));
+      markSavedNow();
+      showToast({
+        variant: 'success',
+        title: `Đã dọn sạch ${targetIds.length} dòng thống kê`,
+        description: 'Bảng điểm chỉ giữ lại danh sách học sinh thực tế.',
+      });
+    } catch (err) {
+      setSaveStatus('error');
+      showToast({
+        variant: 'error',
+        title: 'Chưa thể xóa các dòng thống kê',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setCleaningStatsRows(false);
+    }
+  };
+
   const stats = useMemo(() => {
     const term = selectedClass?.term ?? 'HK2';
     let complete = 0;
@@ -1055,7 +1226,8 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     let kha = 0;
     let dat = 0;
     let chuaDat = 0;
-    students.forEach((s) => {
+    const validStudents = students.filter((s) => !isVnEduStatsOrFooterRow(s.fullName, s.studentCode));
+    validStudents.forEach((s) => {
       const m = calcLocalMetrics(s, term);
       if (m.isComplete) complete += 1;
       if (s.aiComment.trim()) commented += 1;
@@ -1064,7 +1236,17 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
       else if (m.rating === 'Đạt') dat += 1;
       else if (m.rating === 'Chưa đạt') chuaDat += 1;
     });
-    return { complete, commented, tot, kha, dat, chuaDat };
+    const ratedCount = tot + kha + dat + chuaDat;
+    return {
+      studentCount: validStudents.length,
+      complete,
+      commented,
+      tot,
+      kha,
+      dat,
+      chuaDat,
+      ratedCount,
+    };
   }, [students, selectedClass]);
 
   const isYearMode = selectedClass?.term === 'CN';
@@ -1270,21 +1452,41 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-3 text-slate-600 tabular-nums">
             <span>
-              Sĩ số: <strong className="text-slate-900">{students.length}</strong>
+              Sĩ số: <strong className="text-slate-900">{stats.studentCount}</strong>
             </span>
             <span>·</span>
             <span>
-              Đủ điểm: <strong className="text-blue-700">{stats.complete}/{students.length}</strong>
+              Đủ điểm: <strong className="text-blue-700">{stats.complete}/{stats.studentCount}</strong>
             </span>
             <span>·</span>
             <span>
               Đã có nhận xét: <strong className="text-emerald-700">{stats.commented}</strong>
             </span>
             <span>·</span>
-            <span className="text-emerald-700 font-semibold">Tốt: {stats.tot}</span>
-            <span className="text-blue-700 font-semibold">Khá: {stats.kha}</span>
-            <span className="text-amber-700 font-semibold">Đạt: {stats.dat}</span>
-            <span className="text-rose-700 font-semibold">Chưa đạt: {stats.chuaDat}</span>
+            {(() => {
+              const pct = (count: number) =>
+                stats.ratedCount > 0 ? ` (${((count / stats.ratedCount) * 100).toFixed(1)}%)` : '';
+              return (
+                <>
+                  <span className="text-emerald-700 font-semibold">
+                    Tốt: {stats.tot}
+                    {pct(stats.tot)}
+                  </span>
+                  <span className="text-blue-700 font-semibold">
+                    Khá: {stats.kha}
+                    {pct(stats.kha)}
+                  </span>
+                  <span className="text-amber-700 font-semibold">
+                    Đạt: {stats.dat}
+                    {pct(stats.dat)}
+                  </span>
+                  <span className="text-rose-700 font-semibold">
+                    Chưa đạt: {stats.chuaDat}
+                    {pct(stats.chuaDat)}
+                  </span>
+                </>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -1325,6 +1527,26 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
           </div>
         </div>
       </section>
+
+      {detectedStatsRows.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <strong>Phát hiện {detectedStatsRows.length} dòng thống kê vnEdu</strong> bị nhập nhầm từ lần tải lên trước (như <em>THỐNG KÊ HỌC KỲ 1</em>, <em>Số học sinh đạt</em>...). Từ nay hệ thống tự động lọc bỏ khi tải Excel, thầy/cô bấm nút bên cạnh để xóa nhanh các dòng thừa này.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={cleaningStatsRows}
+            onClick={handleCleanDetectedStatsRows}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-55 whitespace-nowrap shrink-0"
+          >
+            {cleaningStatsRows ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            Xóa {detectedStatsRows.length} dòng thống kê
+          </button>
+        </div>
+      )}
 
       {/* Main Gradebook Spreadsheet Table */}
       <section className="rounded-2xl border border-blue-200 bg-white shadow-sm overflow-hidden">
@@ -1418,7 +1640,41 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
                         {idx + 1}
                       </td>
                       <td className="py-2.5 px-3 pt-3">
-                        <div className="font-bold text-slate-900">{st.fullName}</div>
+                        {editingNameId === st.id ? (
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingNameValue}
+                              onChange={(e) => setEditingNameValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSaveEditedName(st);
+                                } else if (e.key === 'Escape') {
+                                  setEditingNameId(null);
+                                }
+                              }}
+                              onBlur={() => void handleSaveEditedName(st)}
+                              className="w-full min-w-[150px] rounded-lg border border-blue-400 bg-white px-2 py-1 text-xs font-bold text-slate-900 focus:outline-none"
+                            />
+                          </div>
+                        ) : (
+                          <div className="group flex items-center gap-1.5">
+                            <span className="font-bold text-slate-900">{st.fullName}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingNameId(st.id);
+                                setEditingNameValue(st.fullName);
+                              }}
+                              title="Sửa họ và tên học sinh"
+                              className="opacity-50 group-hover:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-blue-700 transition-opacity"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
                         {st.studentCode && (
                           <div className="text-[10px] text-slate-400 font-mono mt-0.5">
                             {st.studentCode}
@@ -1722,6 +1978,82 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Replace vs Append when class already has students */}
+      {pendingImport && selectedClass && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-blue-200 bg-white p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Xác nhận nhập {pendingImport.rows.length} học sinh ({pendingImport.sourceLabel})
+              </h3>
+              <button
+                type="button"
+                disabled={applyingImport}
+                onClick={() => setPendingImport(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
+              <div className="font-semibold text-slate-700">
+                Xem trước họ tên đã ghép đủ (5 học sinh đầu):
+              </div>
+              <ul className="space-y-0.5 text-slate-800 font-medium">
+                {pendingImport.rows.slice(0, 5).map((r, i) => (
+                  <li key={i}>
+                    {i + 1}. {r.fullName}
+                  </li>
+                ))}
+                {pendingImport.rows.length > 5 && (
+                  <li className="text-slate-500 italic">
+                    ... và {pendingImport.rows.length - 5} học sinh khác
+                  </li>
+                )}
+              </ul>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Lớp <strong>{selectedClass.className}</strong> hiện đang có{' '}
+              <strong>{students.length} học sinh</strong>. Thầy/cô muốn thay thế toàn bộ danh sách cũ (khuyên dùng để xóa danh sách thiếu tên trước đó) hay thêm vào cuối?
+            </p>
+
+            <div className="flex flex-col sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={applyingImport}
+                onClick={() => setPendingImport(null)}
+                className="rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={applyingImport}
+                onClick={() =>
+                  commitImportedRows(pendingImport.rows, false, pendingImport.sourceLabel)
+                }
+                className="rounded-xl border border-blue-300 bg-blue-50 px-3.5 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100 disabled:opacity-55"
+              >
+                Thêm vào cuối ({students.length + pendingImport.rows.length} HS)
+              </button>
+              <button
+                type="button"
+                disabled={applyingImport}
+                onClick={() =>
+                  commitImportedRows(pendingImport.rows, true, pendingImport.sourceLabel)
+                }
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-55"
+              >
+                {applyingImport && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Thay thế danh sách cũ ({pendingImport.rows.length} HS)
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

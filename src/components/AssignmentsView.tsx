@@ -36,6 +36,8 @@ import {
   gradeFirestoreSubmission,
   listFirestoreAssignments,
   listFirestoreExams,
+  listFirestoreGradebookClasses,
+  listFirestoreGradebookStudents,
   listFirestoreHomeroomClasses,
   listFirestoreHomeroomStudents,
   listFirestoreQuestions,
@@ -231,16 +233,19 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       let mergedAssignments = [...(aRes.assignments || [])];
       let mergedExams: ExamWithQuestions[] = [...(exRes.exams || [])];
       let mergedHomeroom: HomeroomClass[] = [...(hrApiRes.classes || [])];
-      const loadedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
+      let mergedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
 
       if (auth.currentUser) {
-        const [fsAssignments, fsQuestions, fsExams, fsHomeroom] = await Promise.all([
+        const [fsAssignments, fsQuestions, fsExams, fsHomeroom, fsGradebook] = await Promise.all([
           listFirestoreAssignments().catch(() => []),
           listFirestoreQuestions().catch(() => []),
           listFirestoreExams().catch(() => []),
           isTeacher
             ? listFirestoreHomeroomClasses(auth.currentUser.uid).catch(() => [])
             : Promise.resolve([] as HomeroomClass[]),
+          isTeacher
+            ? listFirestoreGradebookClasses(auth.currentUser.uid).catch(() => [])
+            : Promise.resolve([] as SubjectGradebookClass[]),
         ]);
 
         const seenQ = new Set(fsQuestions.map((q) => q.id));
@@ -252,6 +257,9 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
         const seenHr = new Set(fsHomeroom.map((c) => c.id));
         mergedHomeroom = [...fsHomeroom, ...mergedHomeroom.filter((c) => !seenHr.has(c.id))];
+
+        const seenGb = new Set(fsGradebook.map((c) => c.id));
+        mergedGradebook = [...fsGradebook, ...mergedGradebook.filter((c) => !seenGb.has(c.id))];
 
         const apiAssignMap = new Map(mergedAssignments.map((a) => [a.id, a]));
 
@@ -341,7 +349,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       setAssignments(mergedAssignments);
       setBankQuestions(mergedQuestions);
       setAvailableExams(mergedExams);
-      setGradebookClasses(loadedGradebook);
+      setGradebookClasses(mergedGradebook);
       setHomeroomClasses(mergedHomeroom);
     } finally {
       setLoading(false);
@@ -704,6 +712,12 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   const normalizeStudentName = (name: string) =>
     name.trim().replace(/\s+/g, ' ').toLowerCase();
 
+  const normalizeStudentAscii = (name: string) =>
+    normalizeStudentName(name)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd');
+
   const handleCopyShareNotice = async (a: EnrichedAssignment) => {
     const appUrl = window.location.origin;
     const text = [
@@ -789,31 +803,42 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     let pendingStudents: { id: string; name: string; className: string }[] = [];
     let rosterCount = 0;
     const submittedNames = new Set(mergedSubs.map((s) => normalizeStudentName(s.studentName)));
+    const submittedAscii = new Set(mergedSubs.map((s) => normalizeStudentAscii(s.studentName)));
+    const hasSubmittedStudent = (fullName: string) =>
+      submittedNames.has(normalizeStudentName(fullName)) ||
+      submittedAscii.has(normalizeStudentAscii(fullName));
     const normalizedTarget = normalizeClassName(a.className);
 
     if (auth.currentUser && !a.id.startsWith('assign_0')) {
-      // 1. Check Subject Gradebook roster first (teacher's created classes from start of year)
-      const matchedGbClass = gradebookClasses.find(
+      // 1. Check Subject Gradebook roster first (Firestore + Express fallback)
+      const matchedGbClasses = gradebookClasses.filter(
         (c) => normalizeClassName(c.className) === normalizedTarget
       );
-      if (matchedGbClass) {
+      for (const gbClass of matchedGbClasses) {
         try {
-          const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
-            `/api/gradebook/classes/${matchedGbClass.id}/students`
-          );
-          const gbRoster = res.students || [];
+          let gbRoster = await listFirestoreGradebookStudents(
+            gbClass.id,
+            gbClass.teacherId || auth.currentUser.uid
+          ).catch(() => [] as SubjectGradebookStudent[]);
+          if (gbRoster.length === 0) {
+            const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
+              `/api/gradebook/classes/${gbClass.id}/students`
+            ).catch(() => ({ students: [] as SubjectGradebookStudent[] }));
+            gbRoster = res.students || [];
+          }
           if (gbRoster.length > 0) {
             rosterCount = gbRoster.length;
             pendingStudents = gbRoster
-              .filter((st) => !submittedNames.has(normalizeStudentName(st.fullName)))
+              .filter((st) => !hasSubmittedStudent(st.fullName))
               .map((st) => ({
                 id: st.id,
                 name: st.fullName,
-                className: matchedGbClass.className,
+                className: gbClass.className,
               }));
+            break;
           }
         } catch {
-          // fallback to homeroom roster below
+          // continue to next matching class or homeroom fallback
         }
       }
 
@@ -832,7 +857,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
             if (roster.length > 0) {
               rosterCount = roster.length;
               pendingStudents = roster
-                .filter((st) => !submittedNames.has(normalizeStudentName(st.fullName)))
+                .filter((st) => !hasSubmittedStudent(st.fullName))
                 .map((st) => ({ id: st.id, name: st.fullName, className: targetClass.name }));
             }
           }
@@ -845,7 +870,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     // 3. Fallback to registered students from Express API if no class roster exists
     if (rosterCount === 0 && (apiRes.pendingStudents || []).length > 0) {
       pendingStudents = apiRes.pendingStudents.filter(
-        (st) => !submittedNames.has(normalizeStudentName(st.name))
+        (st) => !hasSubmittedStudent(st.name)
       );
       rosterCount = mergedSubs.length + pendingStudents.length;
     }

@@ -1022,7 +1022,7 @@ export async function listFirestoreGradebookStudents(
 ): Promise<SubjectGradebookStudent[]> {
   const path = `gradebookClasses/${classId}/students`;
   try {
-    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(200));
+    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(500));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => mapFirestoreGradebookStudent(d.id, classId, d.data() as Record<string, unknown>))
@@ -1096,6 +1096,54 @@ export async function batchCreateFirestoreGradebookStudents(
     return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function batchReplaceFirestoreGradebookStudents(
+  classId: string,
+  teacherId: string,
+  term: GradebookTerm,
+  rows: Array<Partial<SubjectGradebookStudent>>
+): Promise<SubjectGradebookStudent[]> {
+  const path = `gradebookClasses/${classId}/students`;
+  try {
+    const q = query(
+      collection(db, 'gradebookClasses', classId, 'students'),
+      where('teacherId', '==', teacherId),
+      limit(500)
+    );
+    const snap = await getDocs(q);
+    const docs = snap.docs;
+    const chunkSize = 350;
+    for (let i = 0; i < docs.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const d of docs.slice(i, i + chunkSize)) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
+    }
+    return await batchCreateFirestoreGradebookStudents(classId, teacherId, term, rows);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function batchDeleteFirestoreGradebookStudents(
+  classId: string,
+  studentIds: string[]
+): Promise<void> {
+  const path = `gradebookClasses/${classId}/students`;
+  try {
+    const chunkSize = 350;
+    for (let i = 0; i < studentIds.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const sid of studentIds.slice(i, i + chunkSize)) {
+        batch.delete(doc(db, 'gradebookClasses', classId, 'students', sid));
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

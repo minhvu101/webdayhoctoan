@@ -252,6 +252,34 @@ function detectColumnsFromMatrix(
       }
     }
 
+    // Handle split [Họ và tên đệm | Tên] when "Họ và tên" spans 2 columns (adjacent column blank or repeated header with given-name strings)
+    if (cols.fullName && !cols.firstName) {
+      const adj = cols.fullName + 1;
+      if (adj < row.length) {
+        const adjH = normalizeHeader(`${row[adj] || ''} ${nextRow[adj] || ''}`.trim());
+        const fullH = normalizeHeader(`${row[cols.fullName] || ''} ${nextRow[cols.fullName] || ''}`.trim());
+        if (!adjH || adjH === fullH || adjH === 'ten') {
+          let textNames = 0;
+          let otherVals = 0;
+          for (let sr = r + 1; sr <= Math.min(maxRowsToScan + 10, r + 15); sr++) {
+            const sRow = getRowCells(sr);
+            const v = (sRow[adj] || '').trim();
+            if (!v) continue;
+            const nv = normalizeHeader(v);
+            if (nv === 'ten' || nv === 'ho va ten' || nv === 'ho ten') continue;
+            if (/^[\d.,]+$/.test(v) || /^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}$/.test(v) || nv === 'nam' || nv === 'nu' || nv === 'x') {
+              otherVals += 1;
+            } else if (/[a-zA-ZÀ-ỹ]/.test(v) && v.length <= 28) {
+              textNames += 1;
+            }
+          }
+          if (textNames >= 2 && textNames >= otherVals * 2) {
+            cols.firstName = adj;
+          }
+        }
+      }
+    }
+
     const hasNameCol = Boolean(cols.fullName || (cols.lastName && cols.firstName));
     if (hasNameCol && score > bestScore) {
       best = cols;
@@ -340,7 +368,9 @@ export async function parseVnEduRosterFile(params: {
     possibleSubHeader.includes('co phep') ||
     possibleSubHeader.includes('khong phep') ||
     possibleSubHeader.includes('hoc tap') ||
-    possibleSubHeader.includes('ren luyen')
+    possibleSubHeader.includes('ren luyen') ||
+    possibleSubHeader.includes('ho dem') ||
+    /\bten\b/.test(possibleSubHeader)
   ) {
     startDataRow += 1;
   }
@@ -348,20 +378,48 @@ export async function parseVnEduRosterFile(params: {
   const students: ImportedVnEduStudentDraft[] = [];
   for (let r = startDataRow; r < matrix.length; r++) {
     const row = matrix[r] || [];
-    const rawName = cols.fullName
-      ? row[cols.fullName] || ''
-      : `${row[cols.lastName || 0] || ''} ${row[cols.firstName || 0] || ''}`.trim();
+    const rowBannerHit = row
+      .slice(1, 6)
+      .some((cell) => normalizeHeader(cell).startsWith('thong ke'));
+    if (rowBannerHit) {
+      if (students.length > 0) break;
+      continue;
+    }
+
+    let rawName = '';
+    if (cols.fullName && cols.firstName && cols.firstName !== cols.fullName) {
+      const p1 = (row[cols.fullName] || '').trim();
+      const p2 = (row[cols.firstName] || '').trim();
+      rawName = p2 && normalizeNameKey(p2) !== normalizeNameKey(p1) ? `${p1} ${p2}` : p1;
+    } else if (cols.fullName) {
+      rawName = row[cols.fullName] || '';
+    } else {
+      rawName = `${row[cols.lastName || 0] || ''} ${row[cols.firstName || 0] || ''}`.trim();
+    }
 
     const cleanName = rawName.replace(/\s+/g, ' ').trim();
     const normName = normalizeHeader(cleanName);
     if (
       !cleanName ||
+      normName.startsWith('thong ke') ||
+      normName.includes('so hoc sinh dat') ||
+      normName.includes('so hs dat') ||
+      normName.includes('so luong') ||
+      normName.includes('ti le') ||
+      normName.includes('ty le') ||
       normName.startsWith('tong') ||
       normName.startsWith('cong') ||
       normName.includes('giao vien') ||
       normName.includes('hieu truong') ||
+      normName.includes('ky ten') ||
       normName === 'ho va ten' ||
-      normName === 'ho ten'
+      normName === 'ho ten' ||
+      normName === 'ho dem ten' ||
+      normName === 'tot' ||
+      normName === 'kha' ||
+      normName === 'dat' ||
+      normName === 'chua' ||
+      normName === 'chua dat'
     ) {
       continue;
     }
