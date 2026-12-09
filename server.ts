@@ -3407,7 +3407,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ classes });
   });
 
-  app.post('/api/gradebook/classes', requireTeacher, (req: AuthedRequest, res) => {
+  app.post('/api/gradebook/classes', requireTeacher, async (req: AuthedRequest, res) => {
     const { className, subjectName, schoolYear, term } = req.body as {
       className?: string;
       subjectName?: string;
@@ -3438,10 +3438,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       db.gradebookSeededTeachers.push(req.user!.id);
     }
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.status(201).json({ gradebookClass: created });
   });
 
-  app.patch('/api/gradebook/classes/:classId', requireTeacher, (req: AuthedRequest, res) => {
+  app.patch('/api/gradebook/classes/:classId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
@@ -3469,10 +3470,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         });
     }
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.json({ gradebookClass: cls });
   });
 
-  app.delete('/api/gradebook/classes/:classId', requireTeacher, (req: AuthedRequest, res) => {
+  app.delete('/api/gradebook/classes/:classId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
@@ -3490,38 +3492,73 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       db.gradebookSeededTeachers.push(req.user!.id);
     }
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.json({ ok: true });
   });
 
-  app.get('/api/gradebook/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+  app.get('/api/gradebook/classes/:classId/students', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
-    const cls = db.gradebookClasses.find(
+    let cls = db.gradebookClasses.find(
       (c) => c.id === req.params.classId && c.teacherId === req.user!.id
     );
+    if (!cls && IS_VERCEL) {
+      await ensureVercelSupabaseHydrated(true);
+      const freshDb = getDb();
+      cls = (freshDb.gradebookClasses ?? []).find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+    }
     if (!cls) {
       res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
       return;
     }
-    const students = db.gradebookStudents
-      .filter((s) => s.gradebookClassId === cls.id)
+    const students = (getDb().gradebookStudents ?? [])
+      .filter((s) => s.gradebookClassId === cls!.id)
       .map((s) => ({ ...s, tx5: s.tx5 ?? null }));
     res.json({ students });
   });
 
-  app.post('/api/gradebook/classes/:classId/students', requireTeacher, (req: AuthedRequest, res) => {
+  app.post('/api/gradebook/classes/:classId/students', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
-    const cls = db.gradebookClasses.find(
+    const body = req.body as Partial<SubjectGradebookStudent> & {
+      classMeta?: Partial<Pick<SubjectGradebookClass, 'className' | 'subjectName' | 'schoolYear' | 'term'>>;
+    };
+    let cls = db.gradebookClasses.find(
       (c) => c.id === req.params.classId && c.teacherId === req.user!.id
     );
+    if (!cls && IS_VERCEL) {
+      await ensureVercelSupabaseHydrated(true);
+      cls = (getDb().gradebookClasses ?? []).find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+    }
+    if (!cls && body.classMeta && /^[a-zA-Z0-9_-]{3,128}$/.test(req.params.classId)) {
+      const safeTerm: GradebookTerm =
+        body.classMeta.term === 'HK1' || body.classMeta.term === 'HK2' || body.classMeta.term === 'CN'
+          ? body.classMeta.term
+          : 'HK2';
+      cls = {
+        id: req.params.classId,
+        className: (body.classMeta.className ?? '12A1').trim().slice(0, 40) || '12A1',
+        subjectName: (body.classMeta.subjectName ?? 'Toán').trim().slice(0, 60) || 'Toán',
+        schoolYear: (body.classMeta.schoolYear ?? '2025-2026').trim().slice(0, 32) || '2025-2026',
+        term: safeTerm,
+        teacherId: req.user!.id,
+        teacherName: req.user!.name,
+        createdAt: new Date().toISOString(),
+      };
+      getDb().gradebookClasses!.push(cls);
+    }
     if (!cls) {
       res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
       return;
     }
-    const body = req.body as Partial<SubjectGradebookStudent>;
+    const activeDb = getDb();
+    activeDb.gradebookStudents = activeDb.gradebookStudents ?? [];
     const fullName = (body.fullName ?? '').trim().slice(0, 120);
     if (!fullName) {
       res.status(400).json({ error: 'Vui lòng nhập họ và tên học sinh.' });
@@ -3548,36 +3585,63 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       aiComment: (body.aiComment ?? '').trim().slice(0, 800),
       updatedAt: new Date().toISOString(),
     };
-    db.gradebookStudents.push(created);
-    saveDb(db);
+    activeDb.gradebookStudents.push(created);
+    saveDb(activeDb);
+    if (IS_VERCEL) await flushAutoSyncNow(activeDb);
     res.status(201).json({ student: created });
   });
 
-  app.post('/api/gradebook/classes/:classId/students/batch', requireTeacher, (req: AuthedRequest, res) => {
+  app.post('/api/gradebook/classes/:classId/students/batch', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
-    const cls = db.gradebookClasses.find(
+    const { students, replaceExisting, classMeta } = req.body as {
+      students?: Array<Partial<SubjectGradebookStudent>>;
+      replaceExisting?: boolean;
+      classMeta?: Partial<Pick<SubjectGradebookClass, 'className' | 'subjectName' | 'schoolYear' | 'term'>>;
+    };
+    let cls = db.gradebookClasses.find(
       (c) => c.id === req.params.classId && c.teacherId === req.user!.id
     );
+    if (!cls && IS_VERCEL) {
+      await ensureVercelSupabaseHydrated(true);
+      cls = (getDb().gradebookClasses ?? []).find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+    }
+    if (!cls && classMeta && /^[a-zA-Z0-9_-]{3,128}$/.test(req.params.classId)) {
+      const safeTerm: GradebookTerm =
+        classMeta.term === 'HK1' || classMeta.term === 'HK2' || classMeta.term === 'CN'
+          ? classMeta.term
+          : 'HK2';
+      cls = {
+        id: req.params.classId,
+        className: (classMeta.className ?? '12A1').trim().slice(0, 40) || '12A1',
+        subjectName: (classMeta.subjectName ?? 'Toán').trim().slice(0, 60) || 'Toán',
+        schoolYear: (classMeta.schoolYear ?? '2025-2026').trim().slice(0, 32) || '2025-2026',
+        term: safeTerm,
+        teacherId: req.user!.id,
+        teacherName: req.user!.name,
+        createdAt: new Date().toISOString(),
+      };
+      getDb().gradebookClasses!.push(cls);
+    }
     if (!cls) {
       res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
       return;
     }
-    const { students, replaceExisting } = req.body as {
-      students?: Array<Partial<SubjectGradebookStudent>>;
-      replaceExisting?: boolean;
-    };
     if (!Array.isArray(students) || students.length === 0) {
       res.status(400).json({ error: 'Danh sách nhập vào không có học sinh hợp lệ.' });
       return;
     }
+    const activeDb = getDb();
+    activeDb.gradebookStudents = activeDb.gradebookStudents ?? [];
     if (replaceExisting) {
-      db.gradebookStudents = db.gradebookStudents.filter((s) => s.gradebookClassId !== cls.id);
+      activeDb.gradebookStudents = activeDb.gradebookStudents.filter((s) => s.gradebookClassId !== cls!.id);
     }
     const now = new Date().toISOString();
     const added: SubjectGradebookStudent[] = [];
-    students.slice(0, 80).forEach((item, idx) => {
+    students.slice(0, 150).forEach((item, idx) => {
       const fullName = (item.fullName ?? '').trim().slice(0, 120);
       if (!fullName) return;
       const scores = {
@@ -3590,10 +3654,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         ck: normalizeScoreInput(item.ck),
         hk1Avg: normalizeScoreInput(item.hk1Avg),
       };
-      const metrics = computeGradebookMetrics(scores, cls.term);
+      const metrics = computeGradebookMetrics(scores, cls!.term);
       const st: SubjectGradebookStudent = {
         id: `gb_st_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
-        gradebookClassId: cls.id,
+        gradebookClassId: cls!.id,
         studentCode: (item.studentCode ?? '').trim().slice(0, 32),
         fullName,
         ...scores,
@@ -3601,14 +3665,15 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         aiComment: (item.aiComment ?? '').trim().slice(0, 800),
         updatedAt: now,
       };
-      db.gradebookStudents!.push(st);
+      activeDb.gradebookStudents!.push(st);
       added.push(st);
     });
-    saveDb(db);
+    saveDb(activeDb);
+    if (IS_VERCEL) await flushAutoSyncNow(activeDb);
     res.status(201).json({ addedCount: added.length, students: added });
   });
 
-  app.patch('/api/gradebook/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+  app.patch('/api/gradebook/students/:studentId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
@@ -3650,10 +3715,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     st.rating = metrics.rating;
     st.updatedAt = new Date().toISOString();
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.json({ student: st });
   });
 
-  app.delete('/api/gradebook/students/:studentId', requireTeacher, (req: AuthedRequest, res) => {
+  app.delete('/api/gradebook/students/:studentId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
@@ -3671,44 +3737,81 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
     db.gradebookStudents = db.gradebookStudents.filter((s) => s.id !== st.id);
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.json({ ok: true });
   });
 
   app.post('/api/gradebook/classes/:classId/ai-comments', requireTeacher, async (req: AuthedRequest, res) => {
     try {
-      const db = getDb();
-      db.gradebookClasses = db.gradebookClasses ?? [];
-      db.gradebookStudents = db.gradebookStudents ?? [];
-      const cls = db.gradebookClasses.find(
-        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
-      );
-      if (!cls) {
-        res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
-        return;
-      }
-
-      const { studentIds, style, overwriteExisting } = req.body as {
+      const { studentIds, style, overwriteExisting, classMeta, students: bodyStudents } = req.body as {
         studentIds?: string[];
         style?: GradebookCommentStyle;
         overwriteExisting?: boolean;
+        classMeta?: Partial<SubjectGradebookClass>;
+        students?: SubjectGradebookStudent[];
       };
+
+      const db = getDb();
+      db.gradebookClasses = db.gradebookClasses ?? [];
+      db.gradebookStudents = db.gradebookStudents ?? [];
+      const dbCls = db.gradebookClasses.find(
+        (c) => c.id === req.params.classId && c.teacherId === req.user!.id
+      );
+
+      const resolvedCls: SubjectGradebookClass | null = dbCls
+        ? dbCls
+        : classMeta && Array.isArray(bodyStudents)
+          ? {
+              id: req.params.classId,
+              className: (classMeta.className ?? '12A1').trim().slice(0, 40) || '12A1',
+              subjectName: (classMeta.subjectName ?? 'Toán').trim().slice(0, 60) || 'Toán',
+              schoolYear: (classMeta.schoolYear ?? '2025-2026').trim().slice(0, 32) || '2025-2026',
+              term:
+                classMeta.term === 'HK1' || classMeta.term === 'HK2' || classMeta.term === 'CN'
+                  ? classMeta.term
+                  : 'HK2',
+              teacherId: req.user!.id,
+              teacherName: req.user!.name,
+              createdAt: classMeta.createdAt || new Date().toISOString(),
+            }
+          : null;
+
+      if (!resolvedCls) {
+        res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
+        return;
+      }
 
       const safeStyle: GradebookCommentStyle =
         style === 'detailed_encouraging' || style === 'competency_2018'
           ? style
           : 'concise_vnedu';
 
-      const classStudents = db.gradebookStudents.filter((s) => s.gradebookClassId === cls.id);
-      const targeted = classStudents.filter((st) => {
+      const sourceStudents: SubjectGradebookStudent[] = Array.isArray(bodyStudents)
+        ? bodyStudents.map((s) => ({
+            ...s,
+            gradebookClassId: resolvedCls.id,
+            tx1: normalizeScoreInput(s.tx1),
+            tx2: normalizeScoreInput(s.tx2),
+            tx3: normalizeScoreInput(s.tx3),
+            tx4: normalizeScoreInput(s.tx4),
+            tx5: normalizeScoreInput(s.tx5),
+            gk: normalizeScoreInput(s.gk),
+            ck: normalizeScoreInput(s.ck),
+            hk1Avg: normalizeScoreInput(s.hk1Avg),
+            aiComment: String(s.aiComment ?? ''),
+          }))
+        : db.gradebookStudents.filter((s) => s.gradebookClassId === resolvedCls.id);
+
+      const targeted = sourceStudents.filter((st) => {
         if (Array.isArray(studentIds) && studentIds.length > 0 && !studentIds.includes(st.id)) {
           return false;
         }
-        const metrics = computeGradebookMetrics(st, cls.term);
+        const metrics = computeGradebookMetrics(st, resolvedCls.term);
         st.termAvg = metrics.termAvg;
         st.yearAvg = metrics.yearAvg;
         st.rating = metrics.rating;
 
-        const effectiveAvg = cls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg;
+        const effectiveAvg = resolvedCls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg;
         if (effectiveAvg === null || !st.rating) return false;
 
         if (!overwriteExisting && (!studentIds || studentIds.length === 0) && st.aiComment.trim()) {
@@ -3726,9 +3829,9 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       }
 
       const aiMap = await generateGradebookCommentsAI({
-        className: cls.className,
-        subjectName: cls.subjectName,
-        term: cls.term,
+        className: resolvedCls.className,
+        subjectName: resolvedCls.subjectName,
+        term: resolvedCls.term,
         style: safeStyle,
         students: targeted.map((st) => ({
           id: st.id,
@@ -3739,7 +3842,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           gk: st.gk,
           ck: st.ck,
           hk1Avg: st.hk1Avg,
-          finalAvg: (cls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg) ?? 0,
+          finalAvg: (resolvedCls.term === 'CN' ? st.yearAvg ?? st.termAvg : st.termAvg) ?? 0,
           rating: st.rating ?? 'Đạt',
         })),
       });
@@ -3751,9 +3854,22 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           st.aiComment = aiMap[st.id];
           st.updatedAt = now;
           updatedStudents.push(st);
+          if (dbCls) {
+            const dbSt = db.gradebookStudents.find((d) => d.id === st.id);
+            if (dbSt) {
+              dbSt.termAvg = st.termAvg;
+              dbSt.yearAvg = st.yearAvg;
+              dbSt.rating = st.rating;
+              dbSt.aiComment = st.aiComment;
+              dbSt.updatedAt = now;
+            }
+          }
         }
       }
-      saveDb(db);
+      if (dbCls && updatedStudents.length > 0) {
+        saveDb(db);
+        if (IS_VERCEL) await flushAutoSyncNow(db);
+      }
 
       res.json({
         generatedCount: updatedStudents.length,
@@ -3793,19 +3909,52 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/gradebook/classes/:classId/export-excel', requireTeacher, async (req: AuthedRequest, res) => {
     try {
+      const { classMeta, students: bodyStudents } = (req.body || {}) as {
+        classMeta?: Partial<SubjectGradebookClass>;
+        students?: SubjectGradebookStudent[];
+      };
       const db = getDb();
       db.gradebookClasses = db.gradebookClasses ?? [];
       db.gradebookStudents = db.gradebookStudents ?? [];
-      const cls = db.gradebookClasses.find(
+      const dbCls = db.gradebookClasses.find(
         (c) => c.id === req.params.classId && c.teacherId === req.user!.id
       );
+
+      const cls: SubjectGradebookClass | null = dbCls
+        ? dbCls
+        : classMeta && Array.isArray(bodyStudents)
+          ? {
+              id: req.params.classId,
+              className: (classMeta.className ?? '12A1').trim().slice(0, 40) || '12A1',
+              subjectName: (classMeta.subjectName ?? 'Toán').trim().slice(0, 60) || 'Toán',
+              schoolYear: (classMeta.schoolYear ?? '2025-2026').trim().slice(0, 32) || '2025-2026',
+              term:
+                classMeta.term === 'HK1' || classMeta.term === 'HK2' || classMeta.term === 'CN'
+                  ? classMeta.term
+                  : 'HK2',
+              teacherId: req.user!.id,
+              teacherName: classMeta.teacherName || req.user!.name,
+              createdAt: classMeta.createdAt || new Date().toISOString(),
+            }
+          : null;
+
       if (!cls) {
         res.status(404).json({ error: 'Không tìm thấy lớp sổ điểm của thầy/cô.' });
         return;
       }
-      const students = db.gradebookStudents
-        .filter((s) => s.gradebookClassId === cls.id)
-        .map((s) => ({ ...s, tx5: s.tx5 ?? null }));
+      const rawStudents = Array.isArray(bodyStudents)
+        ? bodyStudents
+        : db.gradebookStudents.filter((s) => s.gradebookClassId === cls.id);
+      const students = rawStudents.map((s) => {
+        const metrics = computeGradebookMetrics(s, cls.term);
+        return {
+          ...s,
+          tx5: s.tx5 ?? null,
+          termAvg: s.termAvg ?? metrics.termAvg,
+          yearAvg: s.yearAvg ?? metrics.yearAvg,
+          rating: s.rating ?? metrics.rating,
+        };
+      });
       const buffer = await exportSubjectGradebookExcel({
         cls,
         students,

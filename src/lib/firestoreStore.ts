@@ -5,12 +5,14 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   query,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import type {
@@ -18,10 +20,14 @@ import type {
   DigitalMaterial,
   Exam,
   ExamAttempt,
+  GradebookTerm,
   HomeroomClass,
   HomeroomStudent,
+  MoetRating,
   Question,
   SlideVisualSpec,
+  SubjectGradebookClass,
+  SubjectGradebookStudent,
   Submission,
   User,
   UserRole,
@@ -807,3 +813,365 @@ export async function deleteFirestoreHomeroomStudent(
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// ================================
+// SUBJECT GRADEBOOK (GVBM)
+// ================================
+function sanitizeGbScore(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const num = typeof val === 'number' ? val : Number(String(val).trim().replace(',', '.'));
+  if (!Number.isFinite(num) || num < 0 || num > 10) return null;
+  return Math.round(num * 100) / 100;
+}
+
+export function computeSubjectGradebookMetrics(
+  st: Pick<SubjectGradebookStudent, 'tx1' | 'tx2' | 'tx3' | 'tx4' | 'tx5' | 'gk' | 'ck' | 'hk1Avg'>,
+  term: GradebookTerm
+): {
+  termAvg: number | null;
+  yearAvg: number | null;
+  rating: MoetRating | null;
+} {
+  const txs = [st.tx1, st.tx2, st.tx3, st.tx4, st.tx5].filter(
+    (v): v is number => typeof v === 'number' && Number.isFinite(v)
+  );
+  let termAvg: number | null = null;
+  if (txs.length >= 1 && st.gk !== null && st.ck !== null) {
+    const sum = txs.reduce((a, b) => a + b, 0);
+    termAvg = Math.round(((sum + 2 * st.gk + 3 * st.ck) / (txs.length + 5)) * 10) / 10;
+  }
+  let yearAvg: number | null = null;
+  if (st.hk1Avg !== null && termAvg !== null) {
+    yearAvg = Math.round(((st.hk1Avg + 2 * termAvg) / 3) * 10) / 10;
+  }
+  const displayScore = term === 'CN' ? yearAvg ?? termAvg : termAvg;
+  let rating: MoetRating | null = null;
+  if (displayScore !== null) {
+    if (displayScore >= 8.0) rating = 'Tốt';
+    else if (displayScore >= 6.5) rating = 'Khá';
+    else if (displayScore >= 5.0) rating = 'Đạt';
+    else rating = 'Chưa đạt';
+  }
+  return { termAvg, yearAvg, rating };
+}
+
+function mapFirestoreGradebookStudent(
+  id: string,
+  classId: string,
+  data: Record<string, unknown>
+): SubjectGradebookStudent {
+  const r = data.rating;
+  const rating: MoetRating | null =
+    r === 'Tốt' || r === 'Khá' || r === 'Đạt' || r === 'Chưa đạt' ? r : null;
+  return {
+    id,
+    gradebookClassId: String(data.gradebookClassId || classId),
+    studentCode: String(data.studentCode || ''),
+    fullName: String(data.fullName || ''),
+    tx1: sanitizeGbScore(data.tx1),
+    tx2: sanitizeGbScore(data.tx2),
+    tx3: sanitizeGbScore(data.tx3),
+    tx4: sanitizeGbScore(data.tx4),
+    tx5: sanitizeGbScore(data.tx5),
+    gk: sanitizeGbScore(data.gk),
+    ck: sanitizeGbScore(data.ck),
+    hk1Avg: sanitizeGbScore(data.hk1Avg),
+    termAvg: sanitizeGbScore(data.termAvg),
+    yearAvg: sanitizeGbScore(data.yearAvg),
+    rating,
+    aiComment: String(data.aiComment || ''),
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+export async function listFirestoreGradebookClasses(
+  teacherId: string
+): Promise<SubjectGradebookClass[]> {
+  const path = 'gradebookClasses';
+  try {
+    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const term: GradebookTerm =
+          data.term === 'HK1' || data.term === 'HK2' || data.term === 'CN' ? data.term : 'HK2';
+        return {
+          id: d.id,
+          className: String(data.className || ''),
+          subjectName: String(data.subjectName || 'Toán'),
+          schoolYear: String(data.schoolYear || '2025-2026'),
+          term,
+          teacherId: String(data.teacherId || teacherId),
+          teacherName: String(data.teacherName || 'Giáo viên'),
+          createdAt: tsToIso(data.createdAt),
+        };
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createFirestoreGradebookClass(params: {
+  className: string;
+  subjectName: string;
+  schoolYear: string;
+  term: GradebookTerm;
+  teacherId: string;
+  teacherName: string;
+}): Promise<SubjectGradebookClass> {
+  const id = makeId('gb_cls');
+  const path = `gradebookClasses/${id}`;
+  const cleanClassName = params.className.trim().slice(0, 40) || '12A1';
+  const cleanSubject = params.subjectName.trim().slice(0, 60) || 'Toán';
+  const cleanYear = params.schoolYear.trim().slice(0, 32) || '2025-2026';
+  const safeTerm: GradebookTerm =
+    params.term === 'HK1' || params.term === 'HK2' || params.term === 'CN' ? params.term : 'HK2';
+  const cleanTeacherName = params.teacherName.trim().slice(0, 120) || 'Giáo viên';
+  try {
+    await setDoc(doc(db, 'gradebookClasses', id), {
+      id,
+      className: cleanClassName,
+      subjectName: cleanSubject,
+      schoolYear: cleanYear,
+      term: safeTerm,
+      teacherId: params.teacherId,
+      teacherName: cleanTeacherName,
+      createdAt: serverTimestamp(),
+    });
+    return {
+      id,
+      className: cleanClassName,
+      subjectName: cleanSubject,
+      schoolYear: cleanYear,
+      term: safeTerm,
+      teacherId: params.teacherId,
+      teacherName: cleanTeacherName,
+      createdAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateFirestoreGradebookClassTerm(
+  classId: string,
+  teacherId: string,
+  term: GradebookTerm,
+  students: SubjectGradebookStudent[]
+): Promise<SubjectGradebookStudent[]> {
+  const path = `gradebookClasses/${classId}`;
+  try {
+    await updateDoc(doc(db, 'gradebookClasses', classId), { term });
+    const recomputed = students.map((st) => {
+      const m = computeSubjectGradebookMetrics(st, term);
+      return { ...st, ...m, updatedAt: new Date().toISOString() };
+    });
+    const chunkSize = 350;
+    for (let i = 0; i < recomputed.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const st of recomputed.slice(i, i + chunkSize)) {
+        batch.update(doc(db, 'gradebookClasses', classId, 'students', st.id), {
+          teacherId,
+          gradebookClassId: classId,
+          termAvg: st.termAvg,
+          yearAvg: st.yearAvg,
+          rating: st.rating,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return recomputed;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteFirestoreGradebookClass(
+  classId: string,
+  teacherId: string
+): Promise<void> {
+  const path = `gradebookClasses/${classId}`;
+  try {
+    const q = query(
+      collection(db, 'gradebookClasses', classId, 'students'),
+      where('teacherId', '==', teacherId),
+      limit(300)
+    );
+    const snap = await getDocs(q);
+    const docs = snap.docs;
+    const chunkSize = 350;
+    for (let i = 0; i < docs.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const d of docs.slice(i, i + chunkSize)) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
+    }
+    await deleteDoc(doc(db, 'gradebookClasses', classId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function listFirestoreGradebookStudents(
+  classId: string,
+  teacherId: string
+): Promise<SubjectGradebookStudent[]> {
+  const path = `gradebookClasses/${classId}/students`;
+  try {
+    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(200));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapFirestoreGradebookStudent(d.id, classId, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function batchCreateFirestoreGradebookStudents(
+  classId: string,
+  teacherId: string,
+  term: GradebookTerm,
+  rows: Array<Partial<SubjectGradebookStudent>>
+): Promise<SubjectGradebookStudent[]> {
+  const path = `gradebookClasses/${classId}/students`;
+  const nowIso = new Date().toISOString();
+  const baseStamp = Date.now().toString(36);
+  const created: SubjectGradebookStudent[] = [];
+
+  try {
+    const validRows = rows.slice(0, 150).filter((r) => (r.fullName ?? '').trim().length > 0);
+    const chunkSize = 350;
+    for (let start = 0; start < validRows.length; start += chunkSize) {
+      const batch = writeBatch(db);
+      const slice = validRows.slice(start, start + chunkSize);
+      slice.forEach((item, idx) => {
+        const globalIdx = start + idx;
+        const paddedIdx = String(globalIdx).padStart(3, '0');
+        const id = `gb_st_${baseStamp}_${paddedIdx}_${Math.random().toString(36).slice(2, 6)}`;
+        const scores = {
+          tx1: sanitizeGbScore(item.tx1),
+          tx2: sanitizeGbScore(item.tx2),
+          tx3: sanitizeGbScore(item.tx3),
+          tx4: sanitizeGbScore(item.tx4),
+          tx5: sanitizeGbScore(item.tx5),
+          gk: sanitizeGbScore(item.gk),
+          ck: sanitizeGbScore(item.ck),
+          hk1Avg: sanitizeGbScore(item.hk1Avg),
+        };
+        const metrics = computeSubjectGradebookMetrics(scores, term);
+        const fullName = (item.fullName ?? '').trim().slice(0, 120);
+        const studentCode = (item.studentCode ?? '').trim().slice(0, 32);
+        const aiComment = (item.aiComment ?? '').trim().slice(0, 800);
+
+        batch.set(doc(db, 'gradebookClasses', classId, 'students', id), {
+          id,
+          gradebookClassId: classId,
+          teacherId,
+          studentCode,
+          fullName,
+          ...scores,
+          ...metrics,
+          aiComment,
+          updatedAt: serverTimestamp(),
+        });
+
+        created.push({
+          id,
+          gradebookClassId: classId,
+          studentCode,
+          fullName,
+          ...scores,
+          ...metrics,
+          aiComment,
+          updatedAt: nowIso,
+        });
+      });
+      await batch.commit();
+    }
+    return created;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateFirestoreGradebookStudent(
+  classId: string,
+  student: SubjectGradebookStudent,
+  term: GradebookTerm
+): Promise<SubjectGradebookStudent> {
+  const path = `gradebookClasses/${classId}/students/${student.id}`;
+  const scores = {
+    tx1: sanitizeGbScore(student.tx1),
+    tx2: sanitizeGbScore(student.tx2),
+    tx3: sanitizeGbScore(student.tx3),
+    tx4: sanitizeGbScore(student.tx4),
+    tx5: sanitizeGbScore(student.tx5),
+    gk: sanitizeGbScore(student.gk),
+    ck: sanitizeGbScore(student.ck),
+    hk1Avg: sanitizeGbScore(student.hk1Avg),
+  };
+  const metrics = computeSubjectGradebookMetrics(scores, term);
+  const aiComment = (student.aiComment ?? '').trim().slice(0, 800);
+  try {
+    await updateDoc(doc(db, 'gradebookClasses', classId, 'students', student.id), {
+      studentCode: (student.studentCode ?? '').trim().slice(0, 32),
+      fullName: (student.fullName ?? '').trim().slice(0, 120) || 'Học sinh',
+      ...scores,
+      ...metrics,
+      aiComment,
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      ...student,
+      ...scores,
+      ...metrics,
+      aiComment,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function batchUpdateFirestoreGradebookComments(
+  classId: string,
+  students: SubjectGradebookStudent[]
+): Promise<void> {
+  const path = `gradebookClasses/${classId}/students`;
+  try {
+    const chunkSize = 350;
+    for (let i = 0; i < students.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const st of students.slice(i, i + chunkSize)) {
+        batch.update(doc(db, 'gradebookClasses', classId, 'students', st.id), {
+          termAvg: sanitizeGbScore(st.termAvg),
+          yearAvg: sanitizeGbScore(st.yearAvg),
+          rating: st.rating ?? null,
+          aiComment: (st.aiComment ?? '').trim().slice(0, 800),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteFirestoreGradebookStudent(
+  classId: string,
+  studentId: string
+): Promise<void> {
+  const path = `gradebookClasses/${classId}/students/${studentId}`;
+  try {
+    await deleteDoc(doc(db, 'gradebookClasses', classId, 'students', studentId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

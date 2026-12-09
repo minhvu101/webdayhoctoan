@@ -259,6 +259,48 @@
         "gradedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "classExamId", "classExamOwnerId", "examId", "examTitle", "studentId", "studentName", "studentClass", "answers", "part1Score", "part1Max", "part2Score", "part2Max", "part3Score", "part3Max", "part4Score", "part4Max", "essayScores", "essayFeedback", "totalScore", "maxTotalScore", "correctCount", "totalQuestions", "durationUsedSec", "status", "submittedAt"]
+    },
+    "SubjectGradebookClass": {
+      "title": "SubjectGradebookClass",
+      "description": "Sổ điểm giáo viên bộ môn theo lớp, môn học và học kỳ (Thông tư 22)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "className": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "subjectName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "schoolYear": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "term": { "type": "string", "enum": ["HK1", "HK2", "CN"] },
+        "teacherId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teacherName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "className", "subjectName", "schoolYear", "term", "teacherId", "teacherName", "createdAt"]
+    },
+    "SubjectGradebookStudent": {
+      "title": "SubjectGradebookStudent",
+      "description": "Điểm thành phần (TX1-TX5, GK, CK, ĐTB HK1) và nhận xét AI của học sinh trong sổ điểm GVBM",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gradebookClassId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teacherId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentCode": { "type": "string", "maxLength": 32 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tx1": { "type": "number" },
+        "tx2": { "type": "number" },
+        "tx3": { "type": "number" },
+        "tx4": { "type": "number" },
+        "tx5": { "type": "number" },
+        "gk": { "type": "number" },
+        "ck": { "type": "number" },
+        "hk1Avg": { "type": "number" },
+        "termAvg": { "type": "number" },
+        "yearAvg": { "type": "number" },
+        "rating": { "type": "string", "enum": ["Tốt", "Khá", "Đạt", "Chưa đạt"] },
+        "aiComment": { "type": "string", "maxLength": 800 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "gradebookClassId", "teacherId", "studentCode", "fullName", "aiComment", "updatedAt"]
     }
   },
   "firestore": {
@@ -305,6 +347,14 @@
     "/homeroomClasses/{classId}/students/{studentId}": {
       "schema": { "$ref": "#/entities/HomeroomStudent" },
       "description": "Danh sách học sinh thuộc lớp chủ nhiệm (chứa SĐT phụ huynh, hạnh kiểm)"
+    },
+    "/gradebookClasses/{classId}": {
+      "schema": { "$ref": "#/entities/SubjectGradebookClass" },
+      "description": "Sổ điểm giáo viên bộ môn phân theo từng giáo viên"
+    },
+    "/gradebookClasses/{classId}/students/{studentId}": {
+      "schema": { "$ref": "#/entities/SubjectGradebookStudent" },
+      "description": "Bảng điểm và nhận xét AI của học sinh trong sổ điểm GVBM"
     },
     "/classExams/{classExamId}": {
       "schema": { "$ref": "#/entities/ClassExamAssignment" },

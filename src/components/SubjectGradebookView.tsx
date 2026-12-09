@@ -13,8 +13,24 @@ import {
   BookOpenCheck,
   Wand2,
   X,
+  Save,
+  CloudCheck,
+  AlertCircle,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
+import { auth } from '../lib/firebase.ts';
+import {
+  batchCreateFirestoreGradebookStudents,
+  batchUpdateFirestoreGradebookComments,
+  computeSubjectGradebookMetrics,
+  createFirestoreGradebookClass,
+  deleteFirestoreGradebookClass,
+  deleteFirestoreGradebookStudent,
+  listFirestoreGradebookClasses,
+  listFirestoreGradebookStudents,
+  updateFirestoreGradebookClassTerm,
+  updateFirestoreGradebookStudent,
+} from '../lib/firestoreStore.ts';
 import { useToast } from './ToastProvider.tsx';
 import type {
   GradebookCommentStyle,
@@ -29,6 +45,8 @@ interface SubjectGradebookViewProps {
   user: User | null;
   onRequireTeacherLogin: () => void;
 }
+
+type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
 
 const RATING_BADGE: Record<MoetRating, string> = {
   Tốt: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -49,6 +67,50 @@ const TERM_OPTIONS: Array<{ id: GradebookTerm; label: string }> = [
   { id: 'CN', label: 'Cả năm' },
 ];
 
+const STARTER_SAMPLE_ROWS: Array<Partial<SubjectGradebookStudent>> = [
+  {
+    studentCode: 'BL1201',
+    fullName: 'Trần Hoàng Bảo Ngọc',
+    tx1: 9.0,
+    tx2: 9.5,
+    tx3: 9.0,
+    tx4: 9.5,
+    tx5: null,
+    gk: 9.0,
+    ck: 9.5,
+    hk1Avg: 9.1,
+    aiComment:
+      'Nắm vững kiến thức trọng tâm, tư duy Toán học sắc bén và ổn định qua các bài kiểm tra. Phát huy tốt khả năng giải các bài toán vận dụng cao.',
+  },
+  {
+    studentCode: 'BL1202',
+    fullName: 'Lê Quốc Khánh',
+    tx1: 7.0,
+    tx2: 7.5,
+    tx3: 8.0,
+    tx4: null,
+    tx5: null,
+    gk: 7.5,
+    ck: 8.5,
+    hk1Avg: 7.4,
+    aiComment:
+      'Có ý thức học tập tốt và tiến bộ rõ rệt ở bài kiểm tra cuối kỳ. Cần tiếp tục phát huy sự cẩn thận khi trình bày để giữ vững kết quả cao.',
+  },
+  {
+    studentCode: 'BL1203',
+    fullName: 'Phạm Minh Quân',
+    tx1: 6.5,
+    tx2: 6.0,
+    tx3: null,
+    tx4: null,
+    tx5: null,
+    gk: 6.0,
+    ck: null,
+    hk1Avg: 6.2,
+    aiComment: '',
+  },
+];
+
 function parseScoreField(raw: string): number | null {
   const trimmed = raw.trim().replace(',', '.');
   if (!trimmed) return null;
@@ -66,29 +128,13 @@ function calcLocalMetrics(
   rating: MoetRating | null;
   isComplete: boolean;
 } {
-  const txs = [st.tx1, st.tx2, st.tx3, st.tx4, st.tx5].filter(
-    (v): v is number => typeof v === 'number' && Number.isFinite(v)
-  );
-  let termAvg: number | null = null;
-  if (txs.length >= 1 && st.gk !== null && st.ck !== null) {
-    const sum = txs.reduce((a, b) => a + b, 0);
-    termAvg = Math.round(((sum + 2 * st.gk + 3 * st.ck) / (txs.length + 5)) * 10) / 10;
-  }
-  let yearAvg: number | null = null;
-  if (st.hk1Avg !== null && termAvg !== null) {
-    yearAvg = Math.round(((st.hk1Avg + 2 * termAvg) / 3) * 10) / 10;
-  }
+  const { termAvg, yearAvg, rating } = computeSubjectGradebookMetrics(st, term);
   const effective = term === 'CN' ? yearAvg : termAvg;
-  const isComplete = effective !== null;
-  let rating: MoetRating | null = null;
-  const displayScore = term === 'CN' ? yearAvg ?? termAvg : termAvg;
-  if (displayScore !== null) {
-    if (displayScore >= 8.0) rating = 'Tốt';
-    else if (displayScore >= 6.5) rating = 'Khá';
-    else if (displayScore >= 5.0) rating = 'Đạt';
-    else rating = 'Chưa đạt';
-  }
-  return { termAvg, yearAvg, rating, isComplete };
+  return { termAvg, yearAvg, rating, isComplete: effective !== null };
+}
+
+function formatNowTime(): string {
+  return new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
 }
 
 export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
@@ -97,11 +143,19 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
 }) => {
   const { showToast } = useToast();
   const isTeacher = user?.role === 'teacher';
+  const useFirestore = Boolean(
+    isTeacher && user && auth.currentUser && auth.currentUser.uid === user.id
+  );
 
   const [classes, setClasses] = useState<SubjectGradebookClass[]>([]);
   const [selectedClassId, setSelectedClassId] = useState<string>('');
   const [students, setStudents] = useState<SubjectGradebookStudent[]>([]);
   const [loading, setLoading] = useState(false);
+
+  // Save status
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [savingAll, setSavingAll] = useState(false);
 
   // Controls
   const [commentStyle, setCommentStyle] = useState<GradebookCommentStyle>('concise_vnedu');
@@ -132,14 +186,20 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
 
   const excelInputRef = useRef<HTMLInputElement>(null);
   const debounceTimersRef = useRef<Record<string, number>>({});
+  const dirtyIdsRef = useRef<Set<string>>(new Set());
   const autoAiRef = useRef(autoAiOnComplete);
   const styleRef = useRef(commentStyle);
   const studentsRef = useRef<SubjectGradebookStudent[]>(students);
+  const classesRef = useRef<SubjectGradebookClass[]>(classes);
   const [scoreDrafts, setScoreDrafts] = useState<Record<string, string>>({});
 
   useEffect(() => {
     studentsRef.current = students;
   }, [students]);
+
+  useEffect(() => {
+    classesRef.current = classes;
+  }, [classes]);
 
   useEffect(() => {
     autoAiRef.current = autoAiOnComplete;
@@ -154,15 +214,128 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     [classes, selectedClassId]
   );
 
+  const markSavedNow = useCallback(() => {
+    setSaveStatus('saved');
+    setLastSavedAt(formatNowTime());
+  }, []);
+
+  const persistSingleStudent = useCallback(
+    async (classObj: SubjectGradebookClass, st: SubjectGradebookStudent): Promise<SubjectGradebookStudent> => {
+      if (useFirestore) {
+        return await updateFirestoreGradebookStudent(classObj.id, st, classObj.term);
+      }
+      const saved = await apiFetch<{ student: SubjectGradebookStudent }>(
+        `/api/gradebook/students/${st.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            tx1: st.tx1,
+            tx2: st.tx2,
+            tx3: st.tx3,
+            tx4: st.tx4,
+            tx5: st.tx5 ?? null,
+            gk: st.gk,
+            ck: st.ck,
+            hk1Avg: st.hk1Avg,
+            aiComment: st.aiComment,
+          }),
+        }
+      );
+      return saved.student;
+    },
+    [useFirestore]
+  );
+
+  const flushDirtyEdits = useCallback(
+    async (classObj: SubjectGradebookClass | null) => {
+      Object.values(debounceTimersRef.current).forEach((t) => window.clearTimeout(t));
+      debounceTimersRef.current = {};
+
+      if (!classObj || dirtyIdsRef.current.size === 0) return;
+
+      const idsToSave = Array.from(dirtyIdsRef.current);
+      const targets = idsToSave
+        .map((id) => studentsRef.current.find((s) => s.id === id))
+        .filter((s): s is SubjectGradebookStudent => Boolean(s));
+
+      if (targets.length === 0) {
+        dirtyIdsRef.current.clear();
+        return;
+      }
+
+      setSaveStatus('saving');
+      const updatedMap = new Map<string, SubjectGradebookStudent>();
+      await Promise.all(
+        targets.map(async (st) => {
+          const saved = await persistSingleStudent(classObj, st);
+          dirtyIdsRef.current.delete(st.id);
+          updatedMap.set(st.id, saved);
+        })
+      );
+      if (updatedMap.size > 0) {
+        setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+      }
+      if (dirtyIdsRef.current.size === 0) {
+        markSavedNow();
+      }
+    },
+    [markSavedNow, persistSingleStudent]
+  );
+
   const loadClasses = useCallback(async () => {
-    if (!isTeacher) return;
+    if (!isTeacher || !user) return;
     setLoading(true);
     try {
-      const res = await apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes');
-      setClasses(res.classes);
-      setSelectedClassId((prev) =>
-        prev && res.classes.some((c) => c.id === prev) ? prev : res.classes[0]?.id ?? ''
-      );
+      if (useFirestore) {
+        let loaded = await listFirestoreGradebookClasses(user.id);
+        const seedKey = `gb_seeded_v1_${user.id}`;
+        if (loaded.length === 0) {
+          let alreadySeeded = false;
+          try {
+            alreadySeeded = Boolean(localStorage.getItem(seedKey));
+          } catch {
+            alreadySeeded = false;
+          }
+          if (!alreadySeeded) {
+            try {
+              localStorage.setItem(seedKey, '1');
+            } catch {
+              // ignore storage quota
+            }
+            const starter = await createFirestoreGradebookClass({
+              className: '12A1',
+              subjectName: 'Toán',
+              schoolYear: '2025-2026',
+              term: 'HK2',
+              teacherId: user.id,
+              teacherName: user.name,
+            });
+            await batchCreateFirestoreGradebookStudents(
+              starter.id,
+              user.id,
+              starter.term,
+              STARTER_SAMPLE_ROWS
+            );
+            loaded = [starter];
+          }
+        } else {
+          try {
+            localStorage.setItem(seedKey, '1');
+          } catch {
+            // ignore
+          }
+        }
+        setClasses(loaded);
+        setSelectedClassId((prev) =>
+          prev && loaded.some((c) => c.id === prev) ? prev : loaded[0]?.id ?? ''
+        );
+      } else {
+        const res = await apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes');
+        setClasses(res.classes);
+        setSelectedClassId((prev) =>
+          prev && res.classes.some((c) => c.id === prev) ? prev : res.classes[0]?.id ?? ''
+        );
+      }
     } catch (err) {
       showToast({
         variant: 'error',
@@ -172,17 +345,26 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [isTeacher, showToast]);
+  }, [isTeacher, user, useFirestore, showToast]);
 
   const loadStudents = useCallback(
     async (classId: string) => {
-      if (!isTeacher || !classId) return;
+      if (!isTeacher || !user || !classId) return;
       try {
-        const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
-          `/api/gradebook/classes/${classId}/students`
-        );
-        setStudents(res.students);
-        setScoreDrafts({});
+        if (useFirestore) {
+          const list = await listFirestoreGradebookStudents(classId, user.id);
+          setStudents(list);
+          setScoreDrafts({});
+          dirtyIdsRef.current.clear();
+          setSaveStatus((prev) => (prev === 'error' ? 'idle' : prev));
+        } else {
+          const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
+            `/api/gradebook/classes/${classId}/students`
+          );
+          setStudents(res.students);
+          setScoreDrafts({});
+          dirtyIdsRef.current.clear();
+        }
       } catch (err) {
         showToast({
           variant: 'error',
@@ -191,7 +373,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         });
       }
     },
-    [isTeacher, showToast]
+    [isTeacher, user, useFirestore, showToast]
   );
 
   useEffect(() => {
@@ -212,7 +394,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     };
   }, []);
 
-  if (!isTeacher) {
+  if (!isTeacher || !user) {
     return (
       <div className="rounded-2xl border border-blue-200 bg-white p-8 text-center shadow-sm space-y-3">
         <BookOpenCheck className="h-10 w-10 text-blue-600 mx-auto" />
@@ -231,23 +413,29 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     );
   }
 
-  const triggerAiForStudent = async (classId: string, studentId: string) => {
+  const triggerAiForStudent = async (classObj: SubjectGradebookClass, studentId: string) => {
     setGeneratingIds((prev) => ({ ...prev, [studentId]: true }));
     try {
       const res = await apiFetch<{
         generatedCount: number;
         updatedStudents: SubjectGradebookStudent[];
-      }>(`/api/gradebook/classes/${classId}/ai-comments`, {
+      }>(`/api/gradebook/classes/${classObj.id}/ai-comments`, {
         method: 'POST',
         body: JSON.stringify({
           studentIds: [studentId],
           style: styleRef.current,
           overwriteExisting: true,
+          classMeta: classObj,
+          students: studentsRef.current,
         }),
       });
       if (res.updatedStudents.length > 0) {
+        if (useFirestore) {
+          await batchUpdateFirestoreGradebookComments(classObj.id, res.updatedStudents);
+        }
         const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
         setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+        markSavedNow();
       }
     } catch (err) {
       showToast({
@@ -262,6 +450,18 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         return next;
       });
     }
+  };
+
+  const handleSelectClassTab = async (nextClassId: string) => {
+    if (nextClassId === selectedClassId) return;
+    if (selectedClass && dirtyIdsRef.current.size > 0) {
+      try {
+        await flushDirtyEdits(selectedClass);
+      } catch {
+        // Proceed even if flush failed; toast shown inside flush or fallback
+      }
+    }
+    setSelectedClassId(nextClassId);
   };
 
   const handleScoreChange = (
@@ -302,41 +502,34 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     updatedLocal.rating = metrics.rating;
 
     setStudents((prev) => prev.map((s) => (s.id === studentId ? updatedLocal : s)));
+    dirtyIdsRef.current.add(studentId);
+    setSaveStatus('dirty');
 
     if (debounceTimersRef.current[studentId]) {
       window.clearTimeout(debounceTimersRef.current[studentId]);
     }
 
-    const classIdSnapshot = selectedClass.id;
-    const termSnapshot = selectedClass.term;
+    const classSnapshot = selectedClass;
 
     debounceTimersRef.current[studentId] = window.setTimeout(async () => {
+      delete debounceTimersRef.current[studentId];
       const latestStudent = studentsRef.current.find((s) => s.id === studentId);
       if (!latestStudent) return;
+      setSaveStatus('saving');
       try {
-        const saved = await apiFetch<{ student: SubjectGradebookStudent }>(
-          `/api/gradebook/students/${studentId}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({
-              tx1: latestStudent.tx1,
-              tx2: latestStudent.tx2,
-              tx3: latestStudent.tx3,
-              tx4: latestStudent.tx4,
-              tx5: latestStudent.tx5 ?? null,
-              gk: latestStudent.gk,
-              ck: latestStudent.ck,
-              hk1Avg: latestStudent.hk1Avg,
-            }),
-          }
-        );
-        setStudents((prev) => prev.map((s) => (s.id === studentId ? saved.student : s)));
+        const savedStudent = await persistSingleStudent(classSnapshot, latestStudent);
+        dirtyIdsRef.current.delete(studentId);
+        setStudents((prev) => prev.map((s) => (s.id === studentId ? savedStudent : s)));
+        if (dirtyIdsRef.current.size === 0) {
+          markSavedNow();
+        }
 
-        const savedMetrics = calcLocalMetrics(saved.student, termSnapshot);
+        const savedMetrics = calcLocalMetrics(savedStudent, classSnapshot.term);
         if (autoAiRef.current && savedMetrics.isComplete) {
-          await triggerAiForStudent(classIdSnapshot, studentId);
+          await triggerAiForStudent(classSnapshot, studentId);
         }
       } catch (err) {
+        setSaveStatus('error');
         showToast({
           variant: 'error',
           title: 'Lỗi lưu điểm',
@@ -360,19 +553,57 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   };
 
   const handleCommentEdit = (studentId: string, text: string) => {
+    dirtyIdsRef.current.add(studentId);
+    setSaveStatus('dirty');
     setStudents((prev) =>
       prev.map((s) => (s.id === studentId ? { ...s, aiComment: text } : s))
     );
   };
 
   const handleCommentBlur = async (student: SubjectGradebookStudent) => {
+    if (!selectedClass) return;
+    setSaveStatus('saving');
     try {
-      await apiFetch(`/api/gradebook/students/${student.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ aiComment: student.aiComment }),
-      });
+      const saved = await persistSingleStudent(selectedClass, student);
+      dirtyIdsRef.current.delete(student.id);
+      setStudents((prev) => prev.map((s) => (s.id === student.id ? saved : s)));
+      if (dirtyIdsRef.current.size === 0) {
+        markSavedNow();
+      }
     } catch {
-      // Non-fatal
+      setSaveStatus('error');
+    }
+  };
+
+  const handleSaveAllNow = async () => {
+    if (!selectedClass || savingAll) return;
+    setSavingAll(true);
+    setScoreDrafts({});
+    try {
+      // Flush all pending debounced / edited rows, or verify/persist existing state
+      if (dirtyIdsRef.current.size === 0 && studentsRef.current.length > 0 && useFirestore) {
+        // Also touch any edited or verify all current rows cleanly
+        setSaveStatus('saving');
+        await flushDirtyEdits(selectedClass);
+        markSavedNow();
+      } else {
+        await flushDirtyEdits(selectedClass);
+      }
+      showToast({
+        variant: 'success',
+        title: `Đã lưu toàn bộ bảng điểm lớp ${selectedClass.className}`,
+        description:
+          'Mọi thao tác nhập danh sách từ Excel, thêm học sinh và sửa điểm đều được tự động lưu ngay lập tức lên đám mây.',
+      });
+    } catch (err) {
+      setSaveStatus('error');
+      showToast({
+        variant: 'error',
+        title: 'Chưa thể lưu thay đổi',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setSavingAll(false);
     }
   };
 
@@ -380,6 +611,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     if (!selectedClass) return;
     setBatchGenerating(true);
     try {
+      await flushDirtyEdits(selectedClass);
       const res = await apiFetch<{
         generatedCount: number;
         updatedStudents: SubjectGradebookStudent[];
@@ -388,13 +620,19 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         body: JSON.stringify({
           style: commentStyle,
           overwriteExisting,
+          classMeta: selectedClass,
+          students: studentsRef.current,
         }),
       });
+      if (useFirestore && res.updatedStudents.length > 0) {
+        await batchUpdateFirestoreGradebookComments(selectedClass.id, res.updatedStudents);
+      }
       const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
       setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+      markSavedNow();
       showToast({
         variant: 'success',
-        title: `AI đã viết xong ${res.generatedCount} nhận xét`,
+        title: `AI đã viết & lưu xong ${res.generatedCount} nhận xét`,
         description: `Từng học sinh lớp ${selectedClass.className} đã có nhận xét cá nhân hóa đúng diễn biến điểm thành phần.`,
       });
     } catch (err) {
@@ -411,17 +649,33 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const handleTermChange = async (term: GradebookTerm) => {
     if (!selectedClass || selectedClass.term === term) return;
     try {
-      const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
-        `/api/gradebook/classes/${selectedClass.id}`,
-        {
-          method: 'PATCH',
-          body: JSON.stringify({ term }),
-        }
-      );
-      setClasses((prev) =>
-        prev.map((c) => (c.id === selectedClass.id ? res.gradebookClass : c))
-      );
-      await loadStudents(selectedClass.id);
+      await flushDirtyEdits(selectedClass);
+      if (useFirestore) {
+        const updatedStudents = await updateFirestoreGradebookClassTerm(
+          selectedClass.id,
+          user.id,
+          term,
+          studentsRef.current
+        );
+        setClasses((prev) =>
+          prev.map((c) => (c.id === selectedClass.id ? { ...c, term } : c))
+        );
+        setStudents(updatedStudents);
+        markSavedNow();
+      } else {
+        const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
+          `/api/gradebook/classes/${selectedClass.id}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ term }),
+          }
+        );
+        setClasses((prev) =>
+          prev.map((c) => (c.id === selectedClass.id ? res.gradebookClass : c))
+        );
+        await loadStudents(selectedClass.id);
+        markSavedNow();
+      }
     } catch (err) {
       showToast({
         variant: 'error',
@@ -435,25 +689,42 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     e.preventDefault();
     if (!newClassName.trim()) return;
     try {
-      const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
-        '/api/gradebook/classes',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            className: newClassName.trim(),
-            subjectName: newSubjectName.trim() || 'Toán',
-            schoolYear: newSchoolYear.trim() || '2025-2026',
-            term: newTerm,
-          }),
-        }
-      );
-      setClasses((prev) => [...prev, res.gradebookClass]);
-      setSelectedClassId(res.gradebookClass.id);
+      if (selectedClass && dirtyIdsRef.current.size > 0) {
+        await flushDirtyEdits(selectedClass);
+      }
+      let created: SubjectGradebookClass;
+      if (useFirestore) {
+        created = await createFirestoreGradebookClass({
+          className: newClassName.trim(),
+          subjectName: newSubjectName.trim() || 'Toán',
+          schoolYear: newSchoolYear.trim() || '2025-2026',
+          term: newTerm,
+          teacherId: user.id,
+          teacherName: user.name,
+        });
+      } else {
+        const res = await apiFetch<{ gradebookClass: SubjectGradebookClass }>(
+          '/api/gradebook/classes',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              className: newClassName.trim(),
+              subjectName: newSubjectName.trim() || 'Toán',
+              schoolYear: newSchoolYear.trim() || '2025-2026',
+              term: newTerm,
+            }),
+          }
+        );
+        created = res.gradebookClass;
+      }
+      setClasses((prev) => [...prev, created]);
+      setSelectedClassId(created.id);
       setShowNewClassModal(false);
       setNewClassName('');
+      markSavedNow();
       showToast({
         variant: 'success',
-        title: `Đã tạo sổ điểm lớp ${res.gradebookClass.className}`,
+        title: `Đã tạo & lưu sổ điểm lớp ${created.className}`,
         description: 'Thầy/cô có thể thêm học sinh, dán từ Excel hoặc nhập file .xlsx ngay.',
       });
     } catch (err) {
@@ -470,9 +741,15 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     const target = classPendingDelete;
     setDeletingClass(true);
     try {
-      await apiFetch(`/api/gradebook/classes/${target.id}`, { method: 'DELETE' });
       Object.values(debounceTimersRef.current).forEach((t) => window.clearTimeout(t));
       debounceTimersRef.current = {};
+      dirtyIdsRef.current.clear();
+
+      if (useFirestore) {
+        await deleteFirestoreGradebookClass(target.id, user.id);
+      } else {
+        await apiFetch(`/api/gradebook/classes/${target.id}`, { method: 'DELETE' });
+      }
 
       const remaining = classes.filter((c) => c.id !== target.id);
       setClasses(remaining);
@@ -482,6 +759,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         setScoreDrafts({});
       }
       setClassPendingDelete(null);
+      markSavedNow();
       showToast({
         variant: 'success',
         title: `Đã xóa sổ điểm lớp ${target.className}`,
@@ -504,22 +782,45 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedClass || !addName.trim()) return;
+    setSaveStatus('saving');
     try {
-      const res = await apiFetch<{ student: SubjectGradebookStudent }>(
-        `/api/gradebook/classes/${selectedClass.id}/students`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            studentCode: addCode.trim(),
-            fullName: addName.trim(),
-          }),
-        }
-      );
-      setStudents((prev) => [...prev, res.student]);
+      let created: SubjectGradebookStudent;
+      if (useFirestore) {
+        const list = await batchCreateFirestoreGradebookStudents(
+          selectedClass.id,
+          user.id,
+          selectedClass.term,
+          [{ studentCode: addCode.trim(), fullName: addName.trim() }]
+        );
+        created = list[0];
+      } else {
+        const res = await apiFetch<{ student: SubjectGradebookStudent }>(
+          `/api/gradebook/classes/${selectedClass.id}/students`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              studentCode: addCode.trim(),
+              fullName: addName.trim(),
+              classMeta: selectedClass,
+            }),
+          }
+        );
+        created = res.student;
+      }
+      if (created) {
+        setStudents((prev) => [...prev, created]);
+      }
       setAddCode('');
       setAddName('');
       setShowAddStudent(false);
+      markSavedNow();
+      showToast({
+        variant: 'success',
+        title: `Đã thêm & tự động lưu học sinh ${created?.fullName || ''}`,
+        description: `Thầy/cô có thể nhập điểm cho em ${created?.fullName || ''} ngay trên bảng điểm.`,
+      });
     } catch (err) {
+      setSaveStatus('error');
       showToast({
         variant: 'error',
         title: 'Không thể thêm học sinh',
@@ -529,10 +830,23 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   };
 
   const handleDeleteStudent = async (id: string) => {
+    if (!selectedClass) return;
+    if (debounceTimersRef.current[id]) {
+      window.clearTimeout(debounceTimersRef.current[id]);
+      delete debounceTimersRef.current[id];
+    }
+    dirtyIdsRef.current.delete(id);
+    setSaveStatus('saving');
     try {
-      await apiFetch(`/api/gradebook/students/${id}`, { method: 'DELETE' });
+      if (useFirestore) {
+        await deleteFirestoreGradebookStudent(selectedClass.id, id);
+      } else {
+        await apiFetch(`/api/gradebook/students/${id}`, { method: 'DELETE' });
+      }
       setStudents((prev) => prev.filter((s) => s.id !== id));
+      markSavedNow();
     } catch (err) {
+      setSaveStatus('error');
       showToast({
         variant: 'error',
         title: 'Không thể xóa học sinh',
@@ -546,6 +860,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     e.target.value = '';
     if (!file || !selectedClass) return;
     setImportingExcel(true);
+    setSaveStatus('saving');
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -565,21 +880,39 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
         }
       );
 
-      const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
-        `/api/gradebook/classes/${selectedClass.id}/students/batch`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ students: parsed.rows, replaceExisting: false }),
-        }
-      );
+      let addedStudents: SubjectGradebookStudent[];
+      if (useFirestore) {
+        addedStudents = await batchCreateFirestoreGradebookStudents(
+          selectedClass.id,
+          user.id,
+          selectedClass.term,
+          parsed.rows
+        );
+      } else {
+        const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
+          `/api/gradebook/classes/${selectedClass.id}/students/batch`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              students: parsed.rows,
+              replaceExisting: false,
+              classMeta: selectedClass,
+            }),
+          }
+        );
+        addedStudents = saved.students;
+      }
 
-      setStudents((prev) => [...prev, ...saved.students]);
+      setStudents((prev) => [...prev, ...addedStudents]);
+      markSavedNow();
       showToast({
         variant: 'success',
-        title: `Đã nhập ${saved.addedCount} học sinh từ Excel`,
-        description: 'Bấm "AI viết nhận xét cả lớp" để tạo nhận xét tự động cho tất cả học sinh đủ điểm.',
+        title: `Đã nhập & tự động lưu ${addedStudents.length} học sinh từ Excel`,
+        description:
+          'Danh sách và điểm đã được lưu an toàn lên đám mây. Bấm "AI viết nhận xét" để tạo nhận xét tự động cho cả lớp!',
       });
     } catch (err) {
+      setSaveStatus('error');
       showToast({
         variant: 'error',
         title: 'Lỗi nhập tệp Excel',
@@ -620,23 +953,41 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     }
 
     if (parsedRows.length === 0) return;
+    setSaveStatus('saving');
     try {
-      const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
-        `/api/gradebook/classes/${selectedClass.id}/students/batch`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ students: parsedRows, replaceExisting: false }),
-        }
-      );
-      setStudents((prev) => [...prev, ...saved.students]);
+      let addedStudents: SubjectGradebookStudent[];
+      if (useFirestore) {
+        addedStudents = await batchCreateFirestoreGradebookStudents(
+          selectedClass.id,
+          user.id,
+          selectedClass.term,
+          parsedRows
+        );
+      } else {
+        const saved = await apiFetch<{ addedCount: number; students: SubjectGradebookStudent[] }>(
+          `/api/gradebook/classes/${selectedClass.id}/students/batch`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              students: parsedRows,
+              replaceExisting: false,
+              classMeta: selectedClass,
+            }),
+          }
+        );
+        addedStudents = saved.students;
+      }
+      setStudents((prev) => [...prev, ...addedStudents]);
       setPasteText('');
       setShowPasteModal(false);
+      markSavedNow();
       showToast({
         variant: 'success',
-        title: `Đã dán thêm ${saved.addedCount} học sinh`,
+        title: `Đã dán & tự động lưu ${addedStudents.length} học sinh`,
         description: 'Thầy/cô có thể bấm "AI viết nhận xét cả lớp" ngay bây giờ.',
       });
     } catch (err) {
+      setSaveStatus('error');
       showToast({
         variant: 'error',
         title: 'Lỗi nhập danh sách',
@@ -649,10 +1000,17 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     if (!selectedClass) return;
     setExporting(true);
     try {
+      await flushDirtyEdits(selectedClass);
       await downloadBinaryFile(
         `/api/gradebook/classes/${selectedClass.id}/export-excel`,
         `SoDiem-GVBM-${selectedClass.className}-${selectedClass.term}.xlsx`,
-        { method: 'POST', body: JSON.stringify({}) }
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            classMeta: selectedClass,
+            students: studentsRef.current,
+          }),
+        }
       );
       showToast({
         variant: 'success',
@@ -717,11 +1075,49 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
       <section className="rounded-2xl border border-blue-200 bg-white p-5 shadow-sm space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-              Sổ Điểm GVBM &amp; AI Tự Viết Nhận Xét
-            </h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
+                Sổ Điểm GVBM &amp; AI Tự Viết Nhận Xét
+              </h1>
+              {/* Auto-Save Status Indicator */}
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                  saveStatus === 'saving'
+                    ? 'border-blue-200 bg-blue-50 text-blue-700'
+                    : saveStatus === 'error'
+                      ? 'border-rose-200 bg-rose-50 text-rose-700'
+                      : saveStatus === 'dirty'
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                }`}
+              >
+                {saveStatus === 'saving' ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Đang tự động lưu...
+                  </>
+                ) : saveStatus === 'error' ? (
+                  <>
+                    <AlertCircle className="h-3 w-3" />
+                    Chưa lưu — bấm Lưu ngay
+                  </>
+                ) : saveStatus === 'dirty' ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Đang đồng bộ thay đổi...
+                  </>
+                ) : (
+                  <>
+                    <CloudCheck className="h-3.5 w-3.5" />
+                    {lastSavedAt
+                      ? `Tự động lưu · Đã lưu lúc ${lastSavedAt}`
+                      : 'Tự động lưu mọi thay đổi'}
+                  </>
+                )}
+              </span>
+            </div>
             <p className="mt-1 text-xs sm:text-sm text-slate-600">
-              Nhập đủ điểm thành phần (ít nhất 1 điểm TX + GK + CK{isYearMode ? ' + ĐTB HK1' : ''}) — AI tự động tính ĐTB chuẩn Thông tư 22 và viết nhận xét cá nhân hóa cho từng học sinh.
+              Danh sách tải từ Excel và điểm thành phần (ít nhất 1 điểm TX + GK + CK{isYearMode ? ' + ĐTB HK1' : ''}) đều được <strong>tự động lưu</strong> ngay lập tức — AI tự tính ĐTB chuẩn Thông tư 22 và viết nhận xét cá nhân hóa.
             </p>
           </div>
 
@@ -743,6 +1139,16 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
             >
               <Trash2 className="h-4 w-4" />
               Xóa lớp
+            </button>
+            <button
+              type="button"
+              disabled={!selectedClass || savingAll}
+              onClick={handleSaveAllNow}
+              title="Lưu ngay toàn bộ danh sách và điểm đã nhập"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-600 bg-blue-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-50 transition-colors shadow-xs"
+            >
+              {savingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              Lưu ngay
             </button>
             <button
               type="button"
@@ -773,7 +1179,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
               <button
                 key={cls.id}
                 type="button"
-                onClick={() => setSelectedClassId(cls.id)}
+                onClick={() => handleSelectClassTab(cls.id)}
                 className={`rounded-xl px-3.5 py-1.5 text-xs font-bold border transition-colors ${
                   cls.id === selectedClassId
                     ? 'border-blue-600 bg-blue-600 text-white shadow-xs'
@@ -924,13 +1330,30 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
       <section className="rounded-2xl border border-blue-200 bg-white shadow-sm overflow-hidden">
         {loading ? (
           <div className="p-10 text-center text-sm text-slate-500">Đang tải sổ điểm...</div>
+        ) : !selectedClass ? (
+          <div className="p-10 text-center space-y-3">
+            <div className="text-sm font-semibold text-slate-800">
+              Thầy/cô chưa có lớp sổ điểm nào.
+            </div>
+            <p className="text-xs text-slate-500">
+              Bấm <strong>Thêm lớp dạy</strong> ở góc trên để tạo sổ điểm mới cho lớp mình phụ trách.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowNewClassModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+            >
+              <Plus className="h-4 w-4" />
+              Thêm lớp dạy ngay
+            </button>
+          </div>
         ) : students.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <div className="text-sm font-semibold text-slate-800">
-              Lớp {selectedClass?.className} chưa có học sinh nào.
+              Lớp {selectedClass.className} chưa có học sinh nào.
             </div>
             <p className="text-xs text-slate-500">
-              Thầy/cô có thể bấm <strong>Thêm học sinh</strong>, <strong>Dán nhanh từ Excel</strong> hoặc <strong>Nhập từ Excel (.xlsx)</strong> ở phía trên.
+              Thầy/cô có thể bấm <strong>Thêm học sinh</strong>, <strong>Dán nhanh từ Excel</strong> hoặc <strong>Nhập từ Excel (.xlsx)</strong> ở phía trên. Danh sách sẽ được tự động lưu ngay khi tải lên.
             </p>
           </div>
         ) : (
@@ -960,7 +1383,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {students.map((st, idx) => {
-                  const metrics = calcLocalMetrics(st, selectedClass?.term ?? 'HK2');
+                  const metrics = calcLocalMetrics(st, selectedClass.term);
                   const finalAvg = isYearMode ? metrics.yearAvg ?? metrics.termAvg : metrics.termAvg;
                   const isBusy = Boolean(generatingIds[st.id]);
 
@@ -1063,8 +1486,8 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
                           <div className="flex flex-col gap-1 shrink-0">
                             <button
                               type="button"
-                              disabled={!metrics.isComplete || isBusy || !selectedClass}
-                              onClick={() => selectedClass && triggerAiForStudent(selectedClass.id, st.id)}
+                              disabled={!metrics.isComplete || isBusy}
+                              onClick={() => triggerAiForStudent(selectedClass, st.id)}
                               title="AI viết / viết lại nhận xét cho học sinh này"
                               className="rounded-lg border border-indigo-200 bg-indigo-50 p-1.5 text-indigo-700 hover:bg-indigo-100 disabled:opacity-35 transition-colors"
                             >

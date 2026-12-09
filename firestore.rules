@@ -221,6 +221,46 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidGradebookScore(val) {
+      return val == null || (val is number && val >= 0 && val <= 10);
+    }
+
+    function isValidGradebookClass(data, classId) {
+      return data.keys().hasAll(['id', 'className', 'subjectName', 'schoolYear', 'term', 'teacherId', 'teacherName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'className', 'subjectName', 'schoolYear', 'term', 'teacherId', 'teacherName', 'createdAt']) &&
+        data.id == classId &&
+        data.className is string && data.className.size() >= 1 && data.className.size() <= 40 &&
+        data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 60 &&
+        data.schoolYear is string && data.schoolYear.size() >= 1 && data.schoolYear.size() <= 32 &&
+        data.term in ['HK1', 'HK2', 'CN'] &&
+        data.teacherId == request.auth.uid &&
+        data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGradebookStudent(data, classId, studentId) {
+      return data.keys().hasAll(['id', 'gradebookClassId', 'teacherId', 'studentCode', 'fullName', 'aiComment', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'gradebookClassId', 'teacherId', 'studentCode', 'fullName', 'tx1', 'tx2', 'tx3', 'tx4', 'tx5', 'gk', 'ck', 'hk1Avg', 'termAvg', 'yearAvg', 'rating', 'aiComment', 'updatedAt']) &&
+        data.id == studentId &&
+        data.gradebookClassId == classId &&
+        data.teacherId == request.auth.uid &&
+        data.studentCode is string && data.studentCode.size() <= 32 &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        (!('tx1' in data) || isValidGradebookScore(data.tx1)) &&
+        (!('tx2' in data) || isValidGradebookScore(data.tx2)) &&
+        (!('tx3' in data) || isValidGradebookScore(data.tx3)) &&
+        (!('tx4' in data) || isValidGradebookScore(data.tx4)) &&
+        (!('tx5' in data) || isValidGradebookScore(data.tx5)) &&
+        (!('gk' in data) || isValidGradebookScore(data.gk)) &&
+        (!('ck' in data) || isValidGradebookScore(data.ck)) &&
+        (!('hk1Avg' in data) || isValidGradebookScore(data.hk1Avg)) &&
+        (!('termAvg' in data) || isValidGradebookScore(data.termAvg)) &&
+        (!('yearAvg' in data) || isValidGradebookScore(data.yearAvg)) &&
+        (!('rating' in data) || data.rating == null || data.rating in ['Tốt', 'Khá', 'Đạt', 'Chưa đạt']) &&
+        data.aiComment is string && data.aiComment.size() <= 800 &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidClassExam(data, ceId) {
       return data.keys().hasAll(['id', 'examId', 'examTitle', 'examTerm', 'grade', 'className', 'durationMinutes', 'dueDate', 'instructions', 'allowRetake', 'questionIds', 'createdBy', 'createdByName', 'createdAt']) &&
         data.keys().hasOnly(['id', 'examId', 'examTitle', 'examTerm', 'grade', 'className', 'durationMinutes', 'dueDate', 'instructions', 'allowRetake', 'questionIds', 'createdBy', 'createdByName', 'createdAt']) &&
@@ -371,6 +411,29 @@ service cloud.firestore {
         allow create: if isValidId(classId) && isValidId(studentId) && isValidHomeroomStudent(incoming(), classId, studentId) && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/homeroomClasses/$(classId)) && get(/databases/$(database)/documents/homeroomClasses/$(classId)).data.teacherId == request.auth.uid;
         allow update: if isValidId(classId) && isValidId(studentId) && isValidHomeroomStudent(incoming(), classId, studentId) && incoming().updatedAt == request.time && (isAdmin() || (get(/databases/$(database)/documents/homeroomClasses/$(classId)).data.teacherId == request.auth.uid && incoming().teacherId == existing().teacherId && incoming().classId == existing().classId));
         allow delete: if isValidId(classId) && isValidId(studentId) && (isAdmin() || get(/databases/$(database)/documents/homeroomClasses/$(classId)).data.teacherId == request.auth.uid);
+      }
+    }
+
+    // Subject Teacher Gradebooks (Strictly isolated to owning Subject Teacher)
+    match /gradebookClasses/{classId} {
+      allow get: if isSignedIn() && isValidId(classId) && (existing().teacherId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.teacherId == request.auth.uid;
+      allow create: if isValidId(classId) && isValidGradebookClass(incoming(), classId) && incoming().createdAt == request.time && isTeacher();
+      allow update: if isVerified() && isValidId(classId) && isValidGradebookClass(incoming(), classId) && (
+        isAdmin() ||
+        (isTeacher() && existing().teacherId == request.auth.uid && incoming().teacherId == existing().teacherId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['className', 'subjectName', 'schoolYear', 'term']))
+      );
+      allow delete: if isSignedIn() && isValidId(classId) && (isAdmin() || existing().teacherId == request.auth.uid);
+
+      match /students/{studentId} {
+        allow get: if isSignedIn() && isValidId(classId) && isValidId(studentId) && (get(/databases/$(database)/documents/gradebookClasses/$(classId)).data.teacherId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && resource.data.teacherId == request.auth.uid;
+        allow create: if isVerified() && isValidId(classId) && isValidId(studentId) && isValidGradebookStudent(incoming(), classId, studentId) && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/gradebookClasses/$(classId)) && get(/databases/$(database)/documents/gradebookClasses/$(classId)).data.teacherId == request.auth.uid;
+        allow update: if isVerified() && isValidId(classId) && isValidId(studentId) && isValidGradebookStudent(incoming(), classId, studentId) && incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (get(/databases/$(database)/documents/gradebookClasses/$(classId)).data.teacherId == request.auth.uid && incoming().teacherId == existing().teacherId && incoming().gradebookClassId == existing().gradebookClassId && incoming().diff(existing()).affectedKeys().hasOnly(['studentCode', 'fullName', 'tx1', 'tx2', 'tx3', 'tx4', 'tx5', 'gk', 'ck', 'hk1Avg', 'termAvg', 'yearAvg', 'rating', 'aiComment', 'updatedAt']))
+        );
+        allow delete: if isSignedIn() && isValidId(classId) && isValidId(studentId) && (isAdmin() || get(/databases/$(database)/documents/gradebookClasses/$(classId)).data.teacherId == request.auth.uid);
       }
     }
 

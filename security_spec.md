@@ -20,3 +20,6 @@
 10. Student updating their own `/assignments/a1/submissions/{uid}` to set `essayScores` or `status: 'graded'` (fails student update key guard).
 11. Resource poisoning with oversized 2KB document ID or 50KB `title` string (fails `isValidId` and `.size()` limits).
 12. Email spoofing with `email_verified: false` claiming admin email (fails `request.auth.token.email_verified == true`).
+13. Teacher A reading, listing, or modifying Teacher B's `/gradebookClasses/{classId}` or `/gradebookClasses/{classId}/students/{studentId}` (fails `teacherId == request.auth.uid`).
+14. Student creating `/gradebookClasses/{classId}` or writing out-of-range score `11.5` in `/gradebookClasses/{classId}/students/{studentId}` (fails `isTeacher()` and `isValidGradebookScore()`).
+
