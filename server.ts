@@ -2756,15 +2756,42 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ assignments: list });
   });
 
-  app.post('/api/assignments', requireTeacher, (req: AuthedRequest, res) => {
-    const body = req.body as Partial<Assignment>;
+  app.post('/api/assignments', requireTeacher, async (req: AuthedRequest, res) => {
+    const body = req.body as Partial<Assignment> & { questionsData?: Question[] };
     if (!body.title?.trim()) {
       res.status(400).json({ error: 'Vui lòng nhập tiêu đề bài tập.' });
       return;
     }
     const db = getDb();
+    let changed = false;
+
+    if (Array.isArray(body.questionsData) && body.questionsData.length > 0) {
+      const existingQIds = new Set(db.questions.map((q) => q.id));
+      for (const q of body.questionsData.slice(0, 100)) {
+        if (q && typeof q.id === 'string' && q.id.trim() && !existingQIds.has(q.id)) {
+          db.questions.push(q);
+          existingQIds.add(q.id);
+          changed = true;
+        }
+      }
+    }
+
+    const requestedId =
+      typeof body.id === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(body.id) ? body.id : null;
+    if (requestedId) {
+      const existing = db.assignments.find((a) => a.id === requestedId);
+      if (existing) {
+        if (changed) {
+          saveDb(db);
+          if (IS_VERCEL) await flushAutoSyncNow(db);
+        }
+        res.json({ assignment: existing });
+        return;
+      }
+    }
+
     const assignment: Assignment = {
-      id: `assign_${Date.now().toString(36)}`,
+      id: requestedId || `assign_${Date.now().toString(36)}`,
       title: body.title.trim(),
       description: body.description?.trim() || 'Hoàn thành phần trắc nghiệm và tự luận đúng hạn.',
       grade: body.grade || '12',
@@ -2773,25 +2800,99 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       mcqQuestionIds: Array.isArray(body.mcqQuestionIds) ? body.mcqQuestionIds : [],
       essayPrompts: Array.isArray(body.essayPrompts) ? body.essayPrompts : [],
       createdBy: req.user!.id,
-      createdByName: req.user!.name,
-      createdAt: new Date().toISOString(),
+      createdByName: body.createdByName?.trim() || req.user!.name,
+      createdAt:
+        typeof body.createdAt === 'string' && body.createdAt.trim()
+          ? body.createdAt
+          : new Date().toISOString(),
     };
     db.assignments.push(assignment);
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.status(201).json({ assignment });
+  });
+
+  app.post('/api/assignments/sync-batch', requireTeacher, async (req: AuthedRequest, res) => {
+    const body = req.body as {
+      assignments?: Assignment[];
+      questions?: Question[];
+    };
+    const incomingAssignments = Array.isArray(body.assignments) ? body.assignments.slice(0, 200) : [];
+    const incomingQuestions = Array.isArray(body.questions) ? body.questions.slice(0, 400) : [];
+    const db = getDb();
+    let addedAssignments = 0;
+    let addedQuestions = 0;
+
+    const existingQIds = new Set(db.questions.map((q) => q.id));
+    for (const q of incomingQuestions) {
+      if (q && typeof q.id === 'string' && q.id.trim() && !existingQIds.has(q.id)) {
+        db.questions.push(q);
+        existingQIds.add(q.id);
+        addedQuestions += 1;
+      }
+    }
+
+    const existingAIds = new Set(db.assignments.map((a) => a.id));
+    for (const a of incomingAssignments) {
+      if (
+        a &&
+        typeof a.id === 'string' &&
+        a.id.trim() &&
+        typeof a.title === 'string' &&
+        a.title.trim() &&
+        !existingAIds.has(a.id)
+      ) {
+        db.assignments.push({
+          ...a,
+          createdBy: a.createdBy || req.user!.id,
+          createdByName: a.createdByName || req.user!.name,
+        });
+        existingAIds.add(a.id);
+        addedAssignments += 1;
+      }
+    }
+
+    if (addedAssignments > 0 || addedQuestions > 0) {
+      saveDb(db);
+      if (IS_VERCEL) await flushAutoSyncNow(db);
+    }
+    res.json({ ok: true, addedAssignments, addedQuestions });
+  });
+
+  app.delete('/api/assignments/:id', requireTeacher, async (req: AuthedRequest, res) => {
+    const db = getDb();
+    const target = db.assignments.find((a) => a.id === req.params.id);
+    if (!target) {
+      res.json({ ok: true });
+      return;
+    }
+    if (target.createdBy !== req.user!.id && !isAdminUser(req.user)) {
+      res.status(403).json({ error: 'Thầy/cô chỉ được gỡ bài tập do mình giao.' });
+      return;
+    }
+    db.assignments = db.assignments.filter((a) => a.id !== target.id);
+    db.submissions = db.submissions.filter((s) => s.assignmentId !== target.id);
+    saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
+    res.json({ ok: true });
   });
 
   app.get('/api/assignments/:id/submissions', requireTeacher, (req, res) => {
     const db = getDb();
     const assignment = db.assignments.find((a) => a.id === req.params.id);
     if (!assignment) {
-      res.status(404).json({ error: 'Không tìm thấy bài tập.' });
+      res.json({ assignment: null, submissions: [], pendingStudents: [] });
       return;
     }
     const submissions = db.submissions.filter((s) => s.assignmentId === assignment.id);
+    const targetClassNorm = (assignment.className || '').trim().toUpperCase();
 
-    // Track registered students & homeroom roster to show who has NOT completed yet
-    const registeredStudents = db.users.filter((u) => u.role === 'student');
+    // Track registered students to show who has NOT completed yet in this class
+    const registeredStudents = db.users.filter((u) => {
+      if (u.role !== 'student') return false;
+      if (!targetClassNorm || !u.className) return true;
+      return u.className.trim().toUpperCase() === targetClassNorm;
+    });
     const submittedIds = new Set(submissions.map((s) => s.studentId));
     const pendingStudents = registeredStudents
       .filter((u) => !submittedIds.has(u.id))
@@ -2800,17 +2901,34 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ assignment, submissions, pendingStudents });
   });
 
-  app.post('/api/assignments/:id/submit', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/assignments/:id/submit', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
-    const assignment = db.assignments.find((a) => a.id === req.params.id);
+    const { mcqAnswers, essayAnswers, assignmentMeta, questionsData } = req.body as {
+      mcqAnswers?: Record<string, number>;
+      essayAnswers?: Record<string, string>;
+      assignmentMeta?: Assignment;
+      questionsData?: Question[];
+    };
+
+    if (Array.isArray(questionsData) && questionsData.length > 0) {
+      const existingQIds = new Set(db.questions.map((q) => q.id));
+      for (const q of questionsData.slice(0, 100)) {
+        if (q && typeof q.id === 'string' && q.id.trim() && !existingQIds.has(q.id)) {
+          db.questions.push(q);
+          existingQIds.add(q.id);
+        }
+      }
+    }
+
+    let assignment = db.assignments.find((a) => a.id === req.params.id);
+    if (!assignment && assignmentMeta && assignmentMeta.id === req.params.id && assignmentMeta.title) {
+      assignment = assignmentMeta;
+      db.assignments.push(assignment);
+    }
     if (!assignment) {
       res.status(404).json({ error: 'Không tìm thấy bài tập.' });
       return;
     }
-    const { mcqAnswers, essayAnswers } = req.body as {
-      mcqAnswers?: Record<string, number>;
-      essayAnswers?: Record<string, string>;
-    };
 
     const mcqAns = mcqAnswers ?? {};
     const essayAns = essayAnswers ?? {};
@@ -2834,7 +2952,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
     // Remove previous submission by same student for this assignment if resubmitting
     db.submissions = db.submissions.filter(
-      (s) => !(s.assignmentId === assignment.id && s.studentId === req.user!.id)
+      (s) => !(s.assignmentId === assignment!.id && s.studentId === req.user!.id)
     );
 
     const submission: Submission = {
@@ -2859,14 +2977,24 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     };
     db.submissions.push(submission);
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.status(201).json({ submission });
   });
 
-  app.patch('/api/submissions/:id/grade', requireTeacher, (req, res) => {
+  app.patch('/api/submissions/:id/grade', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     const sub = db.submissions.find((s) => s.id === req.params.id);
     if (!sub) {
       res.status(404).json({ error: 'Không tìm thấy bài nộp.' });
+      return;
+    }
+    const parentAssign = db.assignments.find((a) => a.id === sub.assignmentId);
+    if (
+      parentAssign &&
+      parentAssign.createdBy !== req.user!.id &&
+      !isAdminUser(req.user)
+    ) {
+      res.status(403).json({ error: 'Thầy/cô chỉ được chấm bài thuộc lớp mình giao.' });
       return;
     }
     const { essayScores, essayFeedback } = req.body as {
@@ -2880,6 +3008,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     sub.status = 'graded';
     sub.gradedAt = new Date().toISOString();
     saveDb(db);
+    if (IS_VERCEL) await flushAutoSyncNow(db);
     res.json({ submission: sub });
   });
 

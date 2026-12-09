@@ -451,6 +451,34 @@ export default function App() {
           </div>
         </div>
 
+        {/* Mobile Signed-in Identity Strip */}
+        {user && (
+          <div className="sm:hidden border-t border-purple-400/15 bg-[#08102C]/90 px-4 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+            <button
+              type="button"
+              onClick={() =>
+                handleNav(user.role === 'teacher' ? 'homeroom' : 'student-progress')
+              }
+              className="truncate font-semibold text-white text-left"
+            >
+              <span>{user.name}</span>
+              <span className="text-slate-400 mx-1">·</span>
+              <span className={user.role === 'teacher' ? 'text-amber-300 font-bold' : 'text-cyan-300 font-bold'}>
+                {user.role === 'teacher'
+                  ? 'Giáo viên'
+                  : `Học sinh${user.className ? ` · Lớp ${user.className}` : ''}`}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuth('login', user.role)}
+              className="text-[11px] font-semibold text-amber-300 hover:underline shrink-0"
+            >
+              Đổi tài khoản
+            </button>
+          </div>
+        )}
+
         {/* Mobile Nav Drawer */}
         {mobileMenuOpen && (
           <div className="lg:hidden border-t border-purple-400/20 bg-[#080F2C]/95 px-4 py-3 flex flex-wrap gap-2">

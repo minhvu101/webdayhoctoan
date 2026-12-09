@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ClipboardCheck,
   Plus,
@@ -22,6 +22,9 @@ import {
   School,
   Copy,
   Share2,
+  AlertTriangle,
+  LogIn,
+  RefreshCw,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
@@ -77,6 +80,12 @@ type EnrichedAssignment = Assignment & {
 
 type ExamWithQuestions = Exam & { questions?: Question[] };
 type AssignSourceMode = 'exam' | 'custom';
+
+function isInAppWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Zalo|FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|TikTok/i.test(ua);
+}
 
 const GRADE_SECTIONS: Array<{
   grade: GradeLevel;
@@ -179,6 +188,23 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     user?.email?.toLowerCase() === 'minhvu101@gmail.com';
   const studentOwnGrade =
     user?.role === 'student' ? inferGradeFromClassName(user.className) : null;
+  const inAppWebView = useMemo(() => isInAppWebView(), []);
+  const didAutoJumpRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!user) {
+      didAutoJumpRef.current = null;
+      return;
+    }
+    if (user.role === 'student' && studentOwnGrade) {
+      const targetKey = `${user.id}:${studentOwnGrade}:${normalizeClassName(user.className || '')}`;
+      if (didAutoJumpRef.current !== targetKey) {
+        setSelectedGrade(studentOwnGrade);
+        setSelectedClassFilter(user.className ? normalizeClassName(user.className) : 'all');
+        didAutoJumpRef.current = targetKey;
+      }
+    }
+  }, [user?.id, user?.role, user?.className, studentOwnGrade]);
 
   const loadAll = async () => {
     setLoading(true);
@@ -227,30 +253,46 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         const seenHr = new Set(fsHomeroom.map((c) => c.id));
         mergedHomeroom = [...fsHomeroom, ...mergedHomeroom.filter((c) => !seenHr.has(c.id))];
 
+        const apiAssignMap = new Map(mergedAssignments.map((a) => [a.id, a]));
+
         const enrichedFs = await Promise.all(
           [...fsAssignments]
             .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
             .map(async (fa) => {
-              const mcqQuestions = fa.mcqQuestionIds
+              const apiMeta = apiAssignMap.get(fa.id);
+              const mcqFromMap = fa.mcqQuestionIds
                 .map((id) => qMap.get(id))
                 .filter((q): q is Question => Boolean(q));
+              const mcqQuestions =
+                mcqFromMap.length > 0 ? mcqFromMap : apiMeta?.mcqQuestions ?? [];
 
-              let submissionCount = 0;
-              let pendingCount = 0;
-              let gradedCount = 0;
-              let mySubmission: Submission | null = null;
+              let submissionCount = apiMeta?.submissionCount ?? 0;
+              let pendingCount = apiMeta?.pendingCount ?? 0;
+              let gradedCount = apiMeta?.gradedCount ?? 0;
+              let mySubmission: Submission | null = apiMeta?.mySubmission ?? null;
 
-              if (isTeacher && auth.currentUser && fa.createdBy === auth.currentUser.uid) {
+              if (
+                isTeacher &&
+                auth.currentUser &&
+                (fa.createdBy === auth.currentUser.uid || isAdmin)
+              ) {
                 try {
-                  const subs = await listSubmissionsForTeacher(fa.id, auth.currentUser.uid);
-                  submissionCount = subs.length;
-                  pendingCount = subs.filter((s) => s.status === 'pending_grading').length;
-                  gradedCount = subs.filter((s) => s.status === 'graded').length;
+                  const subs = await listSubmissionsForTeacher(fa.id, fa.createdBy);
+                  const fsPending = subs.filter((s) => s.status === 'pending_grading').length;
+                  const fsGraded = subs.filter((s) => s.status === 'graded').length;
+                  submissionCount = Math.max(submissionCount, subs.length);
+                  pendingCount = Math.max(pendingCount, fsPending);
+                  gradedCount = Math.max(gradedCount, fsGraded);
                 } catch {
                   // ignore
                 }
               } else if (auth.currentUser) {
-                mySubmission = await getStudentSubmission(fa.id, auth.currentUser.uid);
+                const fsSub = await getStudentSubmission(fa.id, auth.currentUser.uid).catch(
+                  () => null
+                );
+                if (fsSub) {
+                  mySubmission = fsSub;
+                }
               }
 
               return {
@@ -266,6 +308,27 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
         const seenA = new Set(enrichedFs.map((a) => a.id));
         mergedAssignments = [...enrichedFs, ...mergedAssignments.filter((a) => !seenA.has(a.id))];
+
+        // Background sync: mirror any teacher Cloud assignments missing from Express/Supabase
+        // so students logging in via password or Zalo fallback see them too.
+        if (isTeacher && auth.currentUser) {
+          const missingFs = fsAssignments.filter(
+            (fa) =>
+              !apiAssignMap.has(fa.id) &&
+              (fa.createdBy === auth.currentUser!.uid || isAdmin)
+          );
+          if (missingFs.length > 0) {
+            const missingMcqIds = new Set(missingFs.flatMap((a) => a.mcqQuestionIds || []));
+            const referencedQuestions = mergedQuestions.filter((q) => missingMcqIds.has(q.id));
+            void apiFetch('/api/assignments/sync-batch', {
+              method: 'POST',
+              body: JSON.stringify({
+                assignments: missingFs,
+                questions: referencedQuestions,
+              }),
+            }).catch(() => {});
+          }
+        }
       }
 
       mergedAssignments = [...mergedAssignments].sort((a, b) =>
@@ -532,6 +595,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     setSubmittingAssign(true);
     try {
       const createdList: Assignment[] = [];
+      const selectedQuestionsForSync = bankQuestions.filter((q) => finalMcqIds.includes(q.id));
 
       for (const clsName of selectedTargetClasses) {
         if (auth.currentUser && user) {
@@ -547,6 +611,14 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
             createdByName: user.name,
           });
           createdList.push(created);
+          // Best-effort mirror to Express/Supabase so students using any login method see it
+          await apiFetch('/api/assignments', {
+            method: 'POST',
+            body: JSON.stringify({
+              ...created,
+              questionsData: selectedQuestionsForSync,
+            }),
+          }).catch(() => {});
         } else {
           const res = await apiFetch<{ assignment: Assignment }>('/api/assignments', {
             method: 'POST',
@@ -558,6 +630,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
               dueDate,
               mcqQuestionIds: finalMcqIds,
               essayPrompts: finalEssayPrompts,
+              questionsData: selectedQuestionsForSync,
             }),
           });
           createdList.push(res.assignment);
@@ -615,16 +688,17 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   };
 
   const handleDeleteAssignment = async (a: EnrichedAssignment) => {
-    if (!isTeacher) return;
-    if (auth.currentUser && !a.id.startsWith('assign_0')) {
-      await deleteFirestoreAssignment(a.id);
-      setAssignments((prev) => prev.filter((item) => item.id !== a.id));
-      showToast({
-        variant: 'info',
-        title: 'Đã xóa bài đã giao',
-        description: `Đã gỡ "${a.title}" khỏi lớp ${a.className}.`,
-      });
+    if (!isTeacher || a.id.startsWith('assign_0')) return;
+    if (auth.currentUser) {
+      await deleteFirestoreAssignment(a.id).catch(() => {});
     }
+    await apiFetch(`/api/assignments/${a.id}`, { method: 'DELETE' }).catch(() => {});
+    setAssignments((prev) => prev.filter((item) => item.id !== a.id));
+    showToast({
+      variant: 'info',
+      title: 'Đã xóa bài đã giao',
+      description: `Đã gỡ "${a.title}" khỏi lớp ${a.className}.`,
+    });
   };
 
   const normalizeStudentName = (name: string) =>
@@ -636,7 +710,11 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       `THÔNG BÁO LÀM BÀI — LỚP ${a.className} (TOÁN ${a.grade})`,
       `Bài giao: ${a.title}`,
       `Hạn nộp: ${a.dueDate}`,
-      `Hướng dẫn: Các em truy cập ${appUrl} -> Đăng nhập bằng Gmail (nhập đúng Họ tên & Lớp ${a.className}) -> Vào mục "Lớp học số" -> Chọn "Khối ${a.grade}" -> Chọn "Lớp ${a.className}" -> Bấm "Làm bài tập" và "Nộp bài tập".`,
+      `Link làm bài: ${appUrl}`,
+      `Hướng dẫn học sinh:`,
+      `1. Nếu mở link từ Zalo trên điện thoại: bấm dấu 3 chấm (⋯) góc trên -> chọn "Mở bằng Safari" hoặc "Mở bằng Chrome" (để đăng nhập Google không bị chặn).`,
+      `2. Bấm "Đăng nhập nhanh bằng Google (Gmail)" -> nhập đúng Họ tên & Lớp ${a.className}.`,
+      `3. Vào mục "Lớp học số" -> Chọn "Khối ${a.grade}" -> Chọn "Lớp ${a.className}" -> Bấm "Làm bài tập" và "Nộp bài tập".`,
     ].join('\n');
     try {
       await navigator.clipboard.writeText(text);
@@ -674,16 +752,46 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   };
 
   const openTeacherInspect = async (a: EnrichedAssignment) => {
-    if (auth.currentUser && !a.id.startsWith('assign_0')) {
-      const subs =
-        a.createdBy === auth.currentUser.uid
-          ? await listSubmissionsForTeacher(a.id, auth.currentUser.uid)
-          : [];
-      let pendingStudents: { id: string; name: string; className: string }[] = [];
-      let rosterCount = 0;
-      const submittedNames = new Set(subs.map((s) => normalizeStudentName(s.studentName)));
-      const normalizedTarget = normalizeClassName(a.className);
+    const [fsSubs, apiRes] = await Promise.all([
+      auth.currentUser &&
+      !a.id.startsWith('assign_0') &&
+      (a.createdBy === auth.currentUser.uid || isAdmin)
+        ? listSubmissionsForTeacher(a.id, a.createdBy).catch(() => [] as Submission[])
+        : Promise.resolve([] as Submission[]),
+      apiFetch<{
+        assignment: Assignment | null;
+        submissions: Submission[];
+        pendingStudents: { id: string; name: string; className: string }[];
+      }>(`/api/assignments/${a.id}/submissions`).catch(() => ({
+        assignment: null,
+        submissions: [] as Submission[],
+        pendingStudents: [] as { id: string; name: string; className: string }[],
+      })),
+    ]);
 
+    // Merge Firestore + Express submissions, deduplicating cross-channel duplicates for the same student
+    const mergedSubs: Submission[] = [...fsSubs];
+    const fsIds = new Set(fsSubs.map((s) => s.studentId));
+    const fsNameClassKeys = new Set(
+      fsSubs.map(
+        (s) => `${normalizeStudentName(s.studentName)}::${normalizeClassName(s.studentClass)}`
+      )
+    );
+    for (const apiSub of apiRes.submissions || []) {
+      const nameClassKey = `${normalizeStudentName(apiSub.studentName)}::${normalizeClassName(
+        apiSub.studentClass
+      )}`;
+      if (!fsIds.has(apiSub.studentId) && !fsNameClassKeys.has(nameClassKey)) {
+        mergedSubs.push(apiSub);
+      }
+    }
+
+    let pendingStudents: { id: string; name: string; className: string }[] = [];
+    let rosterCount = 0;
+    const submittedNames = new Set(mergedSubs.map((s) => normalizeStudentName(s.studentName)));
+    const normalizedTarget = normalizeClassName(a.className);
+
+    if (auth.currentUser && !a.id.startsWith('assign_0')) {
       // 1. Check Subject Gradebook roster first (teacher's created classes from start of year)
       const matchedGbClass = gradebookClasses.find(
         (c) => normalizeClassName(c.className) === normalizedTarget
@@ -732,32 +840,31 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
           // ignore if teacher has no homeroom roster for this class
         }
       }
-
-      setInspecting({
-        assignment: a,
-        submissions: subs,
-        pendingStudents,
-        rosterCount,
-      });
-      return;
     }
 
-    const res = await apiFetch<{
-      assignment: Assignment;
-      submissions: Submission[];
-      pendingStudents: { id: string; name: string; className: string }[];
-    }>(`/api/assignments/${a.id}/submissions`);
+    // 3. Fallback to registered students from Express API if no class roster exists
+    if (rosterCount === 0 && (apiRes.pendingStudents || []).length > 0) {
+      pendingStudents = apiRes.pendingStudents.filter(
+        (st) => !submittedNames.has(normalizeStudentName(st.name))
+      );
+      rosterCount = mergedSubs.length + pendingStudents.length;
+    }
+
     setInspecting({
       assignment: a,
-      submissions: res.submissions,
-      pendingStudents: res.pendingStudents,
-      rosterCount: res.submissions.length + res.pendingStudents.length,
+      submissions: mergedSubs,
+      pendingStudents,
+      rosterCount,
     });
   };
 
   const handleSaveGrade = async () => {
     if (!gradingSub || !inspecting) return;
-    if (auth.currentUser && !inspecting.assignment.id.startsWith('assign_0')) {
+    if (
+      auth.currentUser &&
+      !inspecting.assignment.id.startsWith('assign_0') &&
+      !gradingSub.id.startsWith('sub_')
+    ) {
       await gradeFirestoreSubmission({
         assignmentId: inspecting.assignment.id,
         studentId: gradingSub.studentId,
@@ -787,6 +894,33 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       onOpenAuth('register', 'student');
       return;
     }
+
+    const hasAnyMcq = Object.keys(mcqAnswers).length > 0;
+    const hasAnyEssay = Object.values(essayAnswers).some((val) => val.trim().length > 0);
+    if (!hasAnyMcq && !hasAnyEssay) {
+      showToast({
+        variant: 'info',
+        title: 'Bài làm đang trống',
+        description:
+          'Em hãy chọn ít nhất 1 câu trắc nghiệm hoặc nhập phần trả lời tự luận trước khi nộp nhé.',
+      });
+      return;
+    }
+
+    const assignmentMeta: Assignment = {
+      id: doingAssignment.id,
+      title: doingAssignment.title,
+      description: doingAssignment.description,
+      grade: doingAssignment.grade,
+      className: doingAssignment.className,
+      dueDate: doingAssignment.dueDate,
+      mcqQuestionIds: doingAssignment.mcqQuestionIds,
+      essayPrompts: doingAssignment.essayPrompts,
+      createdBy: doingAssignment.createdBy,
+      createdByName: doingAssignment.createdByName,
+      createdAt: doingAssignment.createdAt,
+    };
+
     if (auth.currentUser && !doingAssignment.id.startsWith('assign_0')) {
       const hasEssays = doingAssignment.essayPrompts.length > 0;
       const essayMaxScore = doingAssignment.essayPrompts.reduce(
@@ -821,10 +955,26 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         essayMaxScore,
         status: hasEssays ? 'pending_grading' : 'graded',
       });
+
+      // Mirror best-effort to Express/Supabase too
+      await apiFetch(`/api/assignments/${doingAssignment.id}/submit`, {
+        method: 'POST',
+        body: JSON.stringify({
+          mcqAnswers,
+          essayAnswers,
+          assignmentMeta,
+          questionsData: doingAssignment.mcqQuestions,
+        }),
+      }).catch(() => {});
     } else {
       await apiFetch(`/api/assignments/${doingAssignment.id}/submit`, {
         method: 'POST',
-        body: JSON.stringify({ mcqAnswers, essayAnswers }),
+        body: JSON.stringify({
+          mcqAnswers,
+          essayAnswers,
+          assignmentMeta,
+          questionsData: doingAssignment.mcqQuestions,
+        }),
       });
     }
     setDoingAssignment(null);
@@ -1082,6 +1232,92 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Student / Unlinked Cloud Auth Guidance Banners */}
+      {!user && (
+        <div className="rounded-2xl border border-blue-200 bg-blue-50/90 px-4 py-3.5 text-xs sm:text-sm text-blue-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <LogIn className="h-4 w-4 shrink-0 text-blue-700 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                Đăng nhập hoặc đăng ký để xem đúng bài tập Lớp của em &amp; nộp bài
+              </div>
+              <div className="text-xs text-blue-800 mt-0.5">
+                {inAppWebView
+                  ? 'Em đang mở link trong Zalo/ứng dụng khác — hãy bấm dấu 3 chấm (⋯) góc trên -> chọn "Mở bằng Safari / Chrome", sau đó đăng nhập bằng Google (Gmail) để thấy đầy đủ đề thầy/cô giao.'
+                  : 'Khuyên dùng nút "Đăng nhập nhanh bằng Google (Gmail)" và nhập đúng Lớp (VD: 11A3) để tự động mở đúng bài tập lớp em.'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenAuth('register', 'student')}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            Đăng nhập / Đăng ký ngay
+          </button>
+        </div>
+      )}
+
+      {user && !auth.currentUser && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3.5 text-xs sm:text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 flex-1 min-w-[240px]">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold">
+                {inAppWebView
+                  ? 'Em đang mở trong Zalo / mạng xã hội & chưa liên kết Google Cloud'
+                  : 'Tài khoản mật khẩu hiện tại chưa liên kết Google Cloud'}
+              </div>
+              <div className="text-xs text-amber-900 leading-relaxed">
+                {inAppWebView
+                  ? 'Để nhận tức thì 100% đề và bài tập thầy/cô vừa giao trên Cloud, em hãy bấm dấu 3 chấm (⋯) góc trên màn hình -> chọn "Mở bằng Safari" hoặc "Mở bằng Chrome", sau đó bấm "Đăng nhập nhanh bằng Google (Gmail)".'
+                  : 'Để đồng bộ tức thì 100% đề thầy/cô vừa giao và điểm chấm từ Cloud, hãy bấm nút bên cạnh để đăng nhập bằng Google (Gmail).'}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Làm mới
+            </button>
+            {inAppWebView && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(window.location.href);
+                    showToast({
+                      variant: 'success',
+                      title: 'Đã chép đường link trang web',
+                      description: 'Em mở ứng dụng Safari hoặc Chrome rồi dán link vào để đăng nhập Google nhé.',
+                    });
+                  } catch {
+                    setNotice('Em hãy bấm dấu 3 chấm (⋯) góc trên rồi chọn "Mở bằng Safari / Chrome".');
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                Chép link mở Safari
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenAuth('login', user.role)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              Đăng nhập Google (Gmail)
+            </button>
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs sm:text-sm text-emerald-800 flex flex-wrap items-center justify-between gap-3">
@@ -2127,7 +2363,6 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                     </div>
                     <textarea
                       rows={4}
-                      required
                       value={essayAnswers[ep.id] || ''}
                       onChange={(e) =>
                         setEssayAnswers((prev) => ({ ...prev, [ep.id]: e.target.value }))
