@@ -973,15 +973,21 @@ export async function pushDbToSupabase(
     updated_at: safeIso(s.updatedAt),
   }));
 
-  const settingRows = db.aiPersona
-    ? [
-        {
-          key: 'ai_persona',
-          data: db.aiPersona,
-          updated_at: safeIso(db.aiPersona.updatedAt),
-        },
-      ]
-    : [];
+  const settingRows: Array<{ key: string; data: unknown; updated_at: string }> = [];
+  if (db.aiPersona) {
+    settingRows.push({
+      key: 'ai_persona',
+      data: db.aiPersona,
+      updated_at: safeIso(db.aiPersona.updatedAt),
+    });
+  }
+  if (Array.isArray(db.gradebookSeededTeachers) && db.gradebookSeededTeachers.length > 0) {
+    settingRows.push({
+      key: 'gradebook_seeded_teachers',
+      data: db.gradebookSeededTeachers,
+      updated_at: new Date().toISOString(),
+    });
+  }
 
   try {
     const syncedCounts: Record<SupabaseTableName, number> = {
@@ -1068,6 +1074,9 @@ export async function pullDbFromSupabase(
     const aiPersonaRow = (settingsRes.data ?? []).find(
       (r) => (r as { key?: string }).key === 'ai_persona'
     ) as { data?: AIPersonaConfig } | undefined;
+    const seededTeachersRow = (settingsRes.data ?? []).find(
+      (r) => (r as { key?: string }).key === 'gradebook_seeded_teachers'
+    ) as { data?: string[] } | undefined;
 
     const totalRows =
       usersRaw.length +
@@ -1111,6 +1120,9 @@ export async function pullDbFromSupabase(
         ...st,
         tx5: st.tx5 ?? null,
       })),
+      gradebookSeededTeachers: Array.isArray(seededTeachersRow?.data)
+        ? seededTeachersRow.data
+        : fallbackDb.gradebookSeededTeachers ?? [],
       aiPersona: aiPersonaRow?.data ?? fallbackDb.aiPersona,
     };
 

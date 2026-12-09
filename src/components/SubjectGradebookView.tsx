@@ -127,6 +127,9 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pasteText, setPasteText] = useState('');
 
+  const [classPendingDelete, setClassPendingDelete] = useState<SubjectGradebookClass | null>(null);
+  const [deletingClass, setDeletingClass] = useState(false);
+
   const excelInputRef = useRef<HTMLInputElement>(null);
   const debounceTimersRef = useRef<Record<string, number>>({});
   const autoAiRef = useRef(autoAiOnComplete);
@@ -462,6 +465,42 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     }
   };
 
+  const handleConfirmDeleteClass = async () => {
+    if (!classPendingDelete || deletingClass) return;
+    const target = classPendingDelete;
+    setDeletingClass(true);
+    try {
+      await apiFetch(`/api/gradebook/classes/${target.id}`, { method: 'DELETE' });
+      Object.values(debounceTimersRef.current).forEach((t) => window.clearTimeout(t));
+      debounceTimersRef.current = {};
+
+      const remaining = classes.filter((c) => c.id !== target.id);
+      setClasses(remaining);
+      if (selectedClassId === target.id) {
+        setSelectedClassId(remaining[0]?.id ?? '');
+        setStudents([]);
+        setScoreDrafts({});
+      }
+      setClassPendingDelete(null);
+      showToast({
+        variant: 'success',
+        title: `Đã xóa sổ điểm lớp ${target.className}`,
+        description:
+          remaining.length > 0
+            ? `Đang chuyển sang lớp ${remaining[0].className}.`
+            : 'Thầy/cô có thể bấm "Thêm lớp dạy" để tạo sổ điểm mới bất kỳ lúc nào.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể xóa lớp',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setDeletingClass(false);
+    }
+  };
+
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedClass || !addName.trim()) return;
@@ -694,6 +733,16 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
             >
               <Plus className="h-4 w-4" />
               Thêm lớp dạy
+            </button>
+            <button
+              type="button"
+              disabled={!selectedClass || deletingClass}
+              onClick={() => selectedClass && setClassPendingDelete(selectedClass)}
+              title={selectedClass ? `Xóa sổ điểm lớp ${selectedClass.className}` : 'Chưa chọn lớp'}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-45 transition-colors"
+            >
+              <Trash2 className="h-4 w-4" />
+              Xóa lớp
             </button>
             <button
               type="button"
@@ -1250,6 +1299,57 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Confirm delete teaching class */}
+      {classPendingDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Xác nhận xóa lớp {classPendingDelete.className}
+              </h3>
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => setClassPendingDelete(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              Thầy/cô có chắc chắn muốn xóa sổ điểm lớp{' '}
+              <strong className="text-slate-900">
+                {classPendingDelete.className} · {classPendingDelete.subjectName}
+              </strong>{' '}
+              ({classPendingDelete.schoolYear}) và toàn bộ điểm, nhận xét học sinh của lớp này không? Thao tác này không thể hoàn tác.
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={() => setClassPendingDelete(null)}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingClass}
+                onClick={handleConfirmDeleteClass}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-55"
+              >
+                {deletingClass ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Xóa lớp này
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

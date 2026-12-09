@@ -3286,9 +3286,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
     db.gradebookStudents = db.gradebookStudents ?? [];
+    db.gradebookSeededTeachers = db.gradebookSeededTeachers ?? [];
 
     let mine = db.gradebookClasses.filter((c) => c.teacherId === teacherId);
-    if (mine.length === 0) {
+    if (mine.length === 0 && !db.gradebookSeededTeachers.includes(teacherId)) {
       const now = new Date().toISOString();
       const clsId = `gb_cls_${Date.now().toString(36)}`;
       const starter: SubjectGradebookClass = {
@@ -3392,6 +3393,9 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         });
       });
 
+      if (!db.gradebookSeededTeachers.includes(teacherId)) {
+        db.gradebookSeededTeachers.push(teacherId);
+      }
       saveDb(db);
       mine = [starter];
     }
@@ -3418,6 +3422,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     const safeTerm: GradebookTerm = term === 'HK1' || term === 'HK2' || term === 'CN' ? term : 'HK2';
     const db = getDb();
     db.gradebookClasses = db.gradebookClasses ?? [];
+    db.gradebookSeededTeachers = db.gradebookSeededTeachers ?? [];
     const created: SubjectGradebookClass = {
       id: `gb_cls_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       className: cleanClass,
@@ -3429,6 +3434,9 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       createdAt: new Date().toISOString(),
     };
     db.gradebookClasses.push(created);
+    if (!db.gradebookSeededTeachers.includes(req.user!.id)) {
+      db.gradebookSeededTeachers.push(req.user!.id);
+    }
     saveDb(db);
     res.status(201).json({ gradebookClass: created });
   });
@@ -3477,6 +3485,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
     db.gradebookClasses = db.gradebookClasses.filter((c) => c.id !== cls.id);
     db.gradebookStudents = db.gradebookStudents.filter((s) => s.gradebookClassId !== cls.id);
+    db.gradebookSeededTeachers = db.gradebookSeededTeachers ?? [];
+    if (!db.gradebookSeededTeachers.includes(req.user!.id)) {
+      db.gradebookSeededTeachers.push(req.user!.id);
+    }
     saveDb(db);
     res.json({ ok: true });
   });

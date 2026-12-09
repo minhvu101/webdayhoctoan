@@ -45,6 +45,7 @@ import {
   SlideCanvasStage,
   VISUAL_STYLE_LABELS,
 } from './SlideCanvasStage.tsx';
+import { formatMathPlainLabel } from '../lib/mathFormat.ts';
 import { MathText } from './MathText.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type {
@@ -1810,7 +1811,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 >
                   {deck.slides.map((s, idx) => (
                     <option key={s.slideNumber} value={idx}>
-                      Slide {s.slideNumber}: {s.title.slice(0, 44)}
+                      Slide {s.slideNumber}: {formatMathPlainLabel(s.title, 44)}
                       {s.interactiveQuestion
                         ? ' [Trò chơi]'
                         : s.imageDataUrl || s.visualSpec
@@ -1841,7 +1842,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                   <button
                     key={s.slideNumber}
                     type="button"
-                    title={`Slide ${s.slideNumber}: ${s.title}`}
+                    title={`Slide ${s.slideNumber}: ${formatMathPlainLabel(s.title)}`}
                     onClick={() => {
                       setActiveSlide(idx);
                       setSelectedQuizAnswer(null);

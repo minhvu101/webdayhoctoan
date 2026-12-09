@@ -462,7 +462,9 @@ export const MaterialSlidePlayerModal: React.FC<MaterialSlidePlayerModalProps> =
                       >
                         {idx + 1}
                       </span>
-                      <span className="text-xs font-medium truncate">{s.title}</span>
+                      <span className="text-xs font-medium truncate">
+                        <MathText text={s.title} className="inline" />
+                      </span>
                     </button>
                   );
                 })}

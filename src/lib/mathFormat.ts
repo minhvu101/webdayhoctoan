@@ -8,7 +8,7 @@
  */
 
 const KNOWN_TEX_COMMANDS =
-  'frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|sim|pm|mp|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|mu|in|notin|subset|subseteq|supset|cup|cap|emptyset|forall|exists|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|to|mapsto|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|csc|sec|ln|log|lim|int|iint|sum|prod|vec|overrightarrow|overline|underline|widehat|widetilde|hat|tilde|bar|mathbb|mathrm|mathbf|mathcal|text|textbf|operatorname|left|right|begin|end|quad|qquad|dots|cdots|ldots|max|min';
+  'frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|sim|pm|mp|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|mu|in|notin|subset|subseteq|supset|cup|cap|bigcap|bigcup|bigsqcup|bigwedge|bigvee|emptyset|varnothing|forall|exists|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|rArr|lArr|hArr|rarr|larr|to|mapsto|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|csc|sec|ln|log|lim|int|iint|sum|prod|vec|overrightarrow|overline|underline|widehat|widetilde|hat|tilde|bar|mathbb|mathrm|mathbf|mathcal|text|textbf|operatorname|left|right|begin|end|quad|qquad|dots|cdots|ldots|max|min|binom|boxed|because|therefore';
 
 const DOUBLE_BACKSLASH_CMD_RE = new RegExp(`\\\\\\\\(${KNOWN_TEX_COMMANDS})\\b`, 'g');
 
@@ -16,6 +16,98 @@ const BARE_LATEX_INDICATOR_RE = new RegExp(
   `\\\\(?:${KNOWN_TEX_COMMANDS})(?:\\s*\\{|\\b)`,
   'g'
 );
+
+const MATH_CMD_INSIDE_TEXT_RE =
+  /\\(?:varnothing|emptyset|subset|subseteq|supset|in|notin|cap|cup|bigcap|bigcup|bigsqcup|bigwedge|bigvee|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|to|mapsto|triangle|angle|perp|parallel|neq|ne|leq|le|geq|ge|approx|equiv|forall|exists|infty|mathbb|frac|dfrac|tfrac|sqrt|cdot|times|div|pm|mp|Delta|delta|alpha|beta|gamma|theta|varphi|phi|omega|Omega|lambda|sigma|pi|vec|overline|widehat)\b/;
+
+/**
+ * Repairs LaTeX commands corrupted when unescaped single backslashes (\b, \f, \t, \r, \n)
+ * were parsed as JSON control characters or collapsed into whitespace (e.g. \bigcap -> \x08igcap / igcap,
+ * \text -> \x09ext / ext, \triangle -> \x09riangle / riangle, \rArr -> \x0dArr / Arr, \frac -> \x0crac / rac).
+ */
+export function repairCorruptedLatex(raw: string): string {
+  if (!raw) return '';
+  let s = String(raw).replace(/\r\n/g, '\n');
+
+  // 1. Recover control characters created by JSON.parse() on unescaped LaTeX backslashes
+  // \u0008 (\b) and \u000c (\f) and standalone \u000d (\r) never appear legitimately before letters
+  s = s
+    .replace(/\u0008([a-zA-Z])/g, '\\b$1')
+    .replace(/\u0008/g, '')
+    .replace(/\u000c([a-zA-Z])/g, '\\f$1')
+    .replace(/\u000c/g, '')
+    .replace(/\u000d([a-zA-Z])/g, '\\r$1')
+    .replace(/\u000d/g, '');
+
+  // \u0009 (\t) followed by known TeX suffix
+  s = s.replace(
+    /\u0009(extbf|extit|extrm|ext|riangledown|riangleleft|riangleright|riangle|frac|heta|imes|ilde|an|au|op|o|g|herefore)(?=[^a-zA-Z]|$)/g,
+    '\\t$1'
+  );
+  s = s.replace(/\u0009/g, ' ');
+
+  // \n (\u000a) followed by unmistakable TeX suffix right after inline math context
+  s = s.replace(
+    /(^|[^\n])\n(eq|otin|abla|atural|exists|rightarrow|leftarrow)(?=$|[\s0-9{($\-+*/=.,;:])/g,
+    '$1\\n$2'
+  );
+
+  // 2. Recover already-saved strings where control chars were previously stripped/collapsed to spaces
+  s = s
+    .replace(/(^|[^\\a-zA-Z])(igcap|igcup|igsqcup|igwedge|igvee|igotimes|igoplus|inom)\b/g, '$1\\b$2')
+    .replace(/(^|[^\\a-zA-Z])riangle\b/g, '$1\\triangle')
+    .replace(/(^|[^\\a-zA-Z])ext\s*\{/g, '$1\\text{')
+    .replace(/(^|[^\\a-zA-Z])rac\s*\{/g, '$1\\frac{')
+    .replace(/(^|[^\\a-zA-Z])orall\b/g, '$1\\forall')
+    .replace(/(^|[^\\a-zA-Z])imes\b/g, '$1\\times')
+    .replace(/(^|[^\\a-zA-Z])heta\b/g, '$1\\theta')
+    .replace(/(^|[^\\a-zA-Z])ightarrow\b/g, '$1\\rightarrow')
+    .replace(/(^|[^\\a-zA-Z])rArr\b/g, '$1\\Rightarrow')
+    .replace(/(^|[^\\a-zA-Z])lArr\b/g, '$1\\Leftarrow')
+    .replace(/(^|[^\\a-zA-Z])hArr\b/g, '$1\\Leftrightarrow')
+    .replace(/(^|[^\\a-zA-Z])Arr(?=$|[\s,;.)\]$])/g, '$1\\Rightarrow')
+    .replace(/(^|[^\\a-zA-Z])varnothing\b/g, '$1\\varnothing');
+
+  return s;
+}
+
+/**
+ * Unwraps \text{...} / \textbf{...} / \mathrm{...} when it wraps math-mode LaTeX commands
+ * (e.g. \text{\varnothing} -> \varnothing, \text{ \subset } -> \subset), which otherwise cause
+ * KaTeX ParseError ("Can't use function ... in text mode") and red raw-TeX error output!
+ */
+function unwrapMathCommandsFromTextMacro(tex: string): string {
+  let s = tex;
+  for (let pass = 0; pass < 4; pass += 1) {
+    let changed = false;
+    let out = '';
+    let i = 0;
+    while (i < s.length) {
+      if (s[i] === '\\') {
+        const m = s.slice(i).match(/^\\(text|textbf|mathrm)\s*\{/);
+        if (m) {
+          const openIdx = i + m[0].length - 1;
+          const closeIdx = findMatchingCloseParen(s, openIdx, '{', '}');
+          if (closeIdx > openIdx) {
+            const inner = s.slice(openIdx + 1, closeIdx);
+            if (MATH_CMD_INSIDE_TEXT_RE.test(inner)) {
+              const trimmed = inner.trim();
+              out += trimmed ? ` ${trimmed} ` : ' ';
+              i = closeIdx + 1;
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+      out += s[i];
+      i += 1;
+    }
+    s = out;
+    if (!changed) break;
+  }
+  return s;
+}
 
 const TEX_FUNCS_SET = new Set([
   'sin',
@@ -379,7 +471,7 @@ export function convertSlashFractionsInTex(raw: string): string {
  * renders Vietnamese high-school math accurately with proper upright functions & stacked fractions.
  */
 export function normalizeTexExpression(rawTex: string): string {
-  let s = String(rawTex ?? '').trim();
+  let s = repairCorruptedLatex(String(rawTex ?? '')).trim();
   if (!s) return '';
 
   // Strip accidental nested/repeated outer delimiters ($...$, $$...$$, \(...\), \[...\])
@@ -404,7 +496,10 @@ export function normalizeTexExpression(rawTex: string): string {
   // Repair double-escaped LaTeX commands from JSON over-escaping (e.g. \\frac -> \frac)
   s = s.replace(DOUBLE_BACKSLASH_CMD_RE, '\\$1');
 
-  // Map Vietnamese textbook LaTeX macros unsupported by default KaTeX
+  // Unwrap math commands placed inside \text{...} (e.g. \text{\varnothing}, \text{ \subset })
+  s = unwrapMathCommandsFromTextMacro(s);
+
+  // Map Vietnamese textbook & shorthand LaTeX macros unsupported by default KaTeX
   s = s
     .replace(/\\cotg\b/g, '\\cot')
     .replace(/\\tg\b/g, '\\tan')
@@ -412,6 +507,12 @@ export function normalizeTexExpression(rawTex: string): string {
     .replace(/\\arccotg\b/g, '\\operatorname{arccot}')
     .replace(/\\arccot\b/g, '\\operatorname{arccot}')
     .replace(/\\cosec\b/g, '\\csc')
+    .replace(/\\(?:lrArr|hArr)\b/g, '\\Leftrightarrow')
+    .replace(/\\rArr\b/g, '\\Rightarrow')
+    .replace(/\\lArr\b/g, '\\Leftarrow')
+    .replace(/\\rarr\b/g, '\\rightarrow')
+    .replace(/\\larr\b/g, '\\leftarrow')
+    .replace(/(?<![\\a-zA-Z])Arr(?![a-zA-Z])/g, '\\Rightarrow')
     .replace(/\\R(?![a-zA-Z])/g, '\\mathbb{R}')
     .replace(/\\N(?![a-zA-Z])/g, '\\mathbb{N}')
     .replace(/\\Z(?![a-zA-Z])/g, '\\mathbb{Z}')
@@ -579,10 +680,15 @@ function classifyPlainToken(rawTok: string): TokenKind {
   if (/\.(?:png|jpg|jpeg|webp|pdf|docx|pptx|html|ts|tsx|js|json)\b/i.test(rawTok)) return 'prose';
   // Spaced lone slash ("Slide 23 / 30", "PPTX / Word") is always a prose separator
   if (rawTok === '/') return 'prose';
+  // Multiple-choice labels (A., B., C., D.) or numbered list items (1., 2.)
+  if (/^(?:[A-D]|\d+)\.$/.test(rawTok)) return 'prose';
   // Any Vietnamese / Latin-extended diacritic letter (excluding × \u00D7 and ÷ \u00F7) is prose
   if (VIET_DIACRITIC_RE.test(rawTok)) return 'prose';
   // Label colons like "(P):" or "là:" mark a prose boundary unless directly carrying '=' or '^'
   if (rawTok.endsWith(':') && !/[\^_=]/.test(rawTok)) return 'prose';
+  // Token containing a known bare LaTeX command (e.g. \bigcap, \varnothing, \triangle, \subset, \frac)
+  BARE_LATEX_INDICATOR_RE.lastIndex = 0;
+  if (BARE_LATEX_INDICATOR_RE.test(rawTok)) return 'op';
   // Avoid snake_case code/theme identifiers like `royal_modern`
   const strippedTrail = rawTok.replace(/^[([]+|[.,;:!?)\]]+$/g, '');
   if (
@@ -614,6 +720,9 @@ function shouldWrapMathCandidate(coreMath: string, beforeCtx: string, afterCtx: 
     return false;
   }
 
+  BARE_LATEX_INDICATOR_RE.lastIndex = 0;
+  const hasBareLatex = BARE_LATEX_INDICATOR_RE.test(coreMath);
+
   const hasPowerOrSub =
     /[a-zA-Z0-9)\]}]\s*\^\s*(?:\([^()]+\)|\{[^{}]+\}|-?[a-zA-Z0-9]+)/.test(coreMath) ||
     /(?:^|[^a-zA-Z0-9])[a-zA-Z]\s*_\s*(?:\([^()]+\)|\{[^{}]+\}|max|min|[0-9]+|[a-zA-Z])(?![a-zA-Z0-9_])/.test(
@@ -642,7 +751,7 @@ function shouldWrapMathCandidate(coreMath: string, beforeCtx: string, afterCtx: 
     !/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/.test(coreMath) &&
     !/\s\/\s/.test(coreMath);
 
-  return hasPowerOrSub || hasMathUnicode || hasEquation || hasCleanSlashFrac;
+  return hasBareLatex || hasPowerOrSub || hasMathUnicode || hasEquation || hasCleanSlashFrac;
 }
 
 /**
@@ -652,7 +761,7 @@ function shouldWrapMathCandidate(coreMath: string, beforeCtx: string, afterCtx: 
  */
 function wrapUnfencedPlainMath(segment: string): string {
   if (!segment) return segment;
-  if (!/[\^_=<>√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ°/]/.test(segment)) return segment;
+  if (!/[\\\^_=<>√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ°/]/.test(segment)) return segment;
   if (/https?:\/\/|www\./i.test(segment)) return segment;
 
   // Split preserving whitespace exactly: even indices = non-space tokens, odd indices = whitespace
@@ -747,9 +856,8 @@ function wrapUnfencedPlainMath(segment: string): string {
 export function normalizeMathText(raw: string): string {
   if (!raw) return '';
 
-  // 1. Normalize line endings & convert \[...\], \(...\) delimiters
-  let text = raw
-    .replace(/\r\n/g, '\n')
+  // 1. Repair corrupted JSON escapes, unwrap \text{\cmd}, normalize line endings & convert \[...\], \(...\) delimiters
+  let text = unwrapMathCommandsFromTextMacro(repairCorruptedLatex(raw))
     .replace(/\\\[([\s\S]*?)\\\]/g, (_m, inner: string) => `$$${inner.trim()}$$`)
     .replace(/\\\(([\s\S]*?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
 
@@ -789,14 +897,14 @@ export function normalizeMathText(raw: string): string {
       ) {
         return part;
       }
-      const afterBareLatex = wrapBareLatexInPlainSegment(part);
-      // Re-split in case wrapBareLatexInPlainSegment added $...$ spans
-      const subParts = afterBareLatex.split(/(\$[^$\n]+?\$)/g);
+      const afterUnfenced = wrapUnfencedPlainMath(part);
+      // Fallback pass in case any bare LaTeX remained glued directly to Vietnamese prose
+      const subParts = afterUnfenced.split(/(\$[^$\n]+?\$)/g);
       return subParts
         .map((sub) =>
           sub.startsWith('$') && sub.endsWith('$') && sub.length > 2
             ? sub
-            : wrapUnfencedPlainMath(sub)
+            : wrapBareLatexInPlainSegment(sub)
         )
         .join('');
     })
@@ -892,4 +1000,70 @@ export function splitBulletMathSafe(
     }
   }
   return null;
+}
+
+/**
+ * Converts a math-containing string into clean readable Unicode plain text
+ * for native <select><option>, title attributes, or browser headings where JSX/KaTeX cannot mount.
+ */
+export function formatMathPlainLabel(raw: string, maxLen?: number): string {
+  let s = normalizeRichMathString(String(raw ?? ''))
+    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
+    .replace(/\$([^$\n]+?)\$/g, '$1');
+
+  s = s
+    .replace(/\\(?:d|t)?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$1/$2')
+    .replace(/\\sqrt\s*\{([^{}]+)\}/g, '√($1)')
+    .replace(/\\(?:text|textbf|mathrm|operatorname|vec|overline|widehat)\s*\{([^{}]+)\}/g, '$1')
+    .replace(/\\mathbb\{R\}/g, 'ℝ')
+    .replace(/\\mathbb\{N\}/g, 'ℕ')
+    .replace(/\\mathbb\{Z\}/g, 'ℤ')
+    .replace(/\\mathbb\{Q\}/g, 'ℚ')
+    .replace(/\\(?:varnothing|emptyset)\b/g, '∅')
+    .replace(/\\(?:bigcap|cap)\b/g, '∩')
+    .replace(/\\(?:bigcup|cup)\b/g, '∪')
+    .replace(/\\subseteq\b/g, '⊆')
+    .replace(/\\subset\b/g, '⊂')
+    .replace(/\\notin\b/g, '∉')
+    .replace(/\\in\b/g, '∈')
+    .replace(/\\(?:Rightarrow|rArr)\b/g, '⇒')
+    .replace(/\\(?:Leftrightarrow|hArr)\b/g, '⇔')
+    .replace(/\\(?:rightarrow|rarr|to)\b/g, '→')
+    .replace(/\\triangle\b/g, '△')
+    .replace(/\\angle\b/g, '∠')
+    .replace(/\\perp\b/g, '⊥')
+    .replace(/\\parallel\b/g, '∥')
+    .replace(/\\(?:neq|ne)\b/g, '≠')
+    .replace(/\\(?:leq|le)\b/g, '≤')
+    .replace(/\\(?:geq|ge)\b/g, '≥')
+    .replace(/\\pm\b/g, '±')
+    .replace(/\\times\b/g, '×')
+    .replace(/\\cdot\b/g, '·')
+    .replace(/\\infty\b/g, '∞')
+    .replace(/\\forall\b/g, '∀')
+    .replace(/\\exists\b/g, '∃')
+    .replace(/\\Delta\b/g, 'Δ')
+    .replace(/\\delta\b/g, 'δ')
+    .replace(/\\alpha\b/g, 'α')
+    .replace(/\\beta\b/g, 'β')
+    .replace(/\\gamma\b/g, 'γ')
+    .replace(/\\theta\b/g, 'θ')
+    .replace(/\\(?:varphi|phi)\b/g, 'φ')
+    .replace(/\\omega\b/g, 'ω')
+    .replace(/\\Omega\b/g, 'Ω')
+    .replace(/\\pi\b/g, 'π')
+    .replace(/\\(sin|cos|tan|cot|ln|log|lim|max|min)\b/g, '$1')
+    .replace(/\\(?:left|right)\b/g, '')
+    .replace(/\^\{2\}/g, '²')
+    .replace(/\^\{3\}/g, '³')
+    .replace(/\^2(?![0-9])/g, '²')
+    .replace(/\^3(?![0-9])/g, '³')
+    .replace(/[{}]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (maxLen && s.length > maxLen) {
+    return `${s.slice(0, maxLen).trimEnd()}…`;
+  }
+  return s;
 }

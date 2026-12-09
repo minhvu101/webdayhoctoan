@@ -1,6 +1,6 @@
 import React, { memo, useMemo } from 'react';
 import katex from 'katex';
-import { normalizeMathText, normalizeTexExpression } from '../lib/mathFormat.ts';
+import { formatMathPlainLabel, normalizeMathText, normalizeTexExpression } from '../lib/mathFormat.ts';
 
 interface MathTextProps {
   text: string;
@@ -10,6 +10,15 @@ interface MathTextProps {
 const MAX_KATEX_CACHE = 1000;
 const katexHtmlCache = new Map<string, string>();
 
+function escapeHtmlSafe(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderKatexCached(rawExpr: string, displayMode: boolean): string {
   const expr = normalizeTexExpression(rawExpr);
   if (!expr) return '';
@@ -17,13 +26,19 @@ function renderKatexCached(rawExpr: string, displayMode: boolean): string {
   const hit = katexHtmlCache.get(key);
   if (hit !== undefined) return hit;
 
-  const html = katex.renderToString(expr, {
+  let html = katex.renderToString(expr, {
     displayMode,
     throwOnError: false,
     trust: false,
     strict: false,
     maxExpand: 500,
   });
+
+  if (html.includes('katex-error')) {
+    const readable = formatMathPlainLabel(expr);
+    html = `<span class="font-serif italic tracking-normal">${escapeHtmlSafe(readable)}</span>`;
+  }
+
   if (katexHtmlCache.size >= MAX_KATEX_CACHE) {
     const oldestKey = katexHtmlCache.keys().next().value;
     if (oldestKey !== undefined) {

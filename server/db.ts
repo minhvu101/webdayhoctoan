@@ -32,6 +32,7 @@ export interface DatabaseSchema {
   homeroomStudents: HomeroomStudent[];
   gradebookClasses?: SubjectGradebookClass[];
   gradebookStudents?: SubjectGradebookStudent[];
+  gradebookSeededTeachers?: string[];
   aiPersona?: AIPersonaConfig;
 }
 
@@ -481,6 +482,7 @@ export function getDb(): DatabaseSchema {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     cachedDb = JSON.parse(raw) as DatabaseSchema;
     if (!Array.isArray(cachedDb.gradebookClasses)) cachedDb.gradebookClasses = [];
+    if (!Array.isArray(cachedDb.gradebookSeededTeachers)) cachedDb.gradebookSeededTeachers = [];
     if (!Array.isArray(cachedDb.gradebookStudents)) {
       cachedDb.gradebookStudents = [];
     } else {
@@ -493,6 +495,7 @@ export function getDb(): DatabaseSchema {
     cachedDb = createInitialSeed();
     cachedDb.gradebookClasses = [];
     cachedDb.gradebookStudents = [];
+    cachedDb.gradebookSeededTeachers = [];
     saveDb(cachedDb);
     return cachedDb;
   }

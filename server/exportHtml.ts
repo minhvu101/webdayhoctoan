@@ -1608,8 +1608,73 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     return s;
   }
 
+  const MATH_IN_TEXT_RE = /\\\\(?:varnothing|emptyset|subset|subseteq|supset|in|notin|cap|cup|bigcap|bigcup|bigsqcup|bigwedge|bigvee|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|to|mapsto|triangle|angle|perp|parallel|neq|ne|leq|le|geq|ge|approx|equiv|forall|exists|infty|mathbb|frac|dfrac|tfrac|sqrt|cdot|times|div|pm|mp|Delta|delta|alpha|beta|gamma|theta|varphi|phi|omega|Omega|lambda|sigma|pi|vec|overline|widehat)\\b/;
+
+  function repairCorruptedLatex(raw) {
+    if (!raw) return '';
+    let s = String(raw).replace(/\\r\\n/g, '\\n');
+    s = s
+      .replace(/\\u0008([a-zA-Z])/g, '\\\\b$1')
+      .replace(/\\u0008/g, '')
+      .replace(/\\u000c([a-zA-Z])/g, '\\\\f$1')
+      .replace(/\\u000c/g, '')
+      .replace(/\\u000d([a-zA-Z])/g, '\\\\r$1')
+      .replace(/\\u000d/g, '')
+      .replace(/\\u0009(extbf|extit|extrm|ext|riangledown|riangleleft|riangleright|riangle|frac|heta|imes|ilde|an|au|op|o|g|herefore)(?=[^a-zA-Z]|$)/g, '\\\\t$1')
+      .replace(/\\u0009/g, ' ')
+      .replace(/(^|[^\\n])\\n(eq|otin|abla|atural|exists|rightarrow|leftarrow)(?=$|[\\s0-9{($\\-+*/=.,;:])/g, '$1\\\\n$2');
+    s = s
+      .replace(/(^|[^\\\\a-zA-Z])(igcap|igcup|igsqcup|igwedge|igvee|igotimes|igoplus|inom)\\b/g, '$1\\\\b$2')
+      .replace(/(^|[^\\\\a-zA-Z])riangle\\b/g, '$1\\\\triangle')
+      .replace(/(^|[^\\\\a-zA-Z])ext\\s*\\{/g, '$1\\\\text{')
+      .replace(/(^|[^\\\\a-zA-Z])rac\\s*\\{/g, '$1\\\\frac{')
+      .replace(/(^|[^\\\\a-zA-Z])orall\\b/g, '$1\\\\forall')
+      .replace(/(^|[^\\\\a-zA-Z])imes\\b/g, '$1\\\\times')
+      .replace(/(^|[^\\\\a-zA-Z])heta\\b/g, '$1\\\\theta')
+      .replace(/(^|[^\\\\a-zA-Z])ightarrow\\b/g, '$1\\\\rightarrow')
+      .replace(/(^|[^\\\\a-zA-Z])rArr\\b/g, '$1\\\\Rightarrow')
+      .replace(/(^|[^\\\\a-zA-Z])lArr\\b/g, '$1\\\\Leftarrow')
+      .replace(/(^|[^\\\\a-zA-Z])hArr\\b/g, '$1\\\\Leftrightarrow')
+      .replace(/(^|[^\\\\a-zA-Z])Arr(?=$|[\\s,;.)\\]$])/g, '$1\\\\Rightarrow')
+      .replace(/(^|[^\\\\a-zA-Z])varnothing\\b/g, '$1\\\\varnothing');
+    return s;
+  }
+
+  function unwrapMathInTextMacro(tex) {
+    let s = tex;
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      let out = '';
+      let i = 0;
+      while (i < s.length) {
+        if (s[i] === '\\\\') {
+          const m = s.slice(i).match(/^\\\\(text|textbf|mathrm)\\s*\\{/);
+          if (m) {
+            const openIdx = i + m[0].length - 1;
+            const closeIdx = findClose(s, openIdx, '{', '}');
+            if (closeIdx > openIdx) {
+              const inner = s.slice(openIdx + 1, closeIdx);
+              if (MATH_IN_TEXT_RE.test(inner)) {
+                const tr = inner.trim();
+                out += tr ? ' ' + tr + ' ' : ' ';
+                i = closeIdx + 1;
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+        out += s[i];
+        i++;
+      }
+      s = out;
+      if (!changed) break;
+    }
+    return s;
+  }
+
   function normalizeTexExpr(rawTex) {
-    let s = String(rawTex == null ? '' : rawTex).trim();
+    let s = repairCorruptedLatex(String(rawTex == null ? '' : rawTex)).trim();
     if (!s) return '';
     for (let i = 0; i < 3; i++) {
       if (s.startsWith('$$') && s.endsWith('$$') && s.length > 4) s = s.slice(2, -2).trim();
@@ -1620,7 +1685,8 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     }
     s = s.replace(/^\\$+|\\$+$/g, '').trim();
     if (!s) return '';
-    s = s.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|pm|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|in|notin|subset|subseteq|cup|cap|emptyset|forall|exists|Rightarrow|Leftrightarrow|rightarrow|to|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|ln|log|lim|int|sum|vec|overline|widehat|mathbb|text|operatorname|left|right|max|min)\\b/g, '\\\\$1');
+    s = s.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|pm|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|in|notin|subset|subseteq|cup|cap|bigcap|bigcup|emptyset|varnothing|forall|exists|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|rArr|lArr|hArr|to|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|ln|log|lim|int|sum|vec|overline|widehat|mathbb|text|operatorname|left|right|max|min)\\b/g, '\\\\$1');
+    s = unwrapMathInTextMacro(s);
     s = s
       .replace(/\\\\cotg\\b/g, '\\\\cot')
       .replace(/\\\\tg\\b/g, '\\\\tan')
@@ -1628,6 +1694,12 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       .replace(/\\\\arccotg\\b/g, '\\\\operatorname{arccot}')
       .replace(/\\\\arccot\\b/g, '\\\\operatorname{arccot}')
       .replace(/\\\\cosec\\b/g, '\\\\csc')
+      .replace(/\\\\(?:lrArr|hArr)\\b/g, '\\\\Leftrightarrow')
+      .replace(/\\\\rArr\\b/g, '\\\\Rightarrow')
+      .replace(/\\\\lArr\\b/g, '\\\\Leftarrow')
+      .replace(/\\\\rarr\\b/g, '\\\\rightarrow')
+      .replace(/\\\\larr\\b/g, '\\\\leftarrow')
+      .replace(/(?<![\\\\a-zA-Z])Arr(?![a-zA-Z])/g, '\\\\Rightarrow')
       .replace(/\\\\R(?![a-zA-Z])/g, '\\\\mathbb{R}')
       .replace(/\\\\N(?![a-zA-Z])/g, '\\\\mathbb{N}')
       .replace(/\\\\Z(?![a-zA-Z])/g, '\\\\mathbb{Z}')
@@ -1696,8 +1768,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
   }
 
   function normalizeMathText(raw) {
-    let text = String(raw == null ? '' : raw)
-      .replace(/\\r\\n/g, '\\n')
+    let text = unwrapMathInTextMacro(repairCorruptedLatex(String(raw == null ? '' : raw)))
       .replace(/\\\\\\[([\\s\\S]*?)\\\\\\]/g, (_, inner) => '$$' + inner.trim() + '$$')
       .replace(/\\\\\\(([\\s\\S]*?)\\\\\\)/g, (_, inner) => '$' + inner.trim() + '$');
     text = text.split('\\n').map((line) => {
@@ -1725,8 +1796,8 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
 
   function wrapBareLatex(seg) {
     if (!seg || !seg.includes('\\\\')) return seg;
-    const t = seg.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|forall|exists|pm|cdot|times|Rightarrow|Leftrightarrow|to)\\b/g, '\\\\$1');
-    if (!/\\\\(?:frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|forall|exists|pm|cdot|times|Rightarrow|Leftrightarrow|to|vec|overline|widehat)(?:\\s*\\{|\\b)/.test(t)) {
+    const t = seg.replace(/\\\\\\\\(frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|notin|subset|subseteq|cap|cup|bigcap|bigcup|emptyset|varnothing|forall|exists|pm|cdot|times|Rightarrow|Leftrightarrow|rightarrow|rArr|lArr|hArr|to|triangle)\\b/g, '\\\\$1');
+    if (!/\\\\(?:frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|notin|subset|subseteq|cap|cup|bigcap|bigcup|emptyset|varnothing|forall|exists|pm|cdot|times|Rightarrow|Leftrightarrow|rightarrow|rArr|lArr|hArr|to|triangle|vec|overline|widehat)(?:\\s*\\{|\\b)/.test(t)) {
       return seg;
     }
     return t.replace(/(?:[a-zA-Z0-9_()\\[\\]{}^/+=<>.,|'-]*\\\\[a-zA-Z]+(?:\\{[^{}]*\\})*(?:[a-zA-Z0-9_()\\[\\]{}^/+=<>.,|'\\s-]*\\\\[a-zA-Z]+(?:\\{[^{}]*\\})*)*[a-zA-Z0-9_()\\[\\]{}^/+=<>|'-]*)/g, (m) => {
@@ -1760,8 +1831,10 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     if (/https?:\\/\\/|www\\./i.test(rawTok)) return 'prose';
     if (/\\.(?:png|jpg|jpeg|webp|pdf|docx|pptx|html|ts|tsx|js|json)\\b/i.test(rawTok)) return 'prose';
     if (rawTok === '/') return 'prose';
+    if (/^(?:[A-D]|\\d+)\\.$/.test(rawTok)) return 'prose';
     if (VIET_DIACRITIC_RE.test(rawTok)) return 'prose';
     if (rawTok.endsWith(':') && !/[\\^_=]/.test(rawTok)) return 'prose';
+    if (/\\\\(?:frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|notin|subset|subseteq|cap|cup|bigcap|bigcup|emptyset|varnothing|forall|exists|pm|cdot|times|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|rArr|lArr|hArr|to|triangle|angle|perp|parallel|vec|overline|widehat)(?:\\s*\\{|\\b)/.test(rawTok)) return 'op';
     const clean = rawTok.replace(/^[([]+|[.,;:!?)\\]]+$/g, '');
     if (/^[a-z]+_[a-z]+(?:_[a-z]+)*$/i.test(clean) && !/^[a-zA-Z]_(?:max|min|[a-zA-Z0-9])$/.test(clean)) return 'prose';
     if (PROSE_WORDS_RE.test(clean) && !/[\\^_=*/<>√≠≤≥±×·÷∞πΔ∀∃⇒⇔ℝℕℤℚ]/.test(rawTok)) return 'prose';
@@ -1773,6 +1846,7 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
   function shouldWrapCand(core, beforeCtx, afterCtx) {
     if (!core) return false;
     if (/^[a-z]+_[a-z]+(?:_[a-z]+)*$/i.test(core) && !/^[a-zA-Z]_(?:max|min|[a-zA-Z0-9])$/.test(core)) return false;
+    const hasBareLatex = /\\\\(?:frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|pi|infty|sin|cos|tan|cot|tg|cotg|mathbb|in|notin|subset|subseteq|cap|cup|bigcap|bigcup|emptyset|varnothing|forall|exists|pm|cdot|times|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|rArr|lArr|hArr|to|triangle|angle|perp|parallel|vec|overline|widehat)(?:\\s*\\{|\\b)/.test(core);
     const hasPowSub = /[a-zA-Z0-9)\\]}]\\s*\\^\\s*(?:\\([^()]+\\)|\\{[^{}]+\\}|-?[a-zA-Z0-9]+)/.test(core) ||
       /(?:^|[^a-zA-Z0-9])[a-zA-Z]\\s*_\\s*(?:\\([^()]+\\)|\\{[^{}]+\\}|max|min|[0-9]+|[a-zA-Z])(?![a-zA-Z0-9_])/.test(core);
     const hasUni = /[√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ]/.test(core);
@@ -1784,11 +1858,11 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       !/[A-Z]{2,}\\/[A-Z]{2,}/.test(core) && !/[a-zA-Z]{3,}\\/[a-zA-Z]{3,}/.test(core) &&
       !/[A-Za-z]\\/[A-Za-z]\\/[A-Za-z]/.test(core) && !/^\\d+\\s*\\/\\s*\\d+$/.test(core) &&
       !/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}\\b/.test(core) && !/\\s\\/\\s/.test(core);
-    return hasPowSub || hasUni || hasEq || hasFrac;
+    return hasBareLatex || hasPowSub || hasUni || hasEq || hasFrac;
   }
 
   function wrapUnfencedMath(seg) {
-    if (!seg || !/[\\^_=<>√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ°/]/.test(seg) || /https?:\\/\\/|www\\./i.test(seg)) return seg;
+    if (!seg || !/[\\\\^_=<>√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ°/]/.test(seg) || /https?:\\/\\/|www\\./i.test(seg)) return seg;
     const parts = seg.split(/(\\s+)/);
     const kinds = parts.map((p, idx) => idx % 2 === 1 ? 'prose' : classifyPlainTok(p));
     const out = [];
@@ -1826,9 +1900,9 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       [/\\\\delta(?![a-zA-Z])/g, 'δ'], [/\\\\Delta(?![a-zA-Z])/g, 'Δ'], [/\\\\theta(?![a-zA-Z])/g, 'θ'], [/\\\\(?:varphi|phi)(?![a-zA-Z])/g, 'φ'], [/\\\\omega(?![a-zA-Z])/g, 'ω'],
       [/\\\\Omega(?![a-zA-Z])/g, 'Ω'], [/\\\\lambda(?![a-zA-Z])/g, 'λ'], [/\\\\sigma(?![a-zA-Z])/g, 'σ'], [/\\\\(?:leq|le)(?![a-zA-Z])/g, '≤'], [/\\\\(?:geq|ge)(?![a-zA-Z])/g, '≥'],
       [/\\\\(?:neq|ne)(?![a-zA-Z])/g, '≠'], [/\\\\approx(?![a-zA-Z])/g, '≈'], [/\\\\equiv(?![a-zA-Z])/g, '≡'], [/\\\\pm(?![a-zA-Z])/g, '±'], [/\\\\times(?![a-zA-Z])/g, '×'], [/\\\\cdot(?![a-zA-Z])/g, '·'], [/\\\\div(?![a-zA-Z])/g, '÷'],
-      [/\\\\notin(?![a-zA-Z])/g, '∉'], [/\\\\int(?![a-zA-Z])/g, '∫'], [/\\\\in(?![a-zA-Z])/g, '∈'], [/\\\\subseteq(?![a-zA-Z])/g, '⊆'], [/\\\\subset(?![a-zA-Z])/g, '⊂'], [/\\\\cup(?![a-zA-Z])/g, '∪'], [/\\\\cap(?![a-zA-Z])/g, '∩'], [/\\\\emptyset(?![a-zA-Z])/g, '∅'],
-      [/\\\\forall(?![a-zA-Z])/g, '∀'], [/\\\\exists(?![a-zA-Z])/g, '∃'], [/\\\\Rightarrow(?![a-zA-Z])/g, '⇒'], [/\\\\Leftrightarrow(?![a-zA-Z])/g, '⇔'],
-      [/\\\\(?:rightarrow|to)(?![a-zA-Z])/g, '→'], [/\\\\perp(?![a-zA-Z])/g, '⊥'], [/\\\\parallel(?![a-zA-Z])/g, '∥'], [/\\\\angle(?![a-zA-Z])/g, '∠'], [/\\\\triangle(?![a-zA-Z])/g, '△'],
+      [/\\\\notin(?![a-zA-Z])/g, '∉'], [/\\\\int(?![a-zA-Z])/g, '∫'], [/\\\\in(?![a-zA-Z])/g, '∈'], [/\\\\subseteq(?![a-zA-Z])/g, '⊆'], [/\\\\subset(?![a-zA-Z])/g, '⊂'], [/\\\\(?:bigcup|cup)(?![a-zA-Z])/g, '∪'], [/\\\\(?:bigcap|cap)(?![a-zA-Z])/g, '∩'], [/\\\\(?:varnothing|emptyset)(?![a-zA-Z])/g, '∅'],
+      [/\\\\forall(?![a-zA-Z])/g, '∀'], [/\\\\exists(?![a-zA-Z])/g, '∃'], [/\\\\(?:Rightarrow|rArr)(?![a-zA-Z])/g, '⇒'], [/\\\\(?:Leftrightarrow|hArr)(?![a-zA-Z])/g, '⇔'],
+      [/\\\\(?:rightarrow|rarr|to)(?![a-zA-Z])/g, '→'], [/\\\\perp(?![a-zA-Z])/g, '⊥'], [/\\\\parallel(?![a-zA-Z])/g, '∥'], [/\\\\angle(?![a-zA-Z])/g, '∠'], [/\\\\triangle(?![a-zA-Z])/g, '△'],
       [/\\\\circ(?![a-zA-Z])/g, '°'], [/\\\\max(?![a-zA-Z])/g, '<span style="font-style:normal;">max</span>'], [/\\\\min(?![a-zA-Z])/g, '<span style="font-style:normal;">min</span>'],
       [/\\\\sum(?![a-zA-Z])/g, '∑'], [/\\\\lim(?![a-zA-Z])/g, '<span style="font-style:normal;">lim</span>'],
       [/\\\\sin(?![a-zA-Z])/g, '<span style="font-style:normal;">sin</span>'], [/\\\\cos(?![a-zA-Z])/g, '<span style="font-style:normal;">cos</span>'],
@@ -1854,13 +1928,14 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
     if (!clean) return '';
     if (window.katex && typeof window.katex.renderToString === 'function') {
       try {
-        return window.katex.renderToString(clean, {
+        const html = window.katex.renderToString(clean, {
           displayMode: Boolean(displayMode),
           throwOnError: false,
           strict: false,
           trust: false,
           maxExpand: 500,
         });
+        if (!html.includes('katex-error')) return html;
       } catch (_) {}
     }
     return offlineMathHtml(clean);
@@ -1872,8 +1947,8 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       if ((seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) || (seg.startsWith('$') && seg.endsWith('$') && seg.length > 2)) {
         return seg;
       }
-      const afterBare = wrapBareLatex(seg);
-      return afterBare.split(/(\\$[^$\\n]+?\\$)/g).map((sub) => (sub.startsWith('$') && sub.endsWith('$') && sub.length > 2) ? sub : wrapUnfencedMath(sub)).join('');
+      const afterUnfenced = wrapUnfencedMath(seg);
+      return afterUnfenced.split(/(\\$[^$\\n]+?\\$)/g).map((sub) => (sub.startsWith('$') && sub.endsWith('$') && sub.length > 2) ? sub : wrapBareLatex(sub)).join('');
     }).join('');
     const re = /(\\$\\$[\\s\\S]+?\\$\\$|\\$[^$\\n]+?\\$)/g;
     let out = '';

@@ -1,6 +1,10 @@
 import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from '@google/genai';
 import { buildMasterSystemInstruction } from './aiPersona.ts';
-import { normalizeRichMathString, normalizeTexExpression } from '../src/lib/mathFormat.ts';
+import {
+  normalizeRichMathString,
+  normalizeTexExpression,
+  repairCorruptedLatex,
+} from '../src/lib/mathFormat.ts';
 import type {
   DifficultyLevel,
   GradeLevel,
@@ -192,21 +196,32 @@ export function repairMalformedJson(raw: string): string {
         out += '\\\\';
         continue;
       }
+      const restAfterSlash = raw.slice(i + 2);
+      const isControlLatexCollision =
+        ((next === 'b' || next === 'f') && /^[a-zA-Z]/.test(restAfterSlash)) ||
+        (next === 'r' && /^(?:Arr|arr|ightarrow|ight|ho|ceil|floor|angle)\b/.test(restAfterSlash)) ||
+        (next === 't' &&
+          /^(?:extbf|extit|extrm|ext|riangledown|riangleleft|riangleright|riangle|frac|heta|imes|ilde|an|au|op|o|g|herefore)(?=[^a-zA-Z]|$)/.test(
+            restAfterSlash
+          )) ||
+        (next === 'n' && /^(?:eq|otin|abla|atural|exists|rightarrow|leftarrow)(?=[^a-zA-Z]|$)/.test(restAfterSlash));
+
       const isValidEscape =
-        next === '"' ||
-        next === '\\' ||
-        next === '/' ||
-        next === 'b' ||
-        next === 'f' ||
-        next === 'n' ||
-        next === 'r' ||
-        next === 't' ||
-        (next === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6)));
+        !isControlLatexCollision &&
+        (next === '"' ||
+          next === '\\' ||
+          next === '/' ||
+          next === 'b' ||
+          next === 'f' ||
+          next === 'n' ||
+          next === 'r' ||
+          next === 't' ||
+          (next === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))));
       if (isValidEscape) {
         out += ch + next;
         i += 1;
       } else {
-        // Escape stray LaTeX backslash like \vec, \alpha, \Delta, \sin, \cos
+        // Escape stray LaTeX backslash like \vec, \alpha, \Delta, \bigcap, \text, \triangle, \frac
         out += '\\\\' + next;
         i += 1;
       }
@@ -219,14 +234,32 @@ export function repairMalformedJson(raw: string): string {
   return out.replace(/,\s*([}\]])/g, '$1');
 }
 
+function sanitizeParsedJsonStrings<T>(val: T): T {
+  if (typeof val === 'string') {
+    return repairCorruptedLatex(val) as unknown as T;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeParsedJsonStrings(item)) as unknown as T;
+  }
+  if (val && typeof val === 'object') {
+    const record = val as Record<string, unknown>;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) {
+      next[k] = sanitizeParsedJsonStrings(v);
+    }
+    return next as T;
+  }
+  return val;
+}
+
 export function parseJsonResponse<T>(rawText: string | undefined, fallback: T): T {
   const cleaned = cleanRawJsonText(rawText);
   if (!cleaned) return fallback;
   try {
-    return JSON.parse(cleaned) as T;
+    return sanitizeParsedJsonStrings(JSON.parse(cleaned) as T);
   } catch (firstErr) {
     try {
-      return JSON.parse(repairMalformedJson(cleaned)) as T;
+      return sanitizeParsedJsonStrings(JSON.parse(repairMalformedJson(cleaned)) as T);
     } catch {
       throw firstErr;
     }
@@ -303,7 +336,7 @@ export function salvageJsonArray<T>(rawText: string | undefined, maxFieldLen = 1
         if (depth === 0 && objStart !== -1) {
           const slice = cleaned.slice(objStart, i + 1);
           try {
-            const parsed = JSON.parse(slice) as T;
+            const parsed = sanitizeParsedJsonStrings(JSON.parse(slice) as T);
             if (!hasRunawayString(parsed, maxFieldLen)) {
               results.push(parsed);
             }
@@ -1555,6 +1588,7 @@ const SLIDE_JSON_CONCISENESS_RULES = `QUY TẮC THIẾT KẾ SLIDE SINH ĐỘNG,
   + Mọi phương trình, biến số, số mũ, chỉ số dưới, căn thức, phân số trong title, bulletPoints, highlightCards, callout và interactiveQuestion PHẢI đặt trong cặp dấu $...$ (VD: "$y = ax^2 + bx + 2$", "$x_1, x_2$", "$h_{\\max}$"). KHÔNG ĐƯỢC để trần 'ax^2', 'x^3', 'h_max', '-b/2a' ngoài dấu '$...$'!
   + MỌI PHÂN SỐ PHẢI VIẾT DẠNG PHÂN SỐ XẾP TẦNG LaTeX '\\dfrac{tử}{mẫu}' (VD: '$-\\dfrac{b}{2a}$', '$-\\dfrac{\\Delta}{4a}$', '$\\dfrac{1}{2}$', '$\\dfrac{x+1}{x-1}$'). TUYỆT ĐỐI CẤM viết gạch chéo 'a/b', '-b/2a', '-Δ/4a', '1/2' trong công thức Toán!
   + Riêng trường "mathFormula" ghi LaTeX thuần (KHÔNG kèm dấu '$'), BẮT BUỘC dùng '\\dfrac{tử}{mẫu}' cho mọi phân số, dùng '\\left(...\\right)' bao quanh phân số lớn (VD: 'h_{\\max} = h\\left(-\\dfrac{b}{2a}\\right) = -\\dfrac{\\Delta}{4a} = 20'), dùng '{...}' cho số mũ/chỉ số có từ 2 ký tự trở lên ('x^{10}', '2^{x+1}', 'h_{\\max}').
+  + TUYỆT ĐỐI KHÔNG đặt ký hiệu toán (\\varnothing, \\emptyset, \\subset, \\in, \\cap, \\triangle, \\Rightarrow) bên trong \\text{...}; luôn viết trực tiếp \\emptyset, \\subset, \\cap, \\triangle, \\Rightarrow (không dùng \\rArr) và nhớ escape dấu gạch chéo kép (\\\\) trong chuỗi JSON.
 - Giới hạn an toàn: title ≤ 14 từ; mathFormula ≤ 160 ký tự (không kèm dấu $); speakerNotes ≤ 40 từ; explanation ≤ 45 từ.`;
 
 function sampleReferenceText(text: string, maxChars: number): string {
