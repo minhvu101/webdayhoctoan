@@ -242,43 +242,57 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
             }
 
             setUploadStatus(`Đang tải tài liệu "${f.fileName}" lên AI (0%)...`);
-            const uploaded = await uploadFileInChunksToGemini(
-              blobToUpload,
-              f.fileName,
-              uploadMime,
-              (pct, phase) => {
-                setUploadStatus(
-                  phase === 'processing' || pct >= 99
-                    ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
-                    : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`
-                );
-              },
-              topic
-            );
-            const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
-            preparedFiles[i] = {
-              ...f,
-              fileUri: uploaded.fileUri,
-              mimeType: uploaded.mimeType,
-              contentBase64: undefined,
-              ...(finalText ? { rawText: finalText } : {}),
-              cachedTopic: topicKey,
-            };
-            // Cache fileUri on component state so subsequent runs skip re-uploading
-            const cachedId = f.id;
-            setAttachedFiles((prev) =>
-              prev.map((item) =>
-                item.id === cachedId
-                  ? {
-                      ...item,
-                      fileUri: uploaded.fileUri,
-                      mimeType: uploaded.mimeType,
-                      ...(finalText ? { rawText: finalText } : {}),
-                      cachedTopic: topicKey,
-                    }
-                  : item
-              )
-            );
+            try {
+              const uploaded = await uploadFileInChunksToGemini(
+                blobToUpload,
+                f.fileName,
+                uploadMime,
+                (pct, phase) => {
+                  setUploadStatus(
+                    phase === 'processing' || pct >= 99
+                      ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
+                      : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`
+                  );
+                },
+                topic
+              );
+              const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
+              preparedFiles[i] = {
+                ...f,
+                fileUri: uploaded.fileUri,
+                mimeType: uploaded.mimeType,
+                contentBase64: undefined,
+                ...(finalText ? { rawText: finalText } : {}),
+                cachedTopic: topicKey,
+              };
+              // Cache fileUri on component state so subsequent runs skip re-uploading
+              const cachedId = f.id;
+              setAttachedFiles((prev) =>
+                prev.map((item) =>
+                  item.id === cachedId
+                    ? {
+                        ...item,
+                        fileUri: uploaded.fileUri,
+                        mimeType: uploaded.mimeType,
+                        ...(finalText ? { rawText: finalText } : {}),
+                        cachedTopic: topicKey,
+                      }
+                    : item
+                )
+              );
+            } catch (uploadErr) {
+              if (pdfDigestText.trim().length >= 1200) {
+                preparedFiles[i] = {
+                  ...f,
+                  fileUri: undefined,
+                  contentBase64: undefined,
+                  rawText: pdfDigestText,
+                  cachedTopic: topicKey,
+                };
+              } else {
+                throw uploadErr;
+              }
+            }
           } else if (!f.contentBase64) {
             const base64 = await fileToBase64(f.rawFile);
             inlineBinaryBudgetBytes += f.sizeBytes;
@@ -301,19 +315,70 @@ export const LessonPlanStudio: React.FC<LessonPlanStudioProps> = ({
         ...(f.rawText ? { rawText: f.rawText } : {}),
       }));
 
-      const res = await apiFetch<{ plan: LessonPlanData }>('/api/ai/lesson-plan', {
-        method: 'POST',
-        body: JSON.stringify({
-          topic,
-          grade,
-          duration,
-          textbook,
-          extraNotes,
-          referenceDocs,
-          referenceText: referenceText.trim() || undefined,
-          strictFollowDocs,
-        }),
-      });
+      const hasExtractedRefText = referenceDocs.some(
+        (doc) => Boolean(doc.rawText && doc.rawText.trim().length >= 500)
+      );
+      const retryWaitSeconds = [3, 6, 10, 14];
+      let res: { plan: LessonPlanData } | null = null;
+      for (let wave = 0; wave <= retryWaitSeconds.length; wave += 1) {
+        const preferTextOnly = wave >= 1 && hasExtractedRefText;
+        try {
+          if (wave > 0) {
+            setUploadStatus(
+              `AI đang soạn giáo án (tự động thử lại lần ${wave + 1}/${retryWaitSeconds.length + 1}${preferTextOnly ? ' · tối ưu đọc văn bản' : ''})...`
+            );
+          }
+          res = await apiFetch<{ plan: LessonPlanData }>('/api/ai/lesson-plan', {
+            method: 'POST',
+            body: JSON.stringify({
+              topic,
+              grade,
+              duration,
+              textbook,
+              extraNotes,
+              referenceDocs: preferTextOnly
+                ? referenceDocs.map((d) =>
+                    d.rawText && d.rawText.trim().length >= 500
+                      ? { fileName: d.fileName, mimeType: d.mimeType, rawText: d.rawText }
+                      : d
+                  )
+                : referenceDocs,
+              referenceText: referenceText.trim() || undefined,
+              strictFollowDocs,
+              preferTextOnly,
+            }),
+          });
+          break;
+        } catch (waveErr) {
+          const msg = (waveErr instanceof Error ? waveErr.message : String(waveErr || '')).toLowerCase();
+          if (msg.includes('đường dẫn tệp ai') || msg.includes('định danh tệp')) {
+            setAttachedFiles((prev) => prev.map((item) => ({ ...item, fileUri: undefined, cachedTopic: undefined })));
+          }
+          const transient =
+            msg.includes('quá tải') ||
+            msg.includes('503') ||
+            msg.includes('504') ||
+            msg.includes('502') ||
+            msg.includes('429') ||
+            msg.includes('giới hạn lượt gọi') ||
+            msg.includes('quá thời gian chờ') ||
+            msg.includes('gián đoạn') ||
+            msg.includes('unavailable') ||
+            msg.includes('high demand') ||
+            msg.includes('timeout');
+          if (!transient || wave === retryWaitSeconds.length) {
+            throw waveErr;
+          }
+          const waitSec = retryWaitSeconds[wave];
+          for (let sec = waitSec; sec > 0; sec -= 1) {
+            setUploadStatus(`Máy chủ AI đang đông, tự động thử lại sau ${sec} giây (lần ${wave + 2}/${retryWaitSeconds.length + 1})...`);
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+        }
+      }
+      if (!res?.plan) {
+        throw new Error('Không nhận được dữ liệu kế hoạch bài dạy từ máy chủ AI.');
+      }
       setPlan(res.plan);
 
       if (autoPublish) {

@@ -477,45 +477,60 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               completed: 0,
               total: safeCount,
             });
-            const uploaded = await uploadFileInChunksToGemini(
-              blobToUpload,
-              f.fileName,
-              uploadMime,
-              (pct, phase) => {
-                setGenProgress({
-                  stage:
-                    phase === 'processing' || pct >= 99
-                      ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
-                      : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`,
-                  completed: 0,
-                  total: safeCount,
-                });
-              },
-              topic
-            );
-            const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
-            preparedFiles[i] = {
-              ...f,
-              fileUri: uploaded.fileUri,
-              mimeType: uploaded.mimeType,
-              contentBase64: undefined,
-              ...(finalText ? { rawText: finalText } : {}),
-              cachedTopic: topicKey,
-            };
-            const cachedId = f.id;
-            setAttachedFiles((prev) =>
-              prev.map((item) =>
-                item.id === cachedId
-                  ? {
-                      ...item,
-                      fileUri: uploaded.fileUri,
-                      mimeType: uploaded.mimeType,
-                      ...(finalText ? { rawText: finalText } : {}),
-                      cachedTopic: topicKey,
-                    }
-                  : item
-              )
-            );
+            try {
+              const uploaded = await uploadFileInChunksToGemini(
+                blobToUpload,
+                f.fileName,
+                uploadMime,
+                (pct, phase) => {
+                  setGenProgress({
+                    stage:
+                      phase === 'processing' || pct >= 99
+                        ? `AI đang lập chỉ mục tài liệu "${f.fileName}"...`
+                        : `Đang tải tài liệu "${f.fileName}" lên AI (${pct}%)...`,
+                    completed: 0,
+                    total: safeCount,
+                  });
+                },
+                topic
+              );
+              const finalText = pdfDigestText || uploaded.extractedText || f.rawText;
+              preparedFiles[i] = {
+                ...f,
+                fileUri: uploaded.fileUri,
+                mimeType: uploaded.mimeType,
+                contentBase64: undefined,
+                ...(finalText ? { rawText: finalText } : {}),
+                cachedTopic: topicKey,
+              };
+              const cachedId = f.id;
+              setAttachedFiles((prev) =>
+                prev.map((item) =>
+                  item.id === cachedId
+                    ? {
+                        ...item,
+                        fileUri: uploaded.fileUri,
+                        mimeType: uploaded.mimeType,
+                        ...(finalText ? { rawText: finalText } : {}),
+                        cachedTopic: topicKey,
+                      }
+                    : item
+                )
+              );
+            } catch (uploadErr) {
+              // If browser already extracted rich textbook text, continue cleanly via text-only mode!
+              if (pdfDigestText.trim().length >= 1200) {
+                preparedFiles[i] = {
+                  ...f,
+                  fileUri: undefined,
+                  contentBase64: undefined,
+                  rawText: pdfDigestText,
+                  cachedTopic: topicKey,
+                };
+              } else {
+                throw uploadErr;
+              }
+            }
           } else if (!f.contentBase64) {
             const base64 = await fileToBase64(f.rawFile);
             inlineBinaryBudgetBytes += f.sizeBytes;
@@ -545,6 +560,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
         ...(img.slideHint ? { slideHint: img.slideHint } : {}),
       }));
 
+      const hasExtractedRefText = referenceDocs.some(
+        (doc) => Boolean(doc.rawText && doc.rawText.trim().length >= 500)
+      );
+
       const isOverloadErrorMessage = (msg: string): boolean => {
         const lower = msg.toLowerCase();
         return (
@@ -557,36 +576,42 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           lower.includes('quá thời gian chờ') ||
           lower.includes('gián đoạn') ||
           lower.includes('unavailable') ||
-          lower.includes('high demand')
+          lower.includes('high demand') ||
+          lower.includes('timeout')
         );
       };
 
       const runSlideStepWithAutoRetry = async <T,>(
-        task: () => Promise<T>,
+        task: (preferTextOnly: boolean) => Promise<T>,
         baseStageLabel: string
       ): Promise<T> => {
-        const retryWaitSeconds = [6, 10];
+        const retryWaitSeconds = [3, 6, 10, 14];
         let lastErr: unknown = null;
         for (let wave = 0; wave <= retryWaitSeconds.length; wave += 1) {
+          const preferTextOnly = wave >= 1 && hasExtractedRefText;
           try {
             if (wave > 0) {
               setGenProgress({
-                stage: `${baseStageLabel} (đang thử lại lần ${wave + 1}/${retryWaitSeconds.length + 1})...`,
+                stage: `${baseStageLabel} (đang thử lại tự động lần ${wave + 1}/${retryWaitSeconds.length + 1}${preferTextOnly ? ' · tối ưu đọc văn bản' : ''})...`,
                 completed: 0,
                 total: safeCount,
               });
             }
-            return await task();
+            return await task(preferTextOnly);
           } catch (err) {
             lastErr = err;
             const msg = err instanceof Error ? err.message : String(err || '');
+            // Clear stale cached fileUri if server reports invalid/expired file reference
+            if (msg.toLowerCase().includes('đường dẫn tệp ai') || msg.toLowerCase().includes('định danh tệp')) {
+              setAttachedFiles((prev) => prev.map((item) => ({ ...item, fileUri: undefined, cachedTopic: undefined })));
+            }
             if (!isOverloadErrorMessage(msg) || wave === retryWaitSeconds.length) {
               throw err;
             }
             const waitSec = retryWaitSeconds[wave];
             for (let sec = waitSec; sec > 0; sec -= 1) {
               setGenProgress({
-                stage: `Máy chủ AI đang đông, hệ thống tự động kết nối lại sau ${sec} giây (lần ${wave + 2}/${retryWaitSeconds.length + 1})...`,
+                stage: `Máy chủ AI đang đông, tự động thử lại sau ${sec} giây (lần ${wave + 2}/${retryWaitSeconds.length + 1})...`,
                 completed: 0,
                 total: safeCount,
               });
@@ -599,36 +624,8 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
 
       let rawDeck: SlideDeckData;
 
-      if (safeCount <= 6) {
-        const baseStage = `Đang soạn ${safeCount} slide tương tác và hình minh họa`;
-        setGenProgress({
-          stage: `${baseStage}...`,
-          completed: 0,
-          total: safeCount,
-        });
-        const res = await runSlideStepWithAutoRetry(
-          () =>
-            apiFetch<{ deck?: SlideDeckData }>('/api/ai/slides', {
-              method: 'POST',
-              body: JSON.stringify({
-                topic,
-                grade,
-                slideCount: safeCount,
-                extraNotes: extraNotes.trim() || undefined,
-                referenceDocs,
-                referenceText: referenceText.trim() || undefined,
-                availableImages: availableImages.length > 0 ? availableImages : undefined,
-                optimizeMode,
-              }),
-            }),
-          baseStage
-        );
-        if (!res?.deck || !Array.isArray(res.deck.slides) || res.deck.slides.length === 0) {
-          throw new Error('Máy chủ trả về dữ liệu slide chưa đầy đủ. Thầy/cô vui lòng bấm tạo lại nhé!');
-        }
-        rawDeck = res.deck;
-      } else {
-        // Multi-request chunked orchestration: each HTTP request completes in ~6-14s (zero 60s timeout even for 50 slides!)
+      // Uniform 2-step modular pipeline (4..50 slides): tiny fast outline + small 4-slide chunks
+      {
         const outlineStage = `Bước 1/2: Đang phân tích tài liệu & lập dàn ý ${safeCount} slide`;
         setGenProgress({
           stage: `${outlineStage}...`,
@@ -637,7 +634,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
         });
 
         const outlineRes = await runSlideStepWithAutoRetry(
-          () =>
+          (preferTextOnly) =>
             apiFetch<SlideOutlineResponse>('/api/ai/slides/outline', {
               method: 'POST',
               body: JSON.stringify({
@@ -645,10 +642,17 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 grade,
                 slideCount: safeCount,
                 extraNotes: extraNotes.trim() || undefined,
-                referenceDocs,
+                referenceDocs: preferTextOnly
+                  ? referenceDocs.map((d) =>
+                      d.rawText && d.rawText.trim().length >= 500
+                        ? { fileName: d.fileName, mimeType: d.mimeType, rawText: d.rawText }
+                        : d
+                    )
+                  : referenceDocs,
                 referenceText: referenceText.trim() || undefined,
                 availableImages: availableImages.length > 0 ? availableImages : undefined,
                 optimizeMode,
+                preferTextOnly,
               }),
             }),
           outlineStage

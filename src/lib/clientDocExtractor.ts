@@ -609,14 +609,19 @@ export async function prepareLargePdfForGemini(
 
   onProgress?.(`Đang trích ${selectedPages.length} trang trọng tâm để gửi AI nhanh (< 3 MB)...`);
 
-  // Create a <= 3.0 MiB focused PDF with pdf-lib
+  // Create a focused subset PDF with pdf-lib:
+  // When rich text was already extracted (digital textbook PDF), keep <= 8 top pages (<= 1.6 MiB)
+  // so Gemini multimodal PDF parsing stays fast and doesn't trigger 503 overload; for scanned PDFs allow up to 3.0 MiB.
+  const hasRichText = extractedText.trim().length >= 1500;
+  const maxSubsetPages = hasRichText ? 8 : selectedIndices.length;
+  const targetSubsetBytes = hasRichText ? Math.floor(1.6 * 1024 * 1024) : PDF_SINGLE_CHUNK_TARGET_BYTES;
   try {
     const srcDoc = await PDFDocument.load(pdfLibBytes, { ignoreEncryption: true });
     const tryCounts = [
-      selectedIndices.length,
-      Math.min(8, selectedIndices.length),
-      Math.min(5, selectedIndices.length),
-      Math.min(3, selectedIndices.length),
+      Math.min(maxSubsetPages, selectedIndices.length),
+      Math.min(6, selectedIndices.length),
+      Math.min(4, selectedIndices.length),
+      Math.min(2, selectedIndices.length),
       1,
     ];
 
@@ -630,7 +635,7 @@ export async function prepareLargePdfForGemini(
       const copied = await outDoc.copyPages(srcDoc, subset);
       copied.forEach((p) => outDoc.addPage(p));
       const outBytes = await outDoc.save();
-      if (outBytes.byteLength <= PDF_SINGLE_CHUNK_TARGET_BYTES) {
+      if (outBytes.byteLength <= targetSubsetBytes) {
         return {
           uploadBlob: new Blob([new Uint8Array(outBytes)], { type: 'application/pdf' }),
           uploadMimeType: 'application/pdf',

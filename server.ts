@@ -765,6 +765,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         referenceDocs?: ReferenceDocumentInput[];
         referenceText?: string;
         strictFollowDocs?: boolean;
+        preferTextOnly?: boolean;
       };
       if (!topic?.trim()) {
         res.status(400).json({ error: 'Vui lòng nhập tên bài dạy / chủ đề.' });
@@ -831,6 +832,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
                 );
               }
               referenceNames.push(doc.fileName);
+            } else if (doc.rawText && doc.rawText.trim()) {
+              extractedTexts.push(
+                `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+              );
+              referenceNames.push(doc.fileName);
             }
           } else {
             const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
@@ -852,10 +858,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         referenceFiles: binaryFiles,
         referenceNames,
         strictFollowDocs: strictFollowDocs !== false,
+        preferTextOnly: Boolean(req.body?.preferTextOnly),
       });
       res.json({ plan });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Lỗi tạo kế hoạch bài dạy AI.' });
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Lỗi tạo kế hoạch bài dạy AI.' });
     }
   });
 
@@ -887,6 +895,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     referenceText?: string;
     availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
     optimizeMode?: boolean;
+    preferTextOnly?: boolean;
   }) => {
     const {
       topic,
@@ -897,6 +906,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       referenceText,
       availableImages,
       optimizeMode,
+      preferTextOnly,
     } = body;
 
     if (!topic?.trim()) {
@@ -978,28 +988,33 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
               );
             }
             referenceNames.push(doc.fileName);
-          } else if (doc.contentBase64) {
-            binaryFiles.push({
-              fileName: doc.fileName,
-              mimeType: resolvedMime,
-              dataBase64: doc.contentBase64,
-            });
-            if (doc.rawText && doc.rawText.trim()) {
+            } else if (doc.contentBase64) {
+              binaryFiles.push({
+                fileName: doc.fileName,
+                mimeType: resolvedMime,
+                dataBase64: doc.contentBase64,
+              });
+              if (doc.rawText && doc.rawText.trim()) {
+                extractedTexts.push(
+                  `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
+                );
+              }
+              referenceNames.push(doc.fileName);
+            } else if (doc.rawText && doc.rawText.trim()) {
               extractedTexts.push(
                 `--- Văn bản trích theo chủ đề từ "${doc.fileName}" ---\n${doc.rawText.trim().slice(0, 40000)}`
               );
+              referenceNames.push(doc.fileName);
             }
-            referenceNames.push(doc.fileName);
-          }
-        } else {
-          const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
-          if (text.trim()) {
-            extractedTexts.push(`--- Tài liệu: ${doc.fileName} ---\n${text.trim()}`);
-            referenceNames.push(doc.fileName);
+          } else {
+            const text = await extractTextFromUpload(doc.fileName, doc.contentBase64, doc.rawText);
+            if (text.trim()) {
+              extractedTexts.push(`--- Tài liệu: ${doc.fileName} ---\n${text.trim()}`);
+              referenceNames.push(doc.fileName);
+            }
           }
         }
       }
-    }
 
     const safeCount = Math.min(Math.max(Math.round(Number(slideCount) || 8), 4), 50);
     const cleanAvailableImages = Array.isArray(availableImages)
@@ -1024,6 +1039,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         referenceNames,
         availableImages: cleanAvailableImages,
         optimizeMode: optimizeMode !== false,
+        preferTextOnly: Boolean(preferTextOnly),
       },
     };
   };

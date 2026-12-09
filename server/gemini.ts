@@ -42,6 +42,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withAttemptTimeout<T>(promise: Promise<T>, timeoutMs?: number): Promise<T> {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`TIMEOUT_EXCEEDED_${timeoutMs}ms`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 function getRawErrorText(err: unknown): string {
   if (err instanceof Error) return err.message;
   try {
@@ -66,6 +85,7 @@ function isTransientGeminiError(err: unknown): boolean {
     msg.includes('temporarily') ||
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
+    msg.includes('timeout') ||
     msg.includes('fetch failed') ||
     msg.includes('network')
   );
@@ -379,9 +399,9 @@ interface ModelStage {
 }
 
 // Soft cooldown tracker: if a model returns 503/overloaded, prefer the healthy alternate model first
-// for 45 seconds so multi-chunk requests (slides, exam matrix) don't repeatedly slam an overloaded endpoint.
+// for 20 seconds so multi-chunk requests (slides, exam matrix) don't repeatedly slam an overloaded endpoint.
 const modelOverloadedUntil: Record<string, number> = {};
-const MODEL_COOLDOWN_MS = 45_000;
+const MODEL_COOLDOWN_MS = 20_000;
 
 function markModelOverloaded(model: string): void {
   modelOverloadedUntil[model] = Date.now() + MODEL_COOLDOWN_MS;
@@ -553,32 +573,45 @@ export async function generateJsonResilient<T>(
     salvageObjectArrayKey?: string;
     minSalvageCount?: number;
     fastMode?: boolean;
+    perAttemptTimeoutMs?: number;
+    textOnlyFallbackRequest?: GenerateRequestParams;
   }
 ): Promise<T> {
   const maxFieldLen = options.maxFieldLen ?? 18000;
   let lastError: unknown = null;
   let previousJsonFailure = false;
+  let useTextFallback = false;
   let bestSalvageRaw = '';
   const plan = buildAdaptiveModelPlan(Boolean(options.fastMode));
   const rateLimitedInThisCall = new Set<string>();
+  const defaultTimeoutMs = options.perAttemptTimeoutMs ?? (options.fastMode ? 24_000 : 42_000);
 
   for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
     const stage = plan[stageIdx];
     if (rateLimitedInThisCall.has(stage.model)) continue;
 
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
-      const effectiveRequest = previousJsonFailure ? appendRetryNoteToRequest(request) : request;
+      const baseReq = useTextFallback && options.textOnlyFallbackRequest ? options.textOnlyFallbackRequest : request;
+      const effectiveRequest = previousJsonFailure ? appendRetryNoteToRequest(baseReq) : baseReq;
       const configCopy = effectiveRequest.config ? { ...effectiveRequest.config } : undefined;
       if (stage.stripThinking && configCopy && 'thinkingConfig' in configCopy) {
         delete (configCopy as Record<string, unknown>).thinkingConfig;
       }
 
+      const attemptTimeout =
+        !useTextFallback && options.textOnlyFallbackRequest
+          ? Math.min(defaultTimeoutMs, 16_000)
+          : defaultTimeoutMs;
+
       try {
-        const response = await ai.models.generateContent({
-          ...effectiveRequest,
-          model: stage.model,
-          ...(configCopy ? { config: configCopy } : {}),
-        });
+        const response = await withAttemptTimeout(
+          ai.models.generateContent({
+            ...effectiveRequest,
+            model: stage.model,
+            ...(configCopy ? { config: configCopy } : {}),
+          }),
+          attemptTimeout
+        );
 
         clearModelOverloaded(stage.model);
 
@@ -594,6 +627,21 @@ export async function generateJsonResilient<T>(
         return parsed;
       } catch (err) {
         lastError = err;
+        // If heavy binary PDF/fileData request failed & we already have clean extracted text,
+        // drop binary fileData immediately and retry lightweight text-only!
+        if (!useTextFallback && options.textOnlyFallbackRequest) {
+          useTextFallback = true;
+          rateLimitedInThisCall.clear();
+          await sleep(300);
+          // Re-run cleanly from stage 0 on lightweight text-only if we haven't left stage 0 yet,
+          // otherwise continue immediately onto the next model stage without burning delay.
+          if (stageIdx === 0 && attempt === 1) {
+            stageIdx = -1;
+            break;
+          }
+          continue;
+        }
+
         if (isRateLimitError(err)) {
           // Immediately rotate off a rate-limited model without burning more RPM retries on it
           markModelOverloaded(stage.model);
@@ -623,9 +671,9 @@ export async function generateJsonResilient<T>(
         if (isLastOverall) break;
         const isLastAttemptOfStage = attempt === stage.maxAttempts;
         const delayMs = isLastAttemptOfStage
-          ? Math.min(2200, Math.round(stage.baseDelayMs * 0.7)) + Math.floor(Math.random() * 450)
-          : Math.min(5000, Math.round(stage.baseDelayMs * Math.pow(1.6, attempt - 1))) +
-            Math.floor(Math.random() * 550);
+          ? Math.min(2000, Math.round(stage.baseDelayMs * 0.7)) + Math.floor(Math.random() * 400)
+          : Math.min(4200, Math.round(stage.baseDelayMs * Math.pow(1.5, attempt - 1))) +
+            Math.floor(Math.random() * 450);
         await sleep(delayMs);
       }
     }
@@ -962,12 +1010,14 @@ export async function generateLessonPlanAI(params: {
   referenceFiles?: Array<{ fileName: string; mimeType: string; dataBase64?: string; fileUri?: string }>;
   referenceNames?: string[];
   strictFollowDocs?: boolean;
+  preferTextOnly?: boolean;
 }): Promise<LessonPlanData> {
   const ai = getClient();
-  const hasReferences = Boolean(
-    (params.referenceText && params.referenceText.trim()) ||
-      (params.referenceFiles && params.referenceFiles.length > 0)
-  );
+  const hasBinaryFiles = Boolean(params.referenceFiles && params.referenceFiles.length > 0);
+  const extractedTextTrimmed = (params.referenceText || '').trim();
+  const hasRichTextFallback = extractedTextTrimmed.length >= 500;
+  const attachBinaryFiles = hasBinaryFiles && !(params.preferTextOnly && hasRichTextFallback);
+  const hasReferences = Boolean(extractedTextTrimmed || hasBinaryFiles);
 
   const groundingGuidance = hasReferences
     ? `
@@ -980,13 +1030,13 @@ TÀI LIỆU THAM KHẢO GIÁO VIÊN ĐÃ TẢI LÊN (${(params.referenceNames ||
 - Tuyệt đối không bịa đặt công thức hay kiến thức mâu thuẫn với tài liệu tham khảo.`
     : '';
 
-  const textPrompt = `Hãy soạn Kế hoạch bài dạy (Giáo án) môn Toán lớp ${params.grade} theo Công văn 5512 của Bộ Giáo dục & Đào tạo Việt Nam.
+  const buildLessonPrompt = (textLimit: number) => `Hãy soạn Kế hoạch bài dạy (Giáo án) môn Toán lớp ${params.grade} theo Công văn 5512 của Bộ Giáo dục & Đào tạo Việt Nam.
 Chủ đề/Tên bài dạy: "${params.topic}"
 Bộ sách giáo khoa: ${params.textbook}
 Thời lượng: ${params.duration}
 Yêu cầu bổ sung: ${params.extraNotes || 'Đầy đủ 4 hoạt động: Khởi động, Hình thành kiến thức mới, Luyện tập, Vận dụng. Có ví dụ minh họa và công thức toán chính xác.'}
 ${groundingGuidance}
-${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ TÀI LIỆU THAM KHẢO:\n${params.referenceText.trim().slice(0, 35000)}` : ''}
+${extractedTextTrimmed ? `\nNỘI DUNG TRÍCH XUẤT TỪ TÀI LIỆU THAM KHẢO:\n${sampleReferenceText(extractedTextTrimmed, textLimit)}` : ''}
 
 QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
 - Mọi biểu thức toán học, phương trình, biến số ($x$, $y$, $a$, $b$), số mũ ($y = ax^2 + bx + 2$), chỉ số dưới ($x_1$, $h_{\\max}$), phân số ($\\dfrac{a}{b}$, $-\\dfrac{b}{2a}$, TUYỆT ĐỐI KHÔNG viết gạch chéo a/b hay -b/2a), tích phân ($\\int_a^b f(x)\\,dx$), căn thức ($\\sqrt{...}$), vectơ ($\\vec{AB}$) PHẢI đặt trong cặp dấu $...$ chuẩn LaTeX để xuất sang Word OMML và hiển thị web chuẩn xác 100%.`;
@@ -997,7 +1047,7 @@ QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
     | { fileData: { mimeType: string; fileUri: string } }
   > = [];
 
-  if (params.referenceFiles && params.referenceFiles.length > 0) {
+  if (attachBinaryFiles && params.referenceFiles) {
     for (const file of params.referenceFiles) {
       if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
         parts.push({
@@ -1023,61 +1073,76 @@ QUY TẮC BẮT BUỘC VỀ CÔNG THỨC TOÁN:
     }
   }
 
-  parts.push({ text: textPrompt });
+  const lessonConfig = {
+    systemInstruction: buildMasterSystemInstruction(
+      `Soạn Kế hoạch bài dạy (KHBD) chuẩn Công văn 5512 xuất tệp Word (.docx), bám sát bộ sách giáo khoa "${params.textbook}" (ưu tiên Kết nối tri thức với cuộc sống).
+- Lồng ghép ít nhất 1 bài toán thực tế / tình huống mô hình hóa Toán học sinh động trong Hoạt động Khởi động hoặc Vận dụng.
+- Mọi ký hiệu, biến số và công thức Toán học PHẢI chuẩn xác 100% cú pháp LaTeX đặt trong $...$ để chuyển đổi sang phương trình MathType/OMML trong Word tuyệt đối không lỗi.
+- Đối chiếu chặt chẽ tài liệu giáo viên đính kèm (nếu có) và trả về JSON đúng schema.`,
+      'teacher',
+      { compactForJson: true }
+    ),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        grade: { type: Type.STRING },
+        duration: { type: Type.STRING },
+        textbook: { type: Type.STRING },
+        objectives: {
+          type: Type.OBJECT,
+          properties: {
+            knowledge: { type: Type.ARRAY, items: { type: Type.STRING } },
+            competencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+            qualities: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['knowledge', 'competencies', 'qualities'],
+        },
+        equipment: { type: Type.ARRAY, items: { type: Type.STRING } },
+        activities: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              objective: { type: Type.STRING },
+              content: { type: Type.STRING },
+              product: { type: Type.STRING },
+              implementation: { type: Type.STRING },
+            },
+            required: ['name', 'objective', 'content', 'product', 'implementation'],
+          },
+        },
+        homework: { type: Type.STRING },
+      },
+      required: ['title', 'grade', 'duration', 'textbook', 'objectives', 'equipment', 'activities', 'homework'],
+    },
+  };
+
+  parts.push({ text: buildLessonPrompt(attachBinaryFiles ? 18000 : 28000) });
 
   const parsed = await generateJsonResilient<LessonPlanData>(
     ai,
     {
       contents: { parts },
-      config: {
-        systemInstruction: buildMasterSystemInstruction(
-          `Soạn Kế hoạch bài dạy (KHBD) chuẩn Công văn 5512 xuất tệp Word (.docx), bám sát bộ sách giáo khoa "${params.textbook}" (ưu tiên Kết nối tri thức với cuộc sống).
-- Lồng ghép ít nhất 1 bài toán thực tế / tình huống mô hình hóa Toán học sinh động trong Hoạt động Khởi động hoặc Vận dụng.
-- Mọi ký hiệu, biến số và công thức Toán học PHẢI chuẩn xác 100% cú pháp LaTeX đặt trong $...$ để chuyển đổi sang phương trình MathType/OMML trong Word tuyệt đối không lỗi.
-- Đối chiếu chặt chẽ tài liệu giáo viên đính kèm (nếu có) và trả về JSON đúng schema.`,
-          'teacher',
-          { compactForJson: true }
-        ),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING },
-            grade: { type: Type.STRING },
-            duration: { type: Type.STRING },
-            textbook: { type: Type.STRING },
-            objectives: {
-              type: Type.OBJECT,
-              properties: {
-                knowledge: { type: Type.ARRAY, items: { type: Type.STRING } },
-                competencies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                qualities: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-              required: ['knowledge', 'competencies', 'qualities'],
-            },
-            equipment: { type: Type.ARRAY, items: { type: Type.STRING } },
-            activities: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  objective: { type: Type.STRING },
-                  content: { type: Type.STRING },
-                  product: { type: Type.STRING },
-                  implementation: { type: Type.STRING },
-                },
-                required: ['name', 'objective', 'content', 'product', 'implementation'],
-              },
-            },
-            homework: { type: Type.STRING },
-          },
-          required: ['title', 'grade', 'duration', 'textbook', 'objectives', 'equipment', 'activities', 'homework'],
-        },
-      },
+      config: lessonConfig,
     },
-    { fallback: {} as LessonPlanData, maxFieldLen: 22000, fastMode: Boolean(process.env.VERCEL) }
+    {
+      fallback: {} as LessonPlanData,
+      maxFieldLen: 22000,
+      fastMode: Boolean(process.env.VERCEL),
+      perAttemptTimeoutMs: Boolean(process.env.VERCEL) ? 26_000 : 45_000,
+      ...(attachBinaryFiles && hasRichTextFallback
+        ? {
+            textOnlyFallbackRequest: {
+              contents: buildLessonPrompt(26000),
+              config: lessonConfig,
+            },
+          }
+        : {}),
+    }
   );
   const normList = (arr?: string[]) =>
     Array.isArray(arr) ? arr.map((item) => normalizeRichMathString(String(item ?? '').trim())).filter(Boolean) : [];
@@ -1613,31 +1678,36 @@ export async function generateSlideOutlineAI(params: {
   referenceNames?: string[];
   availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
   optimizeMode?: boolean;
+  preferTextOnly?: boolean;
 }): Promise<SlideOutlineResult> {
   const ai = getClient();
   const count = Math.min(Math.max(Math.round(params.slideCount || 8), 4), 50);
 
   const hasBinaryFiles = Boolean(params.referenceFiles && params.referenceFiles.length > 0);
-  const hasReferences = Boolean((params.referenceText && params.referenceText.trim()) || hasBinaryFiles);
+  const extractedTextTrimmed = (params.referenceText || '').trim();
+  const hasRichTextFallback = extractedTextTrimmed.length >= 500;
+  const attachBinaryFiles = hasBinaryFiles && !(params.preferTextOnly && hasRichTextFallback);
+  const hasReferences = Boolean(extractedTextTrimmed || hasBinaryFiles);
   const availableImagesBlock = buildAvailableImagesBlock(params.availableImages);
 
-  const referenceBlock = hasReferences
-    ? `
+  const buildRefBlock = (maxChars: number) =>
+    hasReferences
+      ? `
 NGUỒN TÀI LIỆU / SLIDE PPTX CŨ GIÁO VIÊN TẢI LÊN (${(params.referenceNames || []).join(', ')}):
 - ${
-        params.optimizeMode !== false
-          ? 'PHÂN TÍCH KỸ cấu trúc, kiến thức, định nghĩa, ví dụ và bài tập trong tài liệu/PPTX cũ. Tái thiết kế thành bố cục hiện đại, cô đọng ý (không nhồi chữ), giữ/bổ sung hình vẽ minh họa trực quan, làm nổi bật công thức trọng tâm và thêm câu hỏi trắc nghiệm tương tác tại lớp.'
-          : 'Bám sát chính xác kiến thức, ký hiệu và ví dụ từ tài liệu đính kèm.'
-      }
-${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(params.referenceText, 14000)}` : ''}`
-    : '';
+          params.optimizeMode !== false
+            ? 'PHÂN TÍCH KỸ cấu trúc, kiến thức, định nghĩa, ví dụ và bài tập trong tài liệu/PPTX cũ. Tái thiết kế thành bố cục hiện đại, cô đọng ý (không nhồi chữ), giữ/bổ sung hình vẽ minh họa trực quan, làm nổi bật công thức trọng tâm và thêm câu hỏi trắc nghiệm tương tác tại lớp.'
+            : 'Bám sát chính xác kiến thức, ký hiệu và ví dụ từ tài liệu đính kèm.'
+        }
+${extractedTextTrimmed ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(extractedTextTrimmed, maxChars)}` : ''}`
+      : '';
 
   const parts: Array<
     | { text: string }
     | { inlineData: { mimeType: string; data: string } }
     | { fileData: { mimeType: string; fileUri: string } }
   > = [];
-  if (hasBinaryFiles && params.referenceFiles) {
+  if (attachBinaryFiles && params.referenceFiles) {
     for (const file of params.referenceFiles) {
       if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
         parts.push({
@@ -1663,9 +1733,9 @@ ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LI�
     }
   }
 
-  const outlinePrompt = `Lập dàn ý ngắn gọn cho bộ bài giảng tương tác Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm ĐÚNG ${count} slide (từ slide 1 đến slide ${count}).
+  const buildOutlinePrompt = (withBinary: boolean, textMaxChars: number) => `Lập dàn ý ngắn gọn cho bộ bài giảng tương tác Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm ĐÚNG ${count} slide (từ slide 1 đến slide ${count}).
 ${params.extraNotes?.trim() ? `Yêu cầu sư phạm thêm (BẮT BUỘC phân bổ vào các slide phù hợp, đặc biệt nếu có yêu cầu trò chơi cuối bài hoặc hình vẽ minh họa): ${params.extraNotes.trim()}` : ''}
-${referenceBlock}${availableImagesBlock}
+${buildRefBlock(textMaxChars)}${availableImagesBlock}
 
 Phân bổ sư phạm hợp lý cho ${count} slide:
 - Slide 1: layout = "title" (Trang bìa & Mục tiêu bài học)
@@ -1676,10 +1746,42 @@ Phân bổ sư phạm hợp lý cho ${count} slide:
 
 YÊU CẦU NGẮN GỌN:
 - Mỗi mục outline có title ≤ 14 từ và keyFocus ≤ 24 từ (mô tả cụ thể định lý/dạng toán/ví dụ trọng tâm của slide, tuyệt đối không viết đoạn dài hay mã HTML/SVG).
-${hasBinaryFiles ? '- Trường pdfDigest: tóm tắt ngắn gọn (≤ 1200 ký tự) các công thức, định lý, ví dụ và bài tập cốt lõi đọc được từ tệp PDF/ảnh đính kèm để dùng khi biên soạn chi tiết từng slide.' : ''}
-- Trả về JSON gồm subtitle (≤ 18 từ), optimizationSummary (1–2 câu nếu có tài liệu đính kèm),${hasBinaryFiles ? ' pdfDigest,' : ''} và mảng outline có ĐÚNG ${count} phần tử đánh số slideNumber từ 1 đến ${count}.`;
+${withBinary ? '- Trường pdfDigest: tóm tắt ngắn gọn (≤ 1200 ký tự) các công thức, định lý, ví dụ và bài tập cốt lõi đọc được từ tệp PDF/ảnh đính kèm để dùng khi biên soạn chi tiết từng slide.' : ''}
+- Trả về JSON gồm subtitle (≤ 18 từ), optimizationSummary (1–2 câu nếu có tài liệu đính kèm),${withBinary ? ' pdfDigest,' : ''} và mảng outline có ĐÚNG ${count} phần tử đánh số slideNumber từ 1 đến ${count}.`;
 
-  parts.push({ text: outlinePrompt });
+  const outlineConfig = {
+    systemInstruction: buildMasterSystemInstruction(
+      `Thiết kế khung kịch bản tổng thể cô đọng cho bộ bài giảng PowerPoint (.pptx) từ 4 đến 50 slide mạch lạc, có nhịp tương tác 2 chiều đều đặn và không trùng lặp nội dung. Trả về JSON thuần ngắn gọn đúng schema.`,
+      'teacher',
+      { compactForJson: true }
+    ),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        subtitle: { type: Type.STRING },
+        optimizationSummary: { type: Type.STRING },
+        pdfDigest: { type: Type.STRING },
+        outline: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              slideNumber: { type: Type.INTEGER },
+              layout: { type: Type.STRING },
+              title: { type: Type.STRING },
+              keyFocus: { type: Type.STRING },
+            },
+            required: ['slideNumber', 'layout', 'title', 'keyFocus'],
+          },
+        },
+      },
+      required: ['subtitle', 'outline'],
+    },
+  };
+
+  parts.push({ text: buildOutlinePrompt(attachBinaryFiles, attachBinaryFiles ? 12000 : 22000) });
 
   const outlineJson = await generateJsonResilient<{
     subtitle?: string;
@@ -1690,43 +1792,22 @@ ${hasBinaryFiles ? '- Trường pdfDigest: tóm tắt ngắn gọn (≤ 1200 ký
     ai,
     {
       contents: { parts },
-      config: {
-        systemInstruction: buildMasterSystemInstruction(
-          `Thiết kế khung kịch bản tổng thể cô đọng cho bộ bài giảng PowerPoint (.pptx) từ 4 đến 50 slide mạch lạc, có nhịp tương tác 2 chiều đều đặn và không trùng lặp nội dung. Trả về JSON thuần ngắn gọn đúng schema.`,
-          'teacher',
-          { compactForJson: true }
-        ),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            subtitle: { type: Type.STRING },
-            optimizationSummary: { type: Type.STRING },
-            pdfDigest: { type: Type.STRING },
-            outline: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  slideNumber: { type: Type.INTEGER },
-                  layout: { type: Type.STRING },
-                  title: { type: Type.STRING },
-                  keyFocus: { type: Type.STRING },
-                },
-                required: ['slideNumber', 'layout', 'title', 'keyFocus'],
-              },
-            },
-          },
-          required: ['subtitle', 'outline'],
-        },
-      },
+      config: outlineConfig,
     },
     {
       fallback: {},
       maxFieldLen: 3000,
       salvageObjectArrayKey: 'outline',
       fastMode: Boolean(process.env.VERCEL),
+      perAttemptTimeoutMs: Boolean(process.env.VERCEL) ? 22_000 : 38_000,
+      ...(attachBinaryFiles && hasRichTextFallback
+        ? {
+            textOnlyFallbackRequest: {
+              contents: buildOutlinePrompt(false, 22000),
+              config: outlineConfig,
+            },
+          }
+        : {}),
     }
   );
 
@@ -2015,14 +2096,16 @@ export async function generateInteractiveSlidesAI(params: {
   referenceNames?: string[];
   availableImages?: Array<{ id: string; hint: string; slideHint?: number }>;
   optimizeMode?: boolean;
+  preferTextOnly?: boolean;
 }): Promise<SlideDeckData> {
   const ai = getClient();
   const count = Math.min(Math.max(Math.round(params.slideCount || 8), 4), 50);
 
-  const hasReferences = Boolean(
-    (params.referenceText && params.referenceText.trim()) ||
-      (params.referenceFiles && params.referenceFiles.length > 0)
-  );
+  const hasBinaryFiles = Boolean(params.referenceFiles && params.referenceFiles.length > 0);
+  const extractedTextTrimmed = (params.referenceText || '').trim();
+  const hasRichTextFallback = extractedTextTrimmed.length >= 500;
+  const attachBinaryFiles = hasBinaryFiles && !(params.preferTextOnly && hasRichTextFallback);
+  const hasReferences = Boolean(extractedTextTrimmed || hasBinaryFiles);
   const availableImagesBlock = buildAvailableImagesBlock(params.availableImages);
 
   const buildReferenceBlock = (maxChars: number) =>
@@ -2034,7 +2117,7 @@ NGUỒN TÀI LIỆU / SLIDE PPTX CŨ GIÁO VIÊN TẢI LÊN (${(params.reference
             ? 'PHÂN TÍCH KỸ cấu trúc, kiến thức, định nghĩa, ví dụ và bài tập trong tài liệu/PPTX cũ. Tái thiết kế thành bố cục hiện đại, cô đọng ý (không nhồi chữ), giữ/bổ sung hình vẽ minh họa trực quan, làm nổi bật công thức trọng tâm và thêm câu hỏi trắc nghiệm tương tác tại lớp.'
             : 'Bám sát chính xác kiến thức, ký hiệu và ví dụ từ tài liệu đính kèm.'
         }
-${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(params.referenceText, maxChars)}` : ''}`
+${extractedTextTrimmed ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LIỆU:\n${sampleReferenceText(extractedTextTrimmed, maxChars)}` : ''}`
       : '';
 
   // Single-pass generation for compact decks (<= 6 slides)
@@ -2044,7 +2127,7 @@ ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LI�
       | { inlineData: { mimeType: string; data: string } }
       | { fileData: { mimeType: string; fileUri: string } }
     > = [];
-    if (params.referenceFiles && params.referenceFiles.length > 0) {
+    if (attachBinaryFiles && params.referenceFiles) {
       for (const file of params.referenceFiles) {
         if (file.fileUri && isValidGeminiFileUri(file.fileUri)) {
           parts.push({
@@ -2070,9 +2153,9 @@ ${params.referenceText?.trim() ? `\nNỘI DUNG TRÍCH XUẤT TỪ PPTX/TÀI LI�
       }
     }
 
-    const prompt = `Thiết kế bộ slide bài giảng tương tác môn Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm đúng ${count} slide.
+    const buildSinglePassPrompt = (maxChars: number) => `Thiết kế bộ slide bài giảng tương tác môn Toán lớp ${params.grade} chủ đề: "${params.topic}" gồm đúng ${count} slide.
 ${params.extraNotes?.trim() ? `Yêu cầu sư phạm thêm: ${params.extraNotes.trim()}` : ''}
-${buildReferenceBlock(12000)}${availableImagesBlock}
+${buildReferenceBlock(maxChars)}${availableImagesBlock}
 
 Yêu cầu cấu trúc:
 - Slide 1: layout = "title" (giới thiệu bài học, mục tiêu ngắn gọn).
@@ -2082,41 +2165,52 @@ Yêu cầu cấu trúc:
 
 ${SLIDE_JSON_CONCISENESS_RULES}`;
 
-    parts.push({ text: prompt });
+    const deckConfig = {
+      systemInstruction: buildMasterSystemInstruction(
+        `Thiết kế bộ bài giảng PowerPoint (.pptx) trực quan, cô đọng, có hình vẽ minh họa Toán học chuẩn xác (qua sourceImageId hoặc visualSpec) và tương tác 2 chiều với học sinh. Công thức toán chuẩn 100% LaTeX. Luôn trả về JSON thuần gọn nhẹ đúng schema.`,
+        'teacher',
+        { compactForJson: true }
+      ),
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          topic: { type: Type.STRING },
+          grade: { type: Type.STRING },
+          subtitle: { type: Type.STRING },
+          optimizationSummary: { type: Type.STRING },
+          slides: {
+            type: Type.ARRAY,
+            items: SLIDE_ITEM_SCHEMA,
+          },
+        },
+        required: ['topic', 'grade', 'subtitle', 'slides'],
+      },
+    };
+
+    parts.push({ text: buildSinglePassPrompt(12000) });
 
     const parsed = await generateJsonResilient<SlideDeckData>(
       ai,
       {
         contents: { parts },
-        config: {
-          systemInstruction: buildMasterSystemInstruction(
-            `Thiết kế bộ bài giảng PowerPoint (.pptx) trực quan, cô đọng, có hình vẽ minh họa Toán học chuẩn xác (qua sourceImageId hoặc visualSpec) và tương tác 2 chiều với học sinh. Công thức toán chuẩn 100% LaTeX. Luôn trả về JSON thuần gọn nhẹ đúng schema.`,
-            'teacher',
-            { compactForJson: true }
-          ),
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              topic: { type: Type.STRING },
-              grade: { type: Type.STRING },
-              subtitle: { type: Type.STRING },
-              optimizationSummary: { type: Type.STRING },
-              slides: {
-                type: Type.ARRAY,
-                items: SLIDE_ITEM_SCHEMA,
-              },
-            },
-            required: ['topic', 'grade', 'subtitle', 'slides'],
-          },
-        },
+        config: deckConfig,
       },
       {
         fallback: {} as SlideDeckData,
         maxFieldLen: 4000,
         salvageObjectArrayKey: 'slides',
         fastMode: Boolean(process.env.VERCEL),
+        perAttemptTimeoutMs: Boolean(process.env.VERCEL) ? 24_000 : 40_000,
+        ...(attachBinaryFiles && hasRichTextFallback
+          ? {
+              textOnlyFallbackRequest: {
+                contents: buildSinglePassPrompt(20000),
+                config: deckConfig,
+              },
+            }
+          : {}),
       }
     );
 
