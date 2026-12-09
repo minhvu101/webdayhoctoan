@@ -28,6 +28,10 @@ import {
   getFirestoreUserProfile,
   updateFirestoreUserProfile,
 } from '../lib/firestoreStore.ts';
+import {
+  getRegisteredProfileHint,
+  saveRegisteredProfileHint,
+} from '../lib/registeredProfileCache.ts';
 import type { User, UserRole } from '../types.ts';
 
 export interface PendingGoogleProfile {
@@ -161,8 +165,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [gmail, setGmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [loginIdentifier, setLoginIdentifier] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [pendingStep, setPendingStep] = useState<PendingGoogleProfile | null>(pendingGoogle);
   const [error, setError] = useState('');
@@ -184,8 +186,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setGmail('');
       setPassword('');
       setConfirmPassword('');
-      setLoginIdentifier('');
-      setLoginPassword('');
       setShowPassword(false);
       setPendingStep(pendingGoogle);
       setError('');
@@ -284,6 +284,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }),
       });
       await signOut(auth).catch(() => {});
+      saveRegisteredProfileHint({
+        email: cleanEmail,
+        name: res.user.name,
+        role: res.user.role,
+        className: res.user.className,
+      });
       setAuthToken(res.token);
       onSuccess(res.user);
       onClose();
@@ -299,112 +305,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  // TAB 2A: Login with Username/Gmail + Password
-  const handlePasswordLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanId = loginIdentifier.trim();
-    if (!cleanId || !loginPassword) {
-      setError('Vui lòng nhập Tên đăng nhập (hoặc Gmail) và Mật khẩu.');
-      setUnauthorizedDomain(null);
-      return;
-    }
-
-    setError('');
-    setUnauthorizedDomain(null);
-    setLoading(true);
-    setAuthFlowInProgress(true);
-    try {
-      const res = await apiFetch<{ user: User; token: string }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({
-          identifier: cleanId,
-          password: loginPassword,
-        }),
-      });
-      await signOut(auth).catch(() => {});
-      setAuthToken(res.token);
-      onSuccess(res.user);
-      onClose();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Tên đăng nhập hoặc mật khẩu không đúng.'
-      );
-    } finally {
-      setAuthFlowInProgress(false);
-      setLoading(false);
-    }
-  };
-
-  // TAB 1B: Register new account with Google Gmail 1-click popup
-  const handleGoogleRegister = async () => {
-    const validationErr = validateProfileFields(role, fullName, className);
-    if (validationErr) {
-      setError(validationErr);
-      setUnauthorizedDomain(null);
-      return;
-    }
-
-    setError('');
-    setUnauthorizedDomain(null);
-    setLoading(true);
-    setAuthFlowInProgress(true);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const fbUser = cred.user;
-      const cleanName = fullName.trim();
-      const cleanClass = role === 'student' ? className.trim().toUpperCase() : undefined;
-
-      let profile = await getFirestoreUserProfile(fbUser.uid);
-      if (!profile) {
-        profile = await createFirestoreUserProfile({
-          uid: fbUser.uid,
-          name: cleanName,
-          email: fbUser.email || '',
-          role,
-          className: cleanClass,
-        });
-      } else {
-        // Update existing profile's name (and class if student) so teacher/student info is always accurate
-        const updatedClass = profile.role === 'student' ? (cleanClass || profile.className) : undefined;
-        if (profile.role === 'student' && (!updatedClass || updatedClass.length < 2)) {
-          setPendingStep({ fbUser, existingProfile: profile });
-          setRole('student');
-          setFullName(cleanName || profile.name);
-          setClassName('');
-          setError('Tài khoản Học sinh này cần bổ sung tên Lớp (VD: 10A1, 11A2, 12A1) trước khi vào web.');
-          return;
-        }
-        await updateFirestoreUserProfile({
-          uid: fbUser.uid,
-          name: cleanName,
-          className: updatedClass,
-        });
-        profile = {
-          ...profile,
-          name: cleanName,
-          className: updatedClass,
-        };
-      }
-
-      const finalUser = await syncWithBackend(fbUser, profile);
-      onSuccess(finalUser);
-      onClose();
-    } catch (err) {
-      const parsed = parseGoogleAuthError(
-        err,
-        'Không thể đăng ký bằng Gmail Google. Vui lòng thử lại.'
-      );
-      setError(parsed.message);
-      setUnauthorizedDomain(parsed.unauthorizedDomain ?? null);
-    } finally {
-      setAuthFlowInProgress(false);
-      setLoading(false);
-    }
-  };
-
-  // TAB 2: Login existing Google account — if Gmail has no profile yet (or student lacks class), force completion step!
+  // TAB 2: Login existing Google account — automatically binds previously registered Gmail profile (name, role, class) into Firestore!
   const handleGoogleLogin = async () => {
     setError('');
     setUnauthorizedDomain(null);
@@ -413,26 +314,85 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const fbUser = cred.user;
-      const profile = await getFirestoreUserProfile(fbUser.uid);
+      let profile = await getFirestoreUserProfile(fbUser.uid);
 
       const missingProfile = !profile || !profile.name || profile.name.trim().length < 2;
       const missingStudentClass =
         profile?.role === 'student' && (!profile.className || profile.className.trim().length < 2);
 
       if (missingProfile || missingStudentClass) {
-        setPendingStep({ fbUser, existingProfile: profile });
-        setRole(profile?.role ?? defaultRole);
-        setFullName(profile?.name || fbUser.displayName || '');
-        setClassName(profile?.className || '');
-        setError(
-          missingStudentClass
-            ? 'Tài khoản Học sinh chưa có thông tin Lớp. Vui lòng ghi rõ lớp của em để vào web.'
-            : 'Gmail này chưa đăng ký thông tin trên web. Vui lòng điền Họ tên (và Lớp nếu là Học sinh) để hoàn tất đăng ký.'
-        );
-        return;
+        const idToken = await fbUser.getIdToken();
+        const lookupRes = await apiFetch<{
+          registered?: boolean;
+          user?: User | null;
+          token?: string | null;
+        }>('/api/auth/firebase-sync', {
+          method: 'POST',
+          body: JSON.stringify({ idToken, lookupOnly: true }),
+        }).catch(() => null);
+
+        const matchedServerUser =
+          lookupRes?.registered &&
+          lookupRes.user &&
+          lookupRes.user.name.trim().length >= 2 &&
+          (lookupRes.user.role !== 'student' ||
+            (lookupRes.user.className && lookupRes.user.className.trim().length >= 2))
+            ? lookupRes.user
+            : null;
+
+        const hint = !matchedServerUser ? getRegisteredProfileHint(fbUser.email) : null;
+        const resolvedSeed = matchedServerUser
+          ? {
+              name: matchedServerUser.name.trim(),
+              role: matchedServerUser.role,
+              className: matchedServerUser.className,
+            }
+          : hint;
+
+        if (resolvedSeed) {
+          if (!profile) {
+            profile = await createFirestoreUserProfile({
+              uid: fbUser.uid,
+              name: resolvedSeed.name,
+              email: fbUser.email || '',
+              role: resolvedSeed.role,
+              className: resolvedSeed.className,
+            });
+          } else {
+            const finalClass =
+              profile.role === 'student' ? resolvedSeed.className || profile.className : undefined;
+            await updateFirestoreUserProfile({
+              uid: fbUser.uid,
+              name: resolvedSeed.name,
+              className: finalClass,
+            });
+            profile = {
+              ...profile,
+              name: resolvedSeed.name,
+              className: finalClass,
+            };
+          }
+        } else {
+          setPendingStep({ fbUser, existingProfile: profile });
+          setRole(profile?.role ?? defaultRole);
+          setFullName(profile?.name || fbUser.displayName || '');
+          setClassName(profile?.className || '');
+          setError(
+            missingStudentClass
+              ? 'Tài khoản Học sinh chưa có thông tin Lớp. Vui lòng ghi rõ lớp của em để vào web.'
+              : 'Gmail này chưa đăng ký thông tin trên web. Vui lòng điền Họ tên (và Lớp nếu là Học sinh) để hoàn tất đăng ký.'
+          );
+          return;
+        }
       }
 
-      const finalUser = await syncWithBackend(fbUser, profile);
+      const finalUser = await syncWithBackend(fbUser, profile!);
+      saveRegisteredProfileHint({
+        email: fbUser.email || finalUser.email,
+        name: finalUser.name,
+        role: finalUser.role,
+        className: finalUser.className,
+      });
       onSuccess(finalUser);
       onClose();
     } catch (err) {
@@ -624,7 +584,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <p className="mt-1 text-xs sm:text-sm text-slate-600">
           {pendingStep
             ? 'Tài khoản Gmail đã được xác thực. Vui lòng điền đủ thông tin bên dưới để chính thức vào web.'
-            : 'Khuyên dùng nút Đăng nhập bằng Google (Gmail) để đồng bộ 100% Bài tập, Đề thi và Điểm số từ thầy/cô.'}
+            : tab === 'register'
+              ? 'Đăng ký lần đầu: điền đầy đủ Họ tên, Gmail và mật khẩu. Lần sau chỉ cần bấm Đăng nhập bằng Google (Gmail).'
+              : 'Chỉ cần bấm Đăng nhập bằng Google (Gmail) đã đăng ký để vào web đúng Họ tên & Lớp.'}
         </p>
 
         {isInAppWebView() && !pendingStep && (
@@ -978,24 +940,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {renderErrorBox()}
 
                 <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => void handleGoogleRegister()}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl border-2 border-blue-500 bg-white py-2.5 text-xs font-extrabold text-blue-900 hover:bg-blue-50 shadow-sm transition-all disabled:opacity-50"
-                >
-                  {googleSvg}
-                  Đăng ký nhanh bằng Google (Gmail) — Khuyên dùng
-                </button>
-
-                <div className="relative flex items-center py-0.5">
-                  <div className="flex-grow border-t border-slate-200" />
-                  <span className="mx-2.5 shrink-0 text-[11px] font-medium text-slate-500">
-                    hoặc tạo mật khẩu riêng
-                  </span>
-                  <div className="flex-grow border-t border-slate-200" />
-                </div>
-
-                <button
                   type="submit"
                   disabled={loading}
                   className="w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
@@ -1009,75 +953,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="button"
                   disabled={loading}
                   onClick={() => void handleGoogleLogin()}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl border-2 border-blue-500 bg-white py-3 text-xs font-extrabold text-blue-900 hover:bg-blue-50 shadow-sm transition-all disabled:opacity-50"
+                  className="w-full flex items-center justify-center gap-2 rounded-xl border-2 border-blue-500 bg-white py-3 text-xs sm:text-sm font-extrabold text-blue-900 hover:bg-blue-50 shadow-sm transition-all disabled:opacity-50"
                 >
                   {googleSvg}
-                  {loading ? 'Đang đăng nhập Google...' : 'Đăng nhập nhanh bằng Google (Gmail) — Khuyên dùng'}
+                  {loading ? 'Đang đăng nhập Google...' : 'Đăng nhập bằng Google (Gmail)'}
                 </button>
 
-                <div className="relative flex items-center py-0.5">
-                  <div className="flex-grow border-t border-slate-200" />
-                  <span className="mx-2.5 shrink-0 text-[11px] font-medium text-slate-500">
-                    hoặc đăng nhập bằng Tên &amp; Mật khẩu
-                  </span>
-                  <div className="flex-grow border-t border-slate-200" />
-                </div>
+                {renderErrorBox()}
 
-                <form onSubmit={handlePasswordLogin} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Tên đăng nhập (Họ và tên) hoặc Gmail <span className="text-rose-600">*</span>
-                    </label>
-                    <div className="relative">
-                      <UserIcon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type="text"
-                        required
-                        autoComplete="username"
-                        value={loginIdentifier}
-                        onChange={(e) => setLoginIdentifier(e.target.value)}
-                        placeholder="VD: Nguyễn Bảo Ngọc hoặc ten@gmail.com"
-                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Mật khẩu <span className="text-rose-600">*</span>
-                    </label>
-                    <div className="relative">
-                      <KeyRound className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        autoComplete="current-password"
-                        value={loginPassword}
-                        onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="Nhập mật khẩu..."
-                        className="w-full rounded-xl border border-slate-300 bg-white pl-9 pr-10 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                        aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
-                      >
-                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {renderErrorBox()}
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 py-2.5 text-sm font-bold text-white shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
-                  >
-                    {loading ? 'Đang đăng nhập...' : 'Đăng nhập bằng Tên đăng nhập & Mật khẩu'}
-                  </button>
-                </form>
+                <p className="text-xs text-slate-600 leading-relaxed text-center">
+                  Chọn đúng tài khoản Gmail đã đăng ký ở lần đầu — hệ thống tự động hiển thị đúng Họ tên giáo viên hoặc tên &amp; lớp của học sinh.
+                </p>
               </div>
             )}
           </>
@@ -1087,7 +973,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-xs text-emerald-900">
           <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <strong>Hỗ trợ 2 cách vào web:</strong> Đăng ký bằng Gmail với Tên đăng nhập &amp; Mật khẩu riêng (mã hóa an toàn) hoặc xác thực trực tiếp bằng Google.
+            <strong>Đồng bộ 1 chạm qua Gmail:</strong> Đăng ký lần đầu bằng Họ tên, Gmail &amp; Mật khẩu. Những lần sau chỉ cần chọn đúng Gmail qua nút Đăng nhập bằng Google.
           </p>
         </div>
 

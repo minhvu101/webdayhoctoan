@@ -4,7 +4,15 @@ import { MotionConfig, motion } from 'motion/react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { apiFetch, registerAuthRefreshHandler, setAuthToken } from './lib/api.ts';
 import { auth, isAuthFlowInProgress } from './lib/firebase.ts';
-import { getFirestoreUserProfile } from './lib/firestoreStore.ts';
+import {
+  createFirestoreUserProfile,
+  getFirestoreUserProfile,
+  updateFirestoreUserProfile,
+} from './lib/firestoreStore.ts';
+import {
+  getRegisteredProfileHint,
+  saveRegisteredProfileHint,
+} from './lib/registeredProfileCache.ts';
 import { MathBackdrop } from './components/MathBackdrop.tsx';
 import { ToastProvider } from './components/ToastProvider.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
@@ -224,42 +232,105 @@ export default function App() {
             fbUser.getIdToken(),
             getFirestoreUserProfile(fbUser.uid),
           ]);
-          const missingProfile = !profile || !profile.name || profile.name.trim().length < 2;
+          let resolvedProfile = profile;
+          const missingProfile =
+            !resolvedProfile || !resolvedProfile.name || resolvedProfile.name.trim().length < 2;
           const missingStudentClass =
-            profile?.role === 'student' && (!profile.className || profile.className.trim().length < 2);
+            resolvedProfile?.role === 'student' &&
+            (!resolvedProfile.className || resolvedProfile.className.trim().length < 2);
 
           if (missingProfile || missingStudentClass) {
-            setAuthToken(null);
-            setUser(null);
-            setPendingGoogle({ fbUser, existingProfile: profile });
-            setAuthModal({
-              open: true,
-              mode: 'register',
-              role: profile?.role ?? 'student',
-              notice: missingStudentClass
-                ? 'Tài khoản Học sinh cần ghi rõ tên Lớp (VD: 10A1, 11A3, 12A2) trước khi vào web.'
-                : 'Vui lòng hoàn tất đăng ký Họ tên (và Lớp nếu là Học sinh) để vào web.',
-            });
-            return;
+            const lookupRes = await apiFetch<{
+              registered?: boolean;
+              user?: User | null;
+              token?: string | null;
+            }>('/api/auth/firebase-sync', {
+              method: 'POST',
+              body: JSON.stringify({ idToken, lookupOnly: true }),
+            }).catch(() => null);
+
+            const matchedServerUser =
+              lookupRes?.registered &&
+              lookupRes.user &&
+              lookupRes.user.name.trim().length >= 2 &&
+              (lookupRes.user.role !== 'student' ||
+                (lookupRes.user.className && lookupRes.user.className.trim().length >= 2))
+                ? lookupRes.user
+                : null;
+
+            const hint = !matchedServerUser ? getRegisteredProfileHint(fbUser.email) : null;
+            const resolvedSeed = matchedServerUser
+              ? {
+                  name: matchedServerUser.name.trim(),
+                  role: matchedServerUser.role,
+                  className: matchedServerUser.className,
+                }
+              : hint;
+
+            if (resolvedSeed) {
+              if (!resolvedProfile) {
+                resolvedProfile = await createFirestoreUserProfile({
+                  uid: fbUser.uid,
+                  name: resolvedSeed.name,
+                  email: fbUser.email || '',
+                  role: resolvedSeed.role,
+                  className: resolvedSeed.className,
+                });
+              } else {
+                const finalClass =
+                  resolvedProfile.role === 'student'
+                    ? resolvedSeed.className || resolvedProfile.className
+                    : undefined;
+                await updateFirestoreUserProfile({
+                  uid: fbUser.uid,
+                  name: resolvedSeed.name,
+                  className: finalClass,
+                });
+                resolvedProfile = {
+                  ...resolvedProfile,
+                  name: resolvedSeed.name,
+                  className: finalClass,
+                };
+              }
+            } else {
+              setAuthToken(null);
+              setUser(null);
+              setPendingGoogle({ fbUser, existingProfile: profile });
+              setAuthModal({
+                open: true,
+                mode: 'register',
+                role: profile?.role ?? 'student',
+                notice: missingStudentClass
+                  ? 'Tài khoản Học sinh cần ghi rõ tên Lớp (VD: 10A1, 11A3, 12A2) trước khi vào web.'
+                  : 'Vui lòng hoàn tất đăng ký Họ tên (và Lớp nếu là Học sinh) để vào web.',
+              });
+              return;
+            }
           }
 
           const syncRes = await apiFetch<{ user: User; token: string }>('/api/auth/firebase-sync', {
             method: 'POST',
             body: JSON.stringify({
               idToken,
-              name: profile.name,
-              role: profile.role,
-              className: profile.className,
+              name: resolvedProfile!.name,
+              role: resolvedProfile!.role,
+              className: resolvedProfile!.className,
             }),
+          });
+          saveRegisteredProfileHint({
+            email: fbUser.email || syncRes.user.email,
+            name: syncRes.user.name,
+            role: syncRes.user.role,
+            className: syncRes.user.className,
           });
           setPendingGoogle(null);
           setAuthToken(syncRes.token);
           setUser({
-            ...profile,
+            ...resolvedProfile!,
             name: syncRes.user.name,
             role: syncRes.user.role,
             className: syncRes.user.className,
-            email: fbUser.email || profile.email,
+            email: fbUser.email || resolvedProfile!.email,
           });
           return;
         } catch {

@@ -278,11 +278,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/auth/firebase-sync', async (req, res) => {
     try {
-      const { idToken, name, role, className } = req.body as {
+      const { idToken, name, role, className, lookupOnly } = req.body as {
         idToken?: string;
         name?: string;
         role?: 'teacher' | 'student';
         className?: string;
+        lookupOnly?: boolean;
       };
       if (!idToken || typeof idToken !== 'string') {
         res.status(401).json({ error: 'Vui lòng đăng nhập bằng tài khoản Google chính thức.' });
@@ -290,13 +291,34 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       }
 
       const verified = await verifyFirebaseIdToken(idToken);
-      const db = getDb();
+      if (IS_VERCEL) {
+        await ensureVercelSupabaseHydrated(false);
+      }
+      let db = getDb();
       const requestedRole = role === 'teacher' ? 'teacher' : 'student';
       const isAdminEmail = verified.email === ADMIN_EMAIL;
       const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
       const cleanClass = typeof className === 'string' ? className.trim().toUpperCase().slice(0, 32) : '';
+      const normalizedEmail = verified.email.trim().toLowerCase();
 
-      let existing = db.users.find((u) => u.id === verified.uid);
+      const findByUidOrEmail = () =>
+        db.users.find((u) => u.id === verified.uid) ||
+        (normalizedEmail
+          ? db.users.find((u) => u.email.trim().toLowerCase() === normalizedEmail)
+          : undefined);
+
+      let existing = findByUidOrEmail();
+      if (!existing && IS_VERCEL) {
+        await ensureVercelSupabaseHydrated(true);
+        db = getDb();
+        existing = findByUidOrEmail();
+      }
+
+      if (!existing && lookupOnly) {
+        res.json({ registered: false, user: null, token: null });
+        return;
+      }
+
       if (!existing) {
         const finalRole = isAdminEmail ? 'teacher' : requestedRole;
         const resolvedName = cleanName || verified.name;
@@ -322,8 +344,39 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         };
         db.users.push(existing);
       } else {
+        if (existing.id !== verified.uid) {
+          const oldId = existing.id;
+          existing.id = verified.uid;
+          for (const q of db.questions) {
+            if (q.createdBy === oldId) q.createdBy = verified.uid;
+          }
+          for (const m of db.materials) {
+            if (m.authorId === oldId) m.authorId = verified.uid;
+          }
+          for (const ex of db.exams) {
+            if (ex.createdBy === oldId) ex.createdBy = verified.uid;
+          }
+          for (const att of db.examAttempts) {
+            if (att.studentId === oldId) att.studentId = verified.uid;
+          }
+          for (const a of db.assignments) {
+            if (a.createdBy === oldId) a.createdBy = verified.uid;
+          }
+          for (const sub of db.submissions) {
+            if (sub.studentId === oldId) {
+              sub.studentId = verified.uid;
+              if (sub.id === oldId) sub.id = verified.uid;
+            }
+          }
+          for (const hc of db.homeroomClasses) {
+            if (hc.teacherId === oldId) hc.teacherId = verified.uid;
+          }
+          for (const gc of db.gradebookClasses || []) {
+            if (gc.teacherId === oldId) gc.teacherId = verified.uid;
+          }
+        }
         existing.email = verified.email;
-        if (cleanName.length >= 2) {
+        if (!lookupOnly && cleanName.length >= 2) {
           existing.name = cleanName;
         } else if (!existing.name) {
           existing.name = verified.name;
@@ -332,9 +385,13 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           existing.role = 'teacher';
         }
         if (existing.role === 'student') {
-          if (cleanClass.length >= 2) {
+          if (!lookupOnly && cleanClass.length >= 2) {
             existing.className = cleanClass;
           } else if (!existing.className || existing.className.trim().length < 2) {
+            if (lookupOnly) {
+              res.json({ registered: false, user: null, token: null });
+              return;
+            }
             res.status(400).json({
               error: 'Học sinh bắt buộc phải cập nhật tên lớp (VD: 10A1, 11A3, 12A2) để vào web.',
             });
@@ -352,7 +409,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         'Set-Cookie',
         `${COOKIE_NAME}=${token}; Max-Age=${7 * 24 * 60 * 60}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned`
       );
-      res.json({ user: sanitizeUser(existing), token });
+      res.json({ registered: true, user: sanitizeUser(existing), token });
     } catch (err) {
       res.status(401).json({
         error:
@@ -430,27 +487,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
 
     const db = getDb();
-    const normalizedNameKey = normalizeLoginKey(cleanName);
     const emailTaken = db.users.some((u) => u.email.trim().toLowerCase() === cleanEmail);
     if (emailTaken) {
       recordAuthFailure(rateKey);
       res.status(409).json({
-        error: 'Địa chỉ Gmail này đã được đăng ký. Vui lòng chuyển sang tab Đăng nhập hoặc dùng Gmail khác.',
-      });
-      return;
-    }
-    const nameTaken = db.users.some(
-      (u) =>
-        (u.username && normalizeLoginKey(u.username) === normalizedNameKey) ||
-        normalizeLoginKey(u.name) === normalizedNameKey
-    );
-    if (nameTaken) {
-      recordAuthFailure(rateKey);
-      res.status(409).json({
-        error:
-          requestedRole === 'student'
-            ? 'Tên đăng nhập (Họ và tên) này đã có người dùng. Nếu trùng tên, em hãy ghi thêm lớp (VD: Nguyễn Văn An 12A1) để tránh nhầm lẫn.'
-            : 'Tên đăng nhập (Họ và tên) này đã có người dùng. Nếu trùng tên, thầy/cô vui lòng thêm danh xưng hoặc ký tự phân biệt (VD: Thầy Nguyễn Văn A).',
+        error: 'Địa chỉ Gmail này đã được đăng ký. Vui lòng chuyển sang tab Đăng nhập và bấm Đăng nhập bằng Google (Gmail).',
       });
       return;
     }
