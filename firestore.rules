@@ -163,7 +163,7 @@ service cloud.firestore {
 
     function isValidSubmission(data, assignId, studentId) {
       return data.keys().hasAll(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'essayAnswers', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt']) &&
-        data.keys().hasOnly(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'essayAnswers', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt', 'gradedAt']) &&
+        data.keys().hasOnly(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'essayAnswers', 'essayAttachments', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt', 'gradedAt']) &&
         data.id == studentId &&
         data.assignmentId == assignId &&
         data.assignmentTitle is string && data.assignmentTitle.size() >= 1 && data.assignmentTitle.size() <= 240 &&
@@ -175,6 +175,7 @@ service cloud.firestore {
         data.mcqScore is number && data.mcqScore >= 0 && data.mcqScore <= 100 &&
         data.mcqMaxScore is number && data.mcqMaxScore >= 0 && data.mcqMaxScore <= 100 &&
         data.essayAnswers is map &&
+        (!('essayAttachments' in data) || data.essayAttachments is map) &&
         data.essayScores is map &&
         data.essayMaxScore is number && data.essayMaxScore >= 0 && data.essayMaxScore <= 100 &&
         data.essayFeedback is string && data.essayFeedback.size() <= 2000 &&
@@ -391,7 +392,7 @@ service cloud.firestore {
         allow update: if isVerified() && isValidId(assignmentId) && isValidId(studentId) && isValidSubmission(incoming(), assignmentId, studentId) && (
           isAdmin() ||
           (existing().assignmentOwnerId == request.auth.uid && isTeacher() && incoming().gradedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['essayScores', 'essayFeedback', 'totalScore', 'status', 'gradedAt'])) ||
-          (studentId == request.auth.uid && existing().status == 'pending_grading' && incoming().status == 'pending_grading' && incoming().submittedAt == request.time && incoming().essayScores == existing().essayScores && incoming().essayFeedback == existing().essayFeedback && incoming().diff(existing()).affectedKeys().hasOnly(['mcqAnswers', 'mcqScore', 'essayAnswers', 'totalScore', 'submittedAt']))
+          (studentId == request.auth.uid && existing().status == 'pending_grading' && incoming().status == 'pending_grading' && incoming().submittedAt == request.time && incoming().essayScores == existing().essayScores && incoming().essayFeedback == existing().essayFeedback && incoming().diff(existing()).affectedKeys().hasOnly(['mcqAnswers', 'mcqScore', 'essayAnswers', 'essayAttachments', 'totalScore', 'submittedAt']))
         );
         allow delete: if isAdmin() && isValidId(assignmentId) && isValidId(studentId);
       }

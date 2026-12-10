@@ -50,6 +50,7 @@ import type {
 import type {
   Assignment,
   DigitalMaterial,
+  EssayAttachment,
   Exam,
   ExamAttempt,
   ExamShuffleMode,
@@ -74,6 +75,7 @@ import type {
   Submission,
   TrueFalseStatement,
 } from './src/types.ts';
+import { isShortAnswerMatch } from './src/lib/examGrading.ts';
 
 // Lazy-load heavy server modules (exceljs, docx, mammoth, pptxgenjs, jszip, @google/genai)
 // on first API use so cold-start boot binds port 3000 in <400ms with minimal memory.
@@ -2658,23 +2660,6 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       .map((id) => db.questions.find((q) => q.id === id))
       .filter((q): q is Question => Boolean(q));
 
-    const normalizeShortAnswer = (raw: unknown): string =>
-      String(raw ?? '')
-        .trim()
-        .replace(/\s+/g, '')
-        .replace(/,/g, '.')
-        .toLowerCase();
-
-    const isShortAnswerEqual = (userVal: unknown, expected?: string): boolean => {
-      const a = normalizeShortAnswer(userVal);
-      const b = normalizeShortAnswer(expected);
-      if (!a || !b) return false;
-      if (a === b) return true;
-      const numA = Number(a);
-      const numB = Number(b);
-      return Number.isFinite(numA) && Number.isFinite(numB) && Math.abs(numA - numB) < 1e-4;
-    };
-
     const hasExplicitPoints = questions.some(
       (q) => typeof q.points === 'number' && q.points > 0
     );
@@ -2705,7 +2690,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         if (subCorrect === 4) correctCount++;
         earnedPoints += (subCorrect / 4) * qPts;
       } else if (qType === 'short_answer') {
-        if (isShortAnswerEqual(ansMap[q.id], q.shortAnswer)) {
+        if (isShortAnswerMatch(ansMap[q.id], q.shortAnswer)) {
           correctCount++;
           earnedPoints += qPts;
         }
@@ -2944,9 +2929,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/assignments/:id/submit', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
-    const { mcqAnswers, essayAnswers, assignmentMeta, questionsData } = req.body as {
+    const { mcqAnswers, essayAnswers, essayAttachments, assignmentMeta, questionsData } = req.body as {
       mcqAnswers?: Record<string, number>;
       essayAnswers?: Record<string, string>;
+      essayAttachments?: Record<string, EssayAttachment[]>;
       assignmentMeta?: Assignment;
       questionsData?: Question[];
     };
@@ -2973,6 +2959,29 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
     const mcqAns = mcqAnswers ?? {};
     const essayAns = essayAnswers ?? {};
+    const sanitizedAttachments: Record<string, EssayAttachment[]> = {};
+    if (essayAttachments && typeof essayAttachments === 'object') {
+      for (const [epId, list] of Object.entries(essayAttachments)) {
+        if (!Array.isArray(list) || list.length === 0) continue;
+        sanitizedAttachments[epId] = list
+          .slice(0, 4)
+          .filter(
+            (att) =>
+              att &&
+              typeof att.name === 'string' &&
+              typeof att.dataUrl === 'string' &&
+              att.dataUrl.startsWith('data:') &&
+              att.dataUrl.length <= 700_000
+          )
+          .map((att) => ({
+            id: String(att.id || `att_${Date.now().toString(36)}`).slice(0, 64),
+            name: String(att.name).slice(0, 140),
+            mimeType: String(att.mimeType || 'application/octet-stream').slice(0, 100),
+            size: Number(att.size) || 0,
+            dataUrl: att.dataUrl,
+          }));
+      }
+    }
 
     const hasEssays = assignment.essayPrompts.length > 0;
     const essayMaxScore = assignment.essayPrompts.reduce((sum, ep) => sum + (ep.maxPoints || 0), 0);
@@ -3007,6 +3016,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       mcqScore,
       mcqMaxScore,
       essayAnswers: essayAns,
+      ...(Object.keys(sanitizedAttachments).length > 0 ? { essayAttachments: sanitizedAttachments } : {}),
       essayScores: {},
       essayMaxScore,
       essayFeedback: '',

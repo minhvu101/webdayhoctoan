@@ -132,6 +132,14 @@ export interface Assignment {
   createdAt: string;
 }
 
+export interface EssayAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl: string;
+}
+
 export interface Submission {
   id: string;
   assignmentId: string;
@@ -143,6 +151,7 @@ export interface Submission {
   mcqScore: number;
   mcqMaxScore: number;
   essayAnswers: Record<string, string>;
+  essayAttachments?: Record<string, EssayAttachment[]>;
   essayScores: Record<string, number>;
   essayMaxScore: number;
   essayFeedback: string;

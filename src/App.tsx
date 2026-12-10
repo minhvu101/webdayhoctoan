@@ -230,7 +230,7 @@ export default function App() {
         try {
           const [idToken, profile] = await Promise.all([
             fbUser.getIdToken(),
-            getFirestoreUserProfile(fbUser.uid),
+            getFirestoreUserProfile(fbUser.uid).catch(() => null),
           ]);
           let resolvedProfile = profile;
           const missingProfile =

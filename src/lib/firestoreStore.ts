@@ -622,10 +622,13 @@ export async function saveFirestoreSubmission(params: {
   mcqScore: number;
   mcqMaxScore: number;
   essayAnswers: Record<string, string>;
+  essayAttachments?: Record<string, import('../types.ts').EssayAttachment[]>;
   essayMaxScore: number;
   status: 'pending_grading' | 'graded';
 }): Promise<Submission> {
   const path = `assignments/${params.assignmentId}/submissions/${params.studentId}`;
+  const cleanAttachments = params.essayAttachments ?? {};
+  const hasAttachments = Object.values(cleanAttachments).some((list) => list && list.length > 0);
   const payload = {
     id: params.studentId,
     assignmentId: params.assignmentId,
@@ -638,6 +641,7 @@ export async function saveFirestoreSubmission(params: {
     mcqScore: params.mcqScore,
     mcqMaxScore: params.mcqMaxScore,
     essayAnswers: params.essayAnswers,
+    ...(hasAttachments ? { essayAttachments: cleanAttachments } : {}),
     essayScores: {},
     essayMaxScore: params.essayMaxScore,
     essayFeedback: '',
@@ -651,6 +655,7 @@ export async function saveFirestoreSubmission(params: {
     await setDoc(doc(db, 'assignments', params.assignmentId, 'submissions', params.studentId), payload);
     return {
       ...payload,
+      ...(hasAttachments ? { essayAttachments: cleanAttachments } : {}),
       submittedAt: new Date().toISOString(),
     };
   } catch (error) {

@@ -155,6 +155,7 @@
         "mcqScore": { "type": "number" },
         "mcqMaxScore": { "type": "number" },
         "essayAnswers": { "type": "object" },
+        "essayAttachments": { "type": "object" },
         "essayScores": { "type": "object" },
         "essayMaxScore": { "type": "number" },
         "essayFeedback": { "type": "string", "maxLength": 2000 },

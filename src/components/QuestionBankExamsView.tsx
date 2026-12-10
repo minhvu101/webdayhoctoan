@@ -48,14 +48,19 @@ import {
   normalizeMathDelimiters,
   parsePastedSingleQuestion,
 } from '../lib/smartQuestionParser.ts';
+import { isShortAnswerMatch } from '../lib/examGrading.ts';
 import { ExamShuffleModal } from './ExamShuffleModal.tsx';
+import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
 import { MathDiagramPreview } from './MathDiagramPreview.tsx';
+import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathSymbolToolbar } from './MathSymbolToolbar.tsx';
 import { MathText } from './MathText.tsx';
 import { StorageCleanupModal, type CleanupScope } from './StorageCleanupModal.tsx';
+import { TrueFalseTable } from './TrueFalseTable.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type {
   DifficultyLevel,
+  EssayAttachment,
   Exam,
   ExamAttempt,
   GradeLevel,
@@ -420,22 +425,8 @@ function fmtVnNum(val: number): string {
   return String(Number(val.toFixed(2))).replace('.', ',');
 }
 
-function normalizeShortAns(raw: unknown): string {
-  return String(raw ?? '')
-    .trim()
-    .replace(/\s+/g, '')
-    .replace(/,/g, '.')
-    .toLowerCase();
-}
-
 function isShortAnsMatch(userVal: unknown, expected?: string): boolean {
-  const a = normalizeShortAns(userVal);
-  const b = normalizeShortAns(expected);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const na = Number(a);
-  const nb = Number(b);
-  return Number.isFinite(na) && Number.isFinite(nb) && Math.abs(na - nb) < 1e-4;
+  return isShortAnswerMatch(userVal, expected);
 }
 
 interface StagedQuestionItem {
@@ -583,9 +574,11 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
   const matrixFileRef = useRef<HTMLInputElement>(null);
   const { showToast } = useToast();
 
-  // Practice Exam Taking (supports MCQ number, TF boolean[4], Short Answer string, Essay string)
+  // Practice Exam Taking (supports MCQ number, TF boolean[4], Short Answer string, Essay string + uploaded files)
   const [activeExam, setActiveExam] = useState<(Exam & { questions?: Question[] }) | null>(null);
   const [answers, setAnswers] = useState<Record<string, number | string | Array<boolean | null>>>({});
+  const [essayAttachments, setEssayAttachments] = useState<Record<string, EssayAttachment[]>>({});
+  const [examSubmitBlockingMsg, setExamSubmitBlockingMsg] = useState('');
   const [submittedResult, setSubmittedResult] = useState<{
     attempt: ExamAttempt;
     questions: Question[];
@@ -2039,6 +2032,8 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
   const handleStartExam = (exam: Exam & { questions?: Question[] }) => {
     setActiveExam(exam);
     setAnswers({});
+    setEssayAttachments({});
+    setExamSubmitBlockingMsg('');
     setSubmittedResult(null);
   };
 
@@ -2059,6 +2054,24 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       return;
     }
     const qs = activeExam.questions ?? [];
+    const essayQs = qs.filter((q) => q.questionType === 'essay');
+    if (essayQs.length > 0) {
+      const hasUploadedEssay = essayQs.some(
+        (q) => (essayAttachments[q.id] || []).length > 0
+      );
+      if (!hasUploadedEssay) {
+        const msg =
+          'Phần Tự luận bắt buộc em phải bấm nút "Tải bài làm lên" (ảnh chụp vở viết tay hoặc tệp PDF/Word) thì mới nộp bài được!';
+        setExamSubmitBlockingMsg(msg);
+        showToast({
+          variant: 'info',
+          title: 'Chưa tải bài làm tự luận lên',
+          description: msg,
+        });
+        return;
+      }
+    }
+    setExamSubmitBlockingMsg('');
     if (auth.currentUser && !activeExam.id.startsWith('exam_12_gk1')) {
       const objectiveQs = qs.filter((q) => (q.questionType || 'mcq') !== 'essay');
       const hasExplicitPts = qs.some((q) => typeof q.points === 'number' && q.points > 0);
@@ -4429,7 +4442,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
 
             {/* PHẦN II: TRUE/FALSE */}
             {p2Qs.length > 0 && (
-              <div className="space-y-3.5">
+              <div className="space-y-4">
                 <div className="rounded-xl bg-indigo-50 border border-indigo-200 px-4 py-2.5 text-xs font-extrabold text-indigo-900">
                   PHẦN II. Câu trắc nghiệm Đúng / Sai ({p2Qs.length} câu × 4 ý — {sumPts(p2Qs, 1.0)} điểm)
                 </div>
@@ -4450,67 +4463,20 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                   };
 
                   return (
-                    <div key={q.id} className="rounded-xl border border-indigo-100 bg-slate-50/70 p-4 space-y-3">
-                      <div className="text-sm font-semibold text-slate-900">
-                        <span className="text-indigo-700 mr-1.5">Câu {idx + 1}:</span>
-                        <MathText text={q.content} className="inline" />
-                      </div>
-                      <div className="space-y-2">
-                        {items.map((stmt, sIdx) => {
-                          const choice = pickedArr[sIdx] ?? null;
-                          const isRight = submittedResult ? choice === stmt.isTrue : null;
-                          return (
-                            <div
-                              key={sIdx}
-                              className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs ${
-                                submittedResult
-                                  ? isRight
-                                    ? 'border-emerald-300 bg-emerald-50/70'
-                                    : 'border-rose-300 bg-rose-50/70'
-                                  : 'border-slate-200 bg-white'
-                              }`}
-                            >
-                              <div className="text-slate-900">
-                                <span className="font-bold text-indigo-800 mr-1.5">
-                                  {['a', 'b', 'c', 'd'][sIdx]})
-                                </span>
-                                <MathText text={stmt.text} className="inline" />
-                                {submittedResult && (
-                                  <span className="ml-2 font-bold text-emerald-700">
-                                    (Đáp án: {stmt.isTrue ? 'Đúng' : 'Sai'})
-                                  </span>
-                                )}
-                              </div>
-                              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={Boolean(submittedResult)}
-                                  onClick={() => setTfChoice(sIdx, true)}
-                                  className={`rounded-md px-3 py-1 text-[11px] font-bold transition-colors ${
-                                    choice === true
-                                      ? 'bg-emerald-600 text-white'
-                                      : 'text-slate-600 hover:bg-white'
-                                  }`}
-                                >
-                                  Đúng
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(submittedResult)}
-                                  onClick={() => setTfChoice(sIdx, false)}
-                                  className={`rounded-md px-3 py-1 text-[11px] font-bold transition-colors ${
-                                    choice === false
-                                      ? 'bg-rose-600 text-white'
-                                      : 'text-slate-600 hover:bg-white'
-                                  }`}
-                                >
-                                  Sai
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                    <div key={q.id} className="space-y-2.5">
+                      <TrueFalseTable
+                        questionLabel={`Câu ${idx + 1}`}
+                        stem={q.content}
+                        statements={items.map((stmt, sIdx) => ({
+                          letter: ['a', 'b', 'c', 'd'][sIdx] || String(sIdx + 1),
+                          text: stmt.text,
+                          isTrue: stmt.isTrue,
+                        }))}
+                        choices={pickedArr}
+                        disabled={Boolean(submittedResult)}
+                        showResult={Boolean(submittedResult)}
+                        onSelect={setTfChoice}
+                      />
                       {submittedResult && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
                           <span className="font-bold">Giải thích: </span>
@@ -4538,27 +4504,34 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         <span className="text-teal-700 mr-1.5">Câu {idx + 1}:</span>
                         <MathText text={q.content} className="inline" />
                       </div>
-                      <div className="flex flex-wrap items-center gap-3">
-                        <input
-                          type="text"
-                          disabled={Boolean(submittedResult)}
-                          value={val}
-                          onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                          placeholder="Nhập đáp số của em (VD: 12 hoặc -2,5)..."
-                          className={`w-full sm:w-64 rounded-xl border px-3.5 py-2 text-sm font-bold focus:outline-none ${
-                            submittedResult
-                              ? matched
-                                ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
-                                : 'border-rose-400 bg-rose-50 text-rose-900'
-                              : 'border-slate-300 bg-white text-slate-900 focus:border-teal-600'
-                          }`}
-                        />
-                        {submittedResult && (
-                          <span className="text-xs font-bold text-emerald-800">
-                            Đáp số đúng: <strong className="text-sm">{q.shortAnswer || '—'}</strong>
+                      <MathFormulaInput
+                        value={val}
+                        disabled={Boolean(submittedResult)}
+                        statusState={
+                          submittedResult ? (matched ? 'correct' : 'wrong') : 'neutral'
+                        }
+                        onChange={(nextVal) =>
+                          setAnswers((prev) => ({ ...prev, [q.id]: nextVal }))
+                        }
+                        placeholder="Nhập đáp số hoặc bấm công thức toán bên dưới (VD: 12 ; -2,5 ; \\frac{3}{4})..."
+                      />
+                      {submittedResult && (
+                        <div className="text-xs font-bold text-emerald-800 flex flex-wrap items-center gap-1.5">
+                          <span>Đáp số đúng:</span>
+                          <span className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-sm">
+                            <MathText
+                              text={
+                                q.shortAnswer && /\\|\^|_|\$/.test(q.shortAnswer)
+                                  ? q.shortAnswer.includes('$')
+                                    ? q.shortAnswer
+                                    : `$${q.shortAnswer}$`
+                                  : q.shortAnswer || '—'
+                              }
+                              className="inline"
+                            />
                           </span>
-                        )}
-                      </div>
+                        </div>
+                      )}
                       {submittedResult && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
                           <span className="font-bold">Hướng dẫn giải: </span>
@@ -4572,48 +4545,89 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
             )}
 
             {/* PHẦN IV: ESSAY */}
-            {p4Qs.length > 0 && (
-              <div className="space-y-3.5">
-                <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs font-extrabold text-amber-950">
-                  PHẦN IV. Tự luận ({p4Qs.length} câu — {sumPts(p4Qs, 1.5)} điểm)
-                </div>
-                {p4Qs.map((q, idx) => {
-                  const essayVal = typeof answers[q.id] === 'string' ? (answers[q.id] as string) : '';
-                  return (
-                    <div key={q.id} className="rounded-xl border border-amber-200/80 bg-slate-50/70 p-4 space-y-3">
-                      <div className="text-sm font-semibold text-slate-900">
-                        <span className="text-amber-800 mr-1.5">
-                          Câu {idx + 1} ({fmtVnNum(q.points ?? 1.5)} điểm):
-                        </span>
-                        <MathText text={q.content} className="inline" />
-                      </div>
-                      <textarea
-                        rows={4}
-                        disabled={Boolean(submittedResult)}
-                        value={essayVal}
-                        onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                        placeholder="Trình bày tóm tắt các bước giải hoặc làm ra giấy (sau khi nộp bài sẽ hiện biểu điểm chi tiết)..."
-                        className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-amber-500 focus:outline-none disabled:bg-slate-100"
-                      />
-                      {submittedResult && (
-                        <div className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
-                          <div className="font-bold text-amber-900 mb-1">
-                            Hướng dẫn chấm &amp; Biểu điểm chi tiết ({fmtVnNum(q.points ?? 1.5)} điểm):
-                          </div>
-                          <MathText text={q.explanation} />
-                          <MathDiagramPreview
-                            spec={q.solutionVisualSpec}
-                            canEdit={isTeacher}
-                            generating={generatingVisualIds.has(q.id)}
-                            onGenerate={(hint) => handleGenerateVisualForQuestion(q, hint)}
-                            onRemove={() => handleRemoveVisualForQuestion(q)}
-                            compact
-                          />
+            {p4Qs.length > 0 && (() => {
+              const totalEssayBytes = Object.values(essayAttachments)
+                .flat()
+                .reduce((sum, item) => sum + item.size, 0);
+              return (
+                <div className="space-y-3.5">
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs font-extrabold text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      PHẦN IV. Tự luận ({p4Qs.length} câu — {sumPts(p4Qs, 1.5)} điểm)
+                    </span>
+                    {!submittedResult && (
+                      <span className="text-[11px] font-semibold text-amber-800">
+                        Bắt buộc tải ảnh / tệp bài làm lên mới nộp được phần Tự luận
+                      </span>
+                    )}
+                  </div>
+                  {p4Qs.map((q, idx) => {
+                    const essayVal = typeof answers[q.id] === 'string' ? (answers[q.id] as string) : '';
+                    const qFiles = essayAttachments[q.id] || [];
+                    return (
+                      <div key={q.id} className="rounded-xl border border-amber-200/80 bg-slate-50/70 p-4 space-y-3">
+                        <div className="text-sm font-semibold text-slate-900">
+                          <span className="text-amber-800 mr-1.5">
+                            Câu {idx + 1} ({fmtVnNum(q.points ?? 1.5)} điểm):
+                          </span>
+                          <MathText text={q.content} className="inline" />
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
+
+                        {!submittedResult ? (
+                          <EssayWorkUploader
+                            attachments={qFiles}
+                            totalUsedBytesAllSections={totalEssayBytes}
+                            onChange={(nextFiles) => {
+                              setEssayAttachments((prev) => ({ ...prev, [q.id]: nextFiles }));
+                              if (nextFiles.length > 0) setExamSubmitBlockingMsg('');
+                            }}
+                          />
+                        ) : (
+                          qFiles.length > 0 && (
+                            <div className="space-y-1.5">
+                              <div className="text-xs font-bold text-slate-700">
+                                Bài làm tự luận em đã tải lên:
+                              </div>
+                              <EssayAttachmentGallery attachments={qFiles} />
+                            </div>
+                          )
+                        )}
+
+                        <textarea
+                          rows={3}
+                          disabled={Boolean(submittedResult)}
+                          value={essayVal}
+                          onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                          placeholder="Ghi chú thêm hoặc tóm tắt các bước giải nếu cần (không bắt buộc sau khi đã tải ảnh/tệp bài làm lên)..."
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-amber-500 focus:outline-none disabled:bg-slate-100"
+                        />
+                        {submittedResult && (
+                          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+                            <div className="font-bold text-amber-900 mb-1">
+                              Hướng dẫn chấm &amp; Biểu điểm chi tiết ({fmtVnNum(q.points ?? 1.5)} điểm):
+                            </div>
+                            <MathText text={q.explanation} />
+                            <MathDiagramPreview
+                              spec={q.solutionVisualSpec}
+                              canEdit={isTeacher}
+                              generating={generatingVisualIds.has(q.id)}
+                              onGenerate={(hint) => handleGenerateVisualForQuestion(q, hint)}
+                              onRemove={() => handleRemoveVisualForQuestion(q)}
+                              compact
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+
+            {examSubmitBlockingMsg && !submittedResult && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
+                <span>{examSubmitBlockingMsg}</span>
               </div>
             )}
 

@@ -52,10 +52,20 @@ import {
   normalizeClassName,
   type TeacherClassItem,
 } from '../lib/teacherClasses.ts';
+import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
+import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathText } from './MathText.tsx';
+import {
+  parseStoredTrueFalseGrid,
+  parseTrueFalsePromptBlock,
+  serializeTrueFalseGrid,
+  TrueFalseTable,
+} from './TrueFalseTable.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type {
   Assignment,
+  EssayAttachment,
+  EssayPrompt,
   Exam,
   GradeLevel,
   HomeroomClass,
@@ -182,6 +192,8 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   const [doingAssignment, setDoingAssignment] = useState<EnrichedAssignment | null>(null);
   const [mcqAnswers, setMcqAnswers] = useState<Record<string, number>>({});
   const [essayAnswers, setEssayAnswers] = useState<Record<string, string>>({});
+  const [essayAttachments, setEssayAttachments] = useState<Record<string, EssayAttachment[]>>({});
+  const [submitBlockingMsg, setSubmitBlockingMsg] = useState('');
   const { showToast } = useToast();
 
   const isTeacher = user?.role === 'teacher';
@@ -912,6 +924,57 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     await loadAll();
   };
 
+  const getPromptCategory = (ep: EssayPrompt): 'short_answer' | 'true_false' | 'essay' => {
+    if (
+      ep.id.startsWith('ep_short_') ||
+      ep.prompt.includes('PHẦN III') ||
+      ep.prompt.includes('TRẢ LỜI NGẮN')
+    ) {
+      return 'short_answer';
+    }
+    if (
+      ep.id.startsWith('ep_tf_') ||
+      ep.prompt.includes('PHẦN II · ĐÚNG / SAI')
+    ) {
+      return 'true_false';
+    }
+    return 'essay';
+  };
+
+  const parseShortSubQuestions = (rawPrompt: string): Array<{ label: string; stem: string }> => {
+    const body = rawPrompt.replace(/^\[PHẦN III[^\]]*\]\s*\n?/i, '').trim();
+    const blocks = body
+      .split(/\n{2,}(?=Câu\s+\d+\s*:)/i)
+      .map((b) => b.trim())
+      .filter(Boolean);
+    if (blocks.length <= 1) return [];
+    return blocks.map((b, idx) => {
+      const m = b.match(/^(Câu\s+\d+)\s*:\s*([\s\S]*)$/i);
+      return m
+        ? { label: m[1], stem: m[2].trim() }
+        : { label: `Câu ${idx + 1}`, stem: b };
+    });
+  };
+
+  const parseStoredShortSubAnswers = (rawAns: string, count: number): string[] => {
+    const out = Array.from({ length: count }, () => '');
+    if (!rawAns.trim()) return out;
+    const lines = rawAns.split('\n');
+    let matchedAny = false;
+    for (const line of lines) {
+      const m = line.match(/^Câu\s+(\d+)\s*:\s*(.*)$/i);
+      if (m) {
+        const idx = Number(m[1]) - 1;
+        if (idx >= 0 && idx < count) {
+          out[idx] = m[2].trim();
+          matchedAny = true;
+        }
+      }
+    }
+    if (!matchedAny) out[0] = rawAns.trim();
+    return out;
+  };
+
   const handleStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!doingAssignment) return;
@@ -920,17 +983,38 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       return;
     }
 
+    const essayOnlyPrompts = doingAssignment.essayPrompts.filter(
+      (ep) => getPromptCategory(ep) === 'essay'
+    );
+    const hasUploadedEssayFile = essayOnlyPrompts.some(
+      (ep) => (essayAttachments[ep.id] || []).length > 0
+    );
+
+    if (essayOnlyPrompts.length > 0 && !hasUploadedEssayFile) {
+      const msg =
+        'Phần Tự luận bắt buộc phải bấm nút "Tải bài làm lên" (ảnh chụp vở viết tay hoặc tệp PDF/Word) thì mới nộp được bài tự luận!';
+      setSubmitBlockingMsg(msg);
+      showToast({
+        variant: 'info',
+        title: 'Chưa tải bài làm tự luận lên',
+        description: msg,
+      });
+      return;
+    }
+
     const hasAnyMcq = Object.keys(mcqAnswers).length > 0;
-    const hasAnyEssay = Object.values(essayAnswers).some((val) => val.trim().length > 0);
-    if (!hasAnyMcq && !hasAnyEssay) {
+    const hasAnyEssayText = Object.values(essayAnswers).some((val) => val.trim().length > 0);
+    const hasAnyAttachment = Object.values(essayAttachments).some((list) => list && list.length > 0);
+    if (!hasAnyMcq && !hasAnyEssayText && !hasAnyAttachment) {
       showToast({
         variant: 'info',
         title: 'Bài làm đang trống',
         description:
-          'Em hãy chọn ít nhất 1 câu trắc nghiệm hoặc nhập phần trả lời tự luận trước khi nộp nhé.',
+          'Em hãy chọn ít nhất 1 câu trắc nghiệm, nhập phần trả lời hoặc tải bài làm tự luận lên trước khi nộp nhé.',
       });
       return;
     }
+    setSubmitBlockingMsg('');
 
     const assignmentMeta: Assignment = {
       id: doingAssignment.id,
@@ -977,6 +1061,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         mcqScore,
         mcqMaxScore,
         essayAnswers,
+        essayAttachments,
         essayMaxScore,
         status: hasEssays ? 'pending_grading' : 'graded',
       });
@@ -987,6 +1072,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         body: JSON.stringify({
           mcqAnswers,
           essayAnswers,
+          essayAttachments,
           assignmentMeta,
           questionsData: doingAssignment.mcqQuestions,
         }),
@@ -997,6 +1083,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         body: JSON.stringify({
           mcqAnswers,
           essayAnswers,
+          essayAttachments,
           assignmentMeta,
           questionsData: doingAssignment.mcqQuestions,
         }),
@@ -1146,6 +1233,8 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                   setDoingAssignment(a);
                   setMcqAnswers(a.mySubmission?.mcqAnswers ?? {});
                   setEssayAnswers(a.mySubmission?.essayAnswers ?? {});
+                  setEssayAttachments(a.mySubmission?.essayAttachments ?? {});
+                  setSubmitBlockingMsg('');
                 }}
                 className="rounded-xl bg-blue-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
               >
@@ -2235,39 +2324,77 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                   Chấm bài tự luận của {gradingSub.studentName} (Trắc nghiệm đã chấm tự động:{' '}
                   {gradingSub.mcqScore}/{gradingSub.mcqMaxScore} điểm)
                 </div>
-                {inspecting.assignment.essayPrompts.map((ep, idx) => (
-                  <div
-                    key={ep.id}
-                    className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
-                  >
-                    <div className="text-xs font-semibold text-blue-700">
-                      Câu tự luận {idx + 1} (Tối đa {ep.maxPoints} điểm):
+                {inspecting.assignment.essayPrompts.map((ep, idx) => {
+                  const category = getPromptCategory(ep);
+                  const epAttachments = gradingSub.essayAttachments?.[ep.id] || [];
+                  const studentText = gradingSub.essayAnswers[ep.id] || '';
+                  return (
+                    <div
+                      key={ep.id}
+                      className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
+                    >
+                      <div className="text-xs font-semibold text-blue-700">
+                        {category === 'short_answer'
+                          ? `Phần Trả lời ngắn ${idx + 1}`
+                          : category === 'true_false'
+                            ? `Phần Đúng / Sai ${idx + 1}`
+                            : `Câu tự luận ${idx + 1}`}{' '}
+                        (Tối đa {ep.maxPoints} điểm):
+                      </div>
+                      <div className="text-xs text-slate-700 whitespace-pre-wrap">
+                        <MathText text={ep.prompt} />
+                      </div>
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 space-y-2">
+                        {studentText ? (
+                          <MathText
+                            text={
+                              category === 'short_answer' && /\\|\^|_/.test(studentText) && !studentText.includes('$')
+                                ? studentText
+                                    .split('\n')
+                                    .map((ln) => {
+                                      const m = ln.match(/^(Câu\s+\d+\s*:\s*)(.+)$/i);
+                                      return m ? `${m[1]}$${m[2]}$` : `$${ln}$`;
+                                    })
+                                    .join('\n')
+                                : studentText
+                            }
+                          />
+                        ) : (
+                          <span className="text-slate-500 italic">
+                            {epAttachments.length > 0
+                              ? '(Học sinh nộp qua ảnh/tệp bài làm bên dưới)'
+                              : '(Học sinh bỏ trống)'}
+                          </span>
+                        )}
+                      </div>
+                      {epAttachments.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-bold text-amber-800">
+                            Ảnh / Tệp bài làm học sinh đã tải lên ({epAttachments.length}):
+                          </div>
+                          <EssayAttachmentGallery attachments={epAttachments} />
+                        </div>
+                      )}
+                      <div className="flex items-center gap-3">
+                        <label className="text-xs font-medium text-slate-700">Điểm phần này:</label>
+                        <input
+                          type="number"
+                          step="0.25"
+                          min={0}
+                          max={ep.maxPoints}
+                          value={essayScoresInput[ep.id] ?? 0}
+                          onChange={(e) =>
+                            setEssayScoresInput((prev) => ({
+                              ...prev,
+                              [ep.id]: Number(e.target.value),
+                            }))
+                          }
+                          className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
+                        />
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-700 whitespace-pre-wrap">
-                      <MathText text={ep.prompt} />
-                    </div>
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 whitespace-pre-wrap">
-                      {gradingSub.essayAnswers[ep.id] || '(Học sinh bỏ trống)'}
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <label className="text-xs font-medium text-slate-700">Điểm tự luận:</label>
-                      <input
-                        type="number"
-                        step="0.25"
-                        min={0}
-                        max={ep.maxPoints}
-                        value={essayScoresInput[ep.id] ?? 0}
-                        onChange={(e) =>
-                          setEssayScoresInput((prev) => ({
-                            ...prev,
-                            [ep.id]: Number(e.target.value),
-                          }))
-                        }
-                        className="w-24 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 tabular-nums focus:border-blue-500 focus:outline-none"
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2372,31 +2499,176 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
               </div>
             )}
 
-            {doingAssignment.essayPrompts.length > 0 && (
-              <div className="space-y-3">
-                <div className="text-xs font-bold text-amber-700">
-                  PHẦN II. TỰ LUẬN &amp; TRẢ LỜI (GIÁO VIÊN CHẤM)
-                </div>
-                {doingAssignment.essayPrompts.map((ep, idx) => (
-                  <div
-                    key={ep.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5"
-                  >
-                    <div className="text-sm text-slate-900 whitespace-pre-wrap">
-                      <strong>Bài {idx + 1} ({ep.maxPoints} điểm): </strong>
-                      <MathText text={ep.prompt} className="inline" />
-                    </div>
-                    <textarea
-                      rows={4}
-                      value={essayAnswers[ep.id] || ''}
-                      onChange={(e) =>
-                        setEssayAnswers((prev) => ({ ...prev, [ep.id]: e.target.value }))
-                      }
-                      placeholder="Nhập bài làm của em..."
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
-                    />
+            {doingAssignment.essayPrompts.length > 0 && (() => {
+              const totalEssayBytes = Object.values(essayAttachments)
+                .flat()
+                .reduce((sum, item) => sum + item.size, 0);
+
+              return (
+                <div className="space-y-4">
+                  <div className="text-xs font-bold text-amber-700">
+                    PHẦN II. TRẢ LỜI NGẮN &amp; TỰ LUẬN (GIÁO VIÊN CHẤM)
                   </div>
-                ))}
+                  {doingAssignment.essayPrompts.map((ep, idx) => {
+                    const category = getPromptCategory(ep);
+                    const subShortQs =
+                      category === 'short_answer' ? parseShortSubQuestions(ep.prompt) : [];
+                    const epFiles = essayAttachments[ep.id] || [];
+
+                    if (category === 'short_answer') {
+                      const storedSubs =
+                        subShortQs.length > 0
+                          ? parseStoredShortSubAnswers(essayAnswers[ep.id] || '', subShortQs.length)
+                          : [];
+                      return (
+                        <div
+                          key={ep.id}
+                          className="rounded-xl border border-teal-200 bg-teal-50/35 p-4 space-y-3"
+                        >
+                          <div className="text-xs font-bold text-teal-800">
+                            Trả lời ngắn ({ep.maxPoints} điểm) — Dùng nút công thức toán để nhập phân số, căn bậc hai, số mũ, π...
+                          </div>
+
+                          {subShortQs.length > 0 ? (
+                            <div className="space-y-3">
+                              {subShortQs.map((sq, sIdx) => (
+                                <div
+                                  key={sq.label}
+                                  className="rounded-xl border border-teal-100 bg-white p-3.5 space-y-2.5"
+                                >
+                                  <div className="text-sm text-slate-900">
+                                    <strong className="text-teal-700 mr-1.5">{sq.label}:</strong>
+                                    <MathText text={sq.stem} className="inline" />
+                                  </div>
+                                  <MathFormulaInput
+                                    compact
+                                    value={storedSubs[sIdx] || ''}
+                                    onChange={(nextVal) => {
+                                      const nextArr = [...storedSubs];
+                                      nextArr[sIdx] = nextVal;
+                                      const combined = subShortQs
+                                        .map((item, k) => `${item.label}: ${nextArr[k] || ''}`)
+                                        .join('\n');
+                                      setEssayAnswers((prev) => ({ ...prev, [ep.id]: combined }));
+                                    }}
+                                    placeholder={`Nhập đáp số ${sq.label} (VD: 12 ; -2,5 ; \\frac{3}{4})...`}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="text-sm text-slate-900 whitespace-pre-wrap">
+                                <strong>Bài {idx + 1} ({ep.maxPoints} điểm): </strong>
+                                <MathText text={ep.prompt} className="inline" />
+                              </div>
+                              <MathFormulaInput
+                                value={essayAnswers[ep.id] || ''}
+                                onChange={(nextVal) =>
+                                  setEssayAnswers((prev) => ({ ...prev, [ep.id]: nextVal }))
+                                }
+                                placeholder="Nhập đáp số hoặc bấm công thức toán bên dưới..."
+                              />
+                            </>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    if (category === 'true_false') {
+                      const parsedTfQs = parseTrueFalsePromptBlock(ep.prompt);
+                      if (parsedTfQs.length > 0) {
+                        const grid = parseStoredTrueFalseGrid(
+                          essayAnswers[ep.id] || '',
+                          parsedTfQs
+                        );
+                        return (
+                          <div key={ep.id} className="space-y-3.5">
+                            <div className="rounded-xl bg-indigo-50 border border-indigo-200 px-4 py-2.5 text-xs font-extrabold text-indigo-900">
+                              PHẦN II. TRẮC NGHIỆM ĐÚNG / SAI ({ep.maxPoints} điểm) — Tích chọn vào ô Đúng hoặc Sai cho từng phát biểu
+                            </div>
+                            {parsedTfQs.map((tfQ, qIdx) => (
+                              <TrueFalseTable
+                                key={`${ep.id}-${qIdx}`}
+                                questionLabel={tfQ.label}
+                                stem={tfQ.stem}
+                                statements={tfQ.statements}
+                                choices={grid[qIdx] || []}
+                                onSelect={(sIdx, val) => {
+                                  const nextGrid = grid.map((r) => [...r]);
+                                  nextGrid[qIdx][sIdx] = val;
+                                  const serialized = serializeTrueFalseGrid(parsedTfQs, nextGrid);
+                                  setEssayAnswers((prev) => ({ ...prev, [ep.id]: serialized }));
+                                }}
+                              />
+                            ))}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={ep.id}
+                          className="rounded-xl border border-indigo-200 bg-indigo-50/35 p-4 space-y-2.5"
+                        >
+                          <div className="text-sm text-slate-900 whitespace-pre-wrap">
+                            <MathText text={ep.prompt} />
+                          </div>
+                          <textarea
+                            rows={3}
+                            value={essayAnswers[ep.id] || ''}
+                            onChange={(e) =>
+                              setEssayAnswers((prev) => ({ ...prev, [ep.id]: e.target.value }))
+                            }
+                            placeholder="Ghi đáp án Đúng (Đ) / Sai (S) cho từng câu a, b, c, d (VD: Câu 1: a-Đ, b-S, c-Đ, d-S)..."
+                            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={ep.id}
+                        className="rounded-xl border border-amber-200 bg-slate-50/70 p-4 space-y-3"
+                      >
+                        <div className="text-sm text-slate-900 whitespace-pre-wrap">
+                          <strong className="text-amber-800">
+                            Bài Tự luận ({ep.maxPoints} điểm):{' '}
+                          </strong>
+                          <MathText text={ep.prompt} className="inline" />
+                        </div>
+
+                        <EssayWorkUploader
+                          attachments={epFiles}
+                          totalUsedBytesAllSections={totalEssayBytes}
+                          onChange={(nextFiles) => {
+                            setEssayAttachments((prev) => ({ ...prev, [ep.id]: nextFiles }));
+                            if (nextFiles.length > 0) setSubmitBlockingMsg('');
+                          }}
+                        />
+
+                        <MathFormulaInput
+                          multiline
+                          compact
+                          rows={3}
+                          value={essayAnswers[ep.id] || ''}
+                          onChange={(nextVal) =>
+                            setEssayAnswers((prev) => ({ ...prev, [ep.id]: nextVal }))
+                          }
+                          placeholder="Ghi chú thêm hoặc gõ tóm tắt lời giải (không bắt buộc sau khi đã tải ảnh/tệp bài làm lên)..."
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+
+            {submitBlockingMsg && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                <span>{submitBlockingMsg}</span>
               </div>
             )}
 
