@@ -24,6 +24,11 @@ import type {
   HomeroomClass,
   HomeroomStudent,
   MoetRating,
+  OnlineExamAttempt,
+  OnlineExamCategory,
+  OnlineExamMode,
+  OnlineExamRoom,
+  OnlineExamRoomStatus,
   Question,
   SlideVisualSpec,
   SubjectGradebookClass,
@@ -1227,4 +1232,349 @@ export async function deleteFirestoreGradebookStudent(
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// ================================
+// ONLINE EXAM ROOMS (PHÒNG THI TRỰC TUYẾN)
+// ================================
+function mapFirestoreExamRoom(id: string, d: Record<string, unknown>): OnlineExamRoom {
+  const category: OnlineExamCategory =
+    d.category === 'quick_test' || d.category === 'midterm_final' || d.category === 'thpt_qg'
+      ? d.category
+      : 'midterm_final';
+  const mode: OnlineExamMode = d.mode === 'exam' ? 'exam' : 'practice';
+  const status: OnlineExamRoomStatus =
+    d.status === 'waiting' || d.status === 'closed' ? d.status : 'open';
+
+  return {
+    id,
+    title: String(d.title || ''),
+    category,
+    mode,
+    grade: (d.grade === '10' || d.grade === '11' ? d.grade : '12') as OnlineExamRoom['grade'],
+    targetClass: String(d.targetClass || 'Tất cả'),
+    termLabel: String(d.termLabel || 'Ôn thi'),
+    examId: String(d.examId || ''),
+    examTitle: String(d.examTitle || ''),
+    questionIds: Array.isArray(d.questionIds) ? d.questionIds.map(String) : [],
+    durationMinutes: Number(d.durationMinutes ?? 45),
+    accessCode: String(d.accessCode || ''),
+    shuffleQuestions: Boolean(d.shuffleQuestions),
+    shuffleOptions: Boolean(d.shuffleOptions),
+    allowRetake: Boolean(d.allowRetake),
+    showSolutionsAfterSubmit: d.showSolutionsAfterSubmit !== false,
+    detectTabSwitch: Boolean(d.detectTabSwitch),
+    status,
+    scheduledStartAt: d.scheduledStartAt ? String(d.scheduledStartAt) : undefined,
+    scheduledEndAt: d.scheduledEndAt ? String(d.scheduledEndAt) : undefined,
+    startedAt: d.startedAt ? String(d.startedAt) : undefined,
+    instructions: String(d.instructions || ''),
+    createdBy: String(d.createdBy || ''),
+    createdByName: String(d.createdByName || 'Giáo viên'),
+    createdAt: tsToIso(d.createdAt),
+  };
+}
+
+function mapFirestoreExamRoomAttempt(id: string, roomId: string, d: Record<string, unknown>): OnlineExamAttempt {
+  return {
+    id,
+    roomId: String(d.roomId || roomId),
+    roomOwnerId: String(d.roomOwnerId || ''),
+    roomTitle: String(d.roomTitle || ''),
+    examId: String(d.examId || ''),
+    studentId: String(d.studentId || ''),
+    studentName: String(d.studentName || 'Học sinh'),
+    studentClass: String(d.studentClass || ''),
+    attemptNumber: Number(d.attemptNumber ?? 1),
+    answers: (d.answers as OnlineExamAttempt['answers']) || {},
+    essayAttachments: (d.essayAttachments as OnlineExamAttempt['essayAttachments']) || undefined,
+    part1Score: Number(d.part1Score ?? 0),
+    part1Max: Number(d.part1Max ?? 0),
+    part2Score: Number(d.part2Score ?? 0),
+    part2Max: Number(d.part2Max ?? 0),
+    part3Score: Number(d.part3Score ?? 0),
+    part3Max: Number(d.part3Max ?? 0),
+    part4Score: Number(d.part4Score ?? 0),
+    part4Max: Number(d.part4Max ?? 0),
+    essayScores: (d.essayScores as Record<string, number>) || {},
+    essayFeedback: String(d.essayFeedback || ''),
+    totalScore: Number(d.totalScore ?? 0),
+    maxTotalScore: Number(d.maxTotalScore ?? 10),
+    correctCount: Number(d.correctCount ?? 0),
+    totalQuestions: Number(d.totalQuestions ?? 1),
+    durationUsedSec: Number(d.durationUsedSec ?? 0),
+    tabSwitchCount: Number(d.tabSwitchCount ?? 0),
+    autoSubmitted: Boolean(d.autoSubmitted),
+    status: d.status === 'pending_grading' ? 'pending_grading' : 'graded',
+    submittedAt: tsToIso(d.submittedAt),
+    gradedAt: d.gradedAt ? tsToIso(d.gradedAt) : undefined,
+  };
+}
+
+export async function listFirestoreExamRooms(): Promise<OnlineExamRoom[]> {
+  const path = 'examRooms';
+  try {
+    const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(150));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((docSnap) => mapFirestoreExamRoom(docSnap.id, docSnap.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveFirestoreExamRoom(
+  room: Omit<OnlineExamRoom, 'id' | 'createdAt'>
+): Promise<OnlineExamRoom> {
+  const id = makeId('room');
+  const path = `examRooms/${id}`;
+  const cleanTitle = room.title.trim().slice(0, 240) || 'Phòng thi trực tuyến';
+  const cleanTargetClass = room.targetClass.trim().slice(0, 40) || 'Tất cả';
+  const cleanTermLabel = room.termLabel.trim().slice(0, 80) || 'Ôn thi';
+  const cleanExamTitle = room.examTitle.trim().slice(0, 240) || cleanTitle;
+  const cleanCode = room.accessCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+  const cleanDuration = Math.min(240, Math.max(5, Math.round(Number(room.durationMinutes) || 20)));
+  const cleanInstructions = (room.instructions || '').trim().slice(0, 1000);
+  const cleanCreatorName = (room.createdByName || 'Giáo viên').trim().slice(0, 120);
+  const cleanQuestionIds = room.questionIds.filter(Boolean).slice(0, 100);
+
+  const payload: Record<string, unknown> = {
+    id,
+    title: cleanTitle,
+    category: room.category,
+    mode: room.mode,
+    grade: room.grade,
+    targetClass: cleanTargetClass,
+    termLabel: cleanTermLabel,
+    examId: room.examId,
+    examTitle: cleanExamTitle,
+    questionIds: cleanQuestionIds,
+    durationMinutes: cleanDuration,
+    accessCode: cleanCode,
+    shuffleQuestions: Boolean(room.shuffleQuestions),
+    shuffleOptions: Boolean(room.shuffleOptions),
+    allowRetake: Boolean(room.allowRetake),
+    showSolutionsAfterSubmit: Boolean(room.showSolutionsAfterSubmit),
+    detectTabSwitch: Boolean(room.detectTabSwitch),
+    status: room.status,
+    instructions: cleanInstructions,
+    createdBy: room.createdBy,
+    createdByName: cleanCreatorName,
+    createdAt: serverTimestamp(),
+  };
+  if (room.scheduledStartAt) payload.scheduledStartAt = room.scheduledStartAt.slice(0, 40);
+  if (room.scheduledEndAt) payload.scheduledEndAt = room.scheduledEndAt.slice(0, 40);
+  if (room.startedAt) payload.startedAt = room.startedAt.slice(0, 40);
+
+  try {
+    await setDoc(doc(db, 'examRooms', id), payload);
+    return {
+      ...room,
+      id,
+      title: cleanTitle,
+      targetClass: cleanTargetClass,
+      termLabel: cleanTermLabel,
+      examTitle: cleanExamTitle,
+      questionIds: cleanQuestionIds,
+      durationMinutes: cleanDuration,
+      accessCode: cleanCode,
+      instructions: cleanInstructions,
+      createdByName: cleanCreatorName,
+      createdAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateFirestoreExamRoom(
+  roomId: string,
+  patch: Partial<
+    Pick<
+      OnlineExamRoom,
+      | 'title'
+      | 'category'
+      | 'mode'
+      | 'targetClass'
+      | 'termLabel'
+      | 'durationMinutes'
+      | 'accessCode'
+      | 'shuffleQuestions'
+      | 'shuffleOptions'
+      | 'allowRetake'
+      | 'showSolutionsAfterSubmit'
+      | 'detectTabSwitch'
+      | 'status'
+      | 'scheduledStartAt'
+      | 'scheduledEndAt'
+      | 'startedAt'
+      | 'instructions'
+    >
+  >
+): Promise<void> {
+  const path = `examRooms/${roomId}`;
+  const cleanPatch: Record<string, unknown> = {};
+  if (patch.title !== undefined) cleanPatch.title = patch.title.trim().slice(0, 240);
+  if (patch.category !== undefined) cleanPatch.category = patch.category;
+  if (patch.mode !== undefined) cleanPatch.mode = patch.mode;
+  if (patch.targetClass !== undefined) cleanPatch.targetClass = patch.targetClass.trim().slice(0, 40);
+  if (patch.termLabel !== undefined) cleanPatch.termLabel = patch.termLabel.trim().slice(0, 80);
+  if (patch.durationMinutes !== undefined) {
+    cleanPatch.durationMinutes = Math.min(240, Math.max(5, Math.round(Number(patch.durationMinutes) || 20)));
+  }
+  if (patch.accessCode !== undefined) {
+    cleanPatch.accessCode = patch.accessCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+  }
+  if (patch.shuffleQuestions !== undefined) cleanPatch.shuffleQuestions = Boolean(patch.shuffleQuestions);
+  if (patch.shuffleOptions !== undefined) cleanPatch.shuffleOptions = Boolean(patch.shuffleOptions);
+  if (patch.allowRetake !== undefined) cleanPatch.allowRetake = Boolean(patch.allowRetake);
+  if (patch.showSolutionsAfterSubmit !== undefined) {
+    cleanPatch.showSolutionsAfterSubmit = Boolean(patch.showSolutionsAfterSubmit);
+  }
+  if (patch.detectTabSwitch !== undefined) cleanPatch.detectTabSwitch = Boolean(patch.detectTabSwitch);
+  if (patch.status !== undefined) cleanPatch.status = patch.status;
+  if (patch.scheduledStartAt !== undefined) cleanPatch.scheduledStartAt = patch.scheduledStartAt.slice(0, 40);
+  if (patch.scheduledEndAt !== undefined) cleanPatch.scheduledEndAt = patch.scheduledEndAt.slice(0, 40);
+  if (patch.startedAt !== undefined) cleanPatch.startedAt = patch.startedAt.slice(0, 40);
+  if (patch.instructions !== undefined) cleanPatch.instructions = patch.instructions.trim().slice(0, 1000);
+
+  try {
+    await updateDoc(doc(db, 'examRooms', roomId), cleanPatch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteFirestoreExamRoom(roomId: string, ownerId: string): Promise<void> {
+  const path = `examRooms/${roomId}`;
+  try {
+    const q = query(
+      collection(db, 'examRooms', roomId, 'attempts'),
+      where('roomOwnerId', '==', ownerId),
+      limit(300)
+    );
+    const snap = await getDocs(q).catch(() => null);
+    if (snap && snap.docs.length > 0) {
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+    await deleteDoc(doc(db, 'examRooms', roomId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function listFirestoreExamRoomAttemptsForTeacher(
+  roomId: string,
+  ownerId: string
+): Promise<OnlineExamAttempt[]> {
+  const path = `examRooms/${roomId}/attempts`;
+  try {
+    const q = query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(300));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listFirestoreExamRoomAttemptsForStudent(
+  roomId: string,
+  studentId: string
+): Promise<OnlineExamAttempt[]> {
+  const path = `examRooms/${roomId}/attempts`;
+  try {
+    const q = query(collection(db, path), where('studentId', '==', studentId), limit(50));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.attemptNumber - b.attemptNumber);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveFirestoreExamRoomAttempt(
+  attempt: Omit<OnlineExamAttempt, 'id' | 'submittedAt'>,
+  singleAttemptMode: boolean
+): Promise<OnlineExamAttempt> {
+  const attemptId = singleAttemptMode
+    ? attempt.studentId
+    : `${attempt.studentId}_lan_${attempt.attemptNumber}_${Date.now().toString(36).slice(-4)}`;
+  const path = `examRooms/${attempt.roomId}/attempts/${attemptId}`;
+
+  const payload: Record<string, unknown> = {
+    id: attemptId,
+    roomId: attempt.roomId,
+    roomOwnerId: attempt.roomOwnerId,
+    roomTitle: attempt.roomTitle.trim().slice(0, 240) || 'Phòng thi',
+    examId: attempt.examId,
+    studentId: attempt.studentId,
+    studentName: attempt.studentName.trim().slice(0, 120) || 'Học sinh',
+    studentClass: (attempt.studentClass || '').trim().slice(0, 32),
+    attemptNumber: Math.max(1, Math.min(200, Math.round(attempt.attemptNumber || 1))),
+    answers: attempt.answers || {},
+    part1Score: Math.max(0, Math.min(100, Number(attempt.part1Score || 0))),
+    part1Max: Math.max(0, Math.min(100, Number(attempt.part1Max || 0))),
+    part2Score: Math.max(0, Math.min(100, Number(attempt.part2Score || 0))),
+    part2Max: Math.max(0, Math.min(100, Number(attempt.part2Max || 0))),
+    part3Score: Math.max(0, Math.min(100, Number(attempt.part3Score || 0))),
+    part3Max: Math.max(0, Math.min(100, Number(attempt.part3Max || 0))),
+    part4Score: Math.max(0, Math.min(100, Number(attempt.part4Score || 0))),
+    part4Max: Math.max(0, Math.min(100, Number(attempt.part4Max || 0))),
+    essayScores: attempt.essayScores || {},
+    essayFeedback: (attempt.essayFeedback || '').slice(0, 2000),
+    totalScore: Math.max(0, Math.min(100, Number(attempt.totalScore || 0))),
+    maxTotalScore: Math.max(1, Math.min(100, Number(attempt.maxTotalScore || 10))),
+    correctCount: Math.max(0, Math.round(attempt.correctCount || 0)),
+    totalQuestions: Math.max(1, Math.round(attempt.totalQuestions || 1)),
+    durationUsedSec: Math.max(0, Math.min(86400, Math.round(attempt.durationUsedSec || 0))),
+    tabSwitchCount: Math.max(0, Math.min(500, Math.round(attempt.tabSwitchCount || 0))),
+    autoSubmitted: Boolean(attempt.autoSubmitted),
+    status: attempt.status,
+    submittedAt: serverTimestamp(),
+  };
+
+  if (attempt.essayAttachments && Object.keys(attempt.essayAttachments).length > 0) {
+    payload.essayAttachments = attempt.essayAttachments;
+  }
+
+  try {
+    await setDoc(doc(db, 'examRooms', attempt.roomId, 'attempts', attemptId), payload);
+    return {
+      ...attempt,
+      id: attemptId,
+      submittedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function gradeFirestoreExamRoomAttempt(
+  roomId: string,
+  attemptId: string,
+  essayScores: Record<string, number>,
+  part4Score: number,
+  essayFeedback: string,
+  totalScore: number
+): Promise<void> {
+  const path = `examRooms/${roomId}/attempts/${attemptId}`;
+  try {
+    await updateDoc(doc(db, 'examRooms', roomId, 'attempts', attemptId), {
+      essayScores,
+      part4Score: Math.max(0, Math.min(100, Number(part4Score || 0))),
+      essayFeedback: essayFeedback.slice(0, 2000),
+      totalScore: Math.max(0, Math.min(100, Number(totalScore || 0))),
+      status: 'graded',
+      gradedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 

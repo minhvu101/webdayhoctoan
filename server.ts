@@ -64,6 +64,11 @@ import type {
   MaterialCategory,
   MatrixRow,
   MoetRating,
+  OnlineExamAttempt,
+  OnlineExamCategory,
+  OnlineExamMode,
+  OnlineExamRoom,
+  OnlineExamRoomStatus,
   Question,
   QuestionType,
   ReferenceDocumentInput,
@@ -75,7 +80,7 @@ import type {
   Submission,
   TrueFalseStatement,
 } from './src/types.ts';
-import { isShortAnswerMatch } from './src/lib/examGrading.ts';
+import { gradeFourPartExam, isShortAnswerMatch } from './src/lib/examGrading.ts';
 
 // Lazy-load heavy server modules (exceljs, docx, mammoth, pptxgenjs, jszip, @google/genai)
 // on first API use so cold-start boot binds port 3000 in <400ms with minimal memory.
@@ -87,6 +92,7 @@ type ExportPptxModule = typeof import('./server/exportPptx.ts');
 type ExportHtmlModule = typeof import('./server/exportHtml.ts');
 type PptxParserModule = typeof import('./server/pptxParser.ts');
 type GradebookExcelModule = typeof import('./server/gradebookExcel.ts');
+type OnlineExamExcelModule = typeof import('./server/onlineExamExcel.ts');
 type VnEduSyncModule = typeof import('./server/vneduSync.ts');
 
 let _geminiMod: Promise<GeminiModule> | null = null;
@@ -105,8 +111,14 @@ let _pptxParserMod: Promise<PptxParserModule> | null = null;
 const loadPptxParser = () => (_pptxParserMod ??= import('./server/pptxParser.ts'));
 let _gradebookExcelMod: Promise<GradebookExcelModule> | null = null;
 const loadGradebookExcel = () => (_gradebookExcelMod ??= import('./server/gradebookExcel.ts'));
+let _onlineExamExcelMod: Promise<OnlineExamExcelModule> | null = null;
+const loadOnlineExamExcel = () => (_onlineExamExcelMod ??= import('./server/onlineExamExcel.ts'));
 let _vneduSyncMod: Promise<VnEduSyncModule> | null = null;
 const loadVnEduSync = () => (_vneduSyncMod ??= import('./server/vneduSync.ts'));
+
+const exportOnlineExamRoomExcel = async (
+  ...args: Parameters<OnlineExamExcelModule['exportOnlineExamRoomExcel']>
+) => (await loadOnlineExamExcel()).exportOnlineExamRoomExcel(...args);
 
 const chatWithMathAI = async (...args: Parameters<GeminiModule['chatWithMathAI']>) =>
   (await loadGemini()).chatWithMathAI(...args);
@@ -4152,6 +4164,320 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Lỗi xuất tệp Excel sổ điểm GVBM.',
+      });
+    }
+  });
+
+  // ==========================================
+  // 7C. ONLINE EXAM ROOMS (PHÒNG THI TRỰC TUYẾN)
+  // ==========================================
+  app.get('/api/exam-rooms', (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    const uid = req.user?.id;
+    const isTeacherUser = req.user?.role === 'teacher';
+
+    const rooms = db.onlineExamRooms.map((room) => {
+      const roomAttempts = db.onlineExamAttempts!.filter((a) => a.roomId === room.id);
+      const myAttempts = uid
+        ? roomAttempts
+            .filter((a) => a.studentId === uid)
+            .sort((a, b) => a.attemptNumber - b.attemptNumber)
+        : [];
+      return {
+        ...room,
+        attemptCount: roomAttempts.length,
+        uniqueStudentCount: new Set(roomAttempts.map((a) => a.studentId)).size,
+        myAttempts,
+        ...(isTeacherUser ? { attempts: roomAttempts } : {}),
+      };
+    });
+
+    res.json({ rooms });
+  });
+
+  app.post('/api/exam-rooms', requireTeacher, (req: AuthedRequest, res) => {
+    const body = (req.body || {}) as Partial<OnlineExamRoom>;
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+
+    const title = String(body.title || '').trim().slice(0, 240);
+    const questionIds = Array.isArray(body.questionIds)
+      ? body.questionIds.map(String).filter(Boolean).slice(0, 100)
+      : [];
+    if (!title || questionIds.length === 0) {
+      res.status(400).json({ error: 'Vui lòng nhập tên phòng thi và chọn đề thi có câu hỏi.' });
+      return;
+    }
+
+    const category: OnlineExamCategory =
+      body.category === 'quick_test' || body.category === 'midterm_final' || body.category === 'thpt_qg'
+        ? body.category
+        : 'midterm_final';
+    const mode: OnlineExamMode = body.mode === 'exam' ? 'exam' : 'practice';
+    const status: OnlineExamRoomStatus =
+      body.status === 'waiting' || body.status === 'closed' ? body.status : 'open';
+    const grade: GradeLevel = body.grade === '10' || body.grade === '11' ? body.grade : '12';
+    const durationMinutes = Math.min(240, Math.max(5, Math.round(Number(body.durationMinutes) || 20)));
+
+    const room: OnlineExamRoom = {
+      id: `room_${crypto.randomBytes(5).toString('hex')}`,
+      title,
+      category,
+      mode,
+      grade,
+      targetClass: String(body.targetClass || 'Tất cả').trim().slice(0, 40) || 'Tất cả',
+      termLabel: String(body.termLabel || 'Ôn thi').trim().slice(0, 80) || 'Ôn thi',
+      examId: String(body.examId || `exam_${crypto.randomBytes(4).toString('hex')}`).slice(0, 128),
+      examTitle: String(body.examTitle || title).trim().slice(0, 240),
+      questionIds,
+      durationMinutes,
+      accessCode: String(body.accessCode || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 16),
+      shuffleQuestions: Boolean(body.shuffleQuestions),
+      shuffleOptions: Boolean(body.shuffleOptions),
+      allowRetake: Boolean(body.allowRetake),
+      showSolutionsAfterSubmit: body.showSolutionsAfterSubmit !== false,
+      detectTabSwitch: Boolean(body.detectTabSwitch),
+      status,
+      scheduledStartAt: body.scheduledStartAt ? String(body.scheduledStartAt).slice(0, 40) : undefined,
+      scheduledEndAt: body.scheduledEndAt ? String(body.scheduledEndAt).slice(0, 40) : undefined,
+      startedAt: status === 'open' ? new Date().toISOString() : undefined,
+      instructions: String(body.instructions || '').trim().slice(0, 1000),
+      createdBy: req.user!.id,
+      createdByName: req.user!.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    db.onlineExamRooms.unshift(room);
+    saveDb(db);
+    res.status(201).json({ room });
+  });
+
+  app.patch('/api/exam-rooms/:roomId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    const room = db.onlineExamRooms.find((r) => r.id === req.params.roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
+      return;
+    }
+    const isAdminUser = req.user!.email?.toLowerCase() === 'minhvu101@gmail.com';
+    if (room.createdBy !== req.user!.id && !isAdminUser) {
+      res.status(403).json({ error: 'Chỉ giáo viên tạo phòng mới có quyền điều chỉnh.' });
+      return;
+    }
+
+    const patch = (req.body || {}) as Partial<OnlineExamRoom>;
+    if (patch.title !== undefined) room.title = String(patch.title).trim().slice(0, 240) || room.title;
+    if (patch.status === 'waiting' || patch.status === 'open' || patch.status === 'closed') {
+      room.status = patch.status;
+    }
+    if (patch.startedAt !== undefined) room.startedAt = String(patch.startedAt).slice(0, 40);
+    if (patch.durationMinutes !== undefined) {
+      room.durationMinutes = Math.min(240, Math.max(5, Math.round(Number(patch.durationMinutes) || room.durationMinutes)));
+    }
+    if (patch.accessCode !== undefined) {
+      room.accessCode = String(patch.accessCode).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+    }
+    if (patch.allowRetake !== undefined) room.allowRetake = Boolean(patch.allowRetake);
+    if (patch.showSolutionsAfterSubmit !== undefined) {
+      room.showSolutionsAfterSubmit = Boolean(patch.showSolutionsAfterSubmit);
+    }
+    if (patch.detectTabSwitch !== undefined) room.detectTabSwitch = Boolean(patch.detectTabSwitch);
+    if (patch.instructions !== undefined) room.instructions = String(patch.instructions).trim().slice(0, 1000);
+
+    saveDb(db);
+    res.json({ room });
+  });
+
+  app.delete('/api/exam-rooms/:roomId', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    const idx = db.onlineExamRooms.findIndex((r) => r.id === req.params.roomId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
+      return;
+    }
+    const isAdminUser = req.user!.email?.toLowerCase() === 'minhvu101@gmail.com';
+    if (db.onlineExamRooms[idx].createdBy !== req.user!.id && !isAdminUser) {
+      res.status(403).json({ error: 'Chỉ giáo viên tạo phòng mới được xóa.' });
+      return;
+    }
+    const [removed] = db.onlineExamRooms.splice(idx, 1);
+    db.onlineExamAttempts = db.onlineExamAttempts.filter((a) => a.roomId !== removed.id);
+    saveDb(db);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/exam-rooms/:roomId/attempts', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    const roomId = req.params.roomId;
+    const allForRoom = db.onlineExamAttempts.filter((a) => a.roomId === roomId);
+    const filtered =
+      req.user!.role === 'teacher'
+        ? allForRoom
+        : allForRoom.filter((a) => a.studentId === req.user!.id);
+    res.json({ attempts: filtered });
+  });
+
+  app.post('/api/exam-rooms/:roomId/attempts', requireAuth, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    const room = db.onlineExamRooms.find((r) => r.id === req.params.roomId);
+    if (!room) {
+      res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
+      return;
+    }
+
+    const existingMine = db.onlineExamAttempts.filter(
+      (a) => a.roomId === room.id && a.studentId === req.user!.id
+    );
+    if (!room.allowRetake && existingMine.length > 0) {
+      res.status(409).json({ error: 'Phòng thi này chỉ cho phép làm 1 lượt duy nhất.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      answers?: Record<string, number | string | Array<boolean | null>>;
+      essayAttachments?: Record<string, EssayAttachment[]>;
+      durationUsedSec?: number;
+      tabSwitchCount?: number;
+      autoSubmitted?: boolean;
+      studentClass?: string;
+    };
+
+    const qMap = new Map(db.questions.map((q) => [q.id, q]));
+    const roomQuestions = room.questionIds
+      .map((id) => qMap.get(id))
+      .filter((q): q is Question => Boolean(q));
+
+    const answers = body.answers || {};
+    const gradeRes = gradeFourPartExam(roomQuestions, answers);
+    const attemptNumber = existingMine.length + 1;
+
+    const attempt: OnlineExamAttempt = {
+      id: `att_${crypto.randomBytes(5).toString('hex')}`,
+      roomId: room.id,
+      roomOwnerId: room.createdBy,
+      roomTitle: room.title,
+      examId: room.examId,
+      studentId: req.user!.id,
+      studentName: req.user!.name,
+      studentClass: (body.studentClass || req.user!.className || room.targetClass || '').slice(0, 32),
+      attemptNumber,
+      answers,
+      essayAttachments: body.essayAttachments,
+      part1Score: gradeRes.part1Score,
+      part1Max: gradeRes.part1Max,
+      part2Score: gradeRes.part2Score,
+      part2Max: gradeRes.part2Max,
+      part3Score: gradeRes.part3Score,
+      part3Max: gradeRes.part3Max,
+      part4Score: gradeRes.part4Score,
+      part4Max: gradeRes.part4Max,
+      essayScores: {},
+      essayFeedback: '',
+      totalScore: gradeRes.totalScore,
+      maxTotalScore: gradeRes.maxTotalScore,
+      correctCount: gradeRes.correctCount,
+      totalQuestions: gradeRes.totalQuestions,
+      durationUsedSec: Math.max(0, Math.min(86400, Math.round(Number(body.durationUsedSec) || 0))),
+      tabSwitchCount: Math.max(0, Math.min(500, Math.round(Number(body.tabSwitchCount) || 0))),
+      autoSubmitted: Boolean(body.autoSubmitted),
+      status: gradeRes.status,
+      submittedAt: new Date().toISOString(),
+    };
+
+    db.onlineExamAttempts.unshift(attempt);
+    saveDb(db);
+    res.status(201).json({ attempt });
+  });
+
+  app.post('/api/exam-rooms/:roomId/attempts/:attemptId/grade', requireTeacher, (req: AuthedRequest, res) => {
+    const db = getDb();
+    db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    const attempt = db.onlineExamAttempts.find(
+      (a) => a.roomId === req.params.roomId && a.id === req.params.attemptId
+    );
+    if (!attempt) {
+      res.status(404).json({ error: 'Không tìm thấy bài làm của học sinh.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      essayScores?: Record<string, number>;
+      part4Score?: number;
+      essayFeedback?: string;
+    };
+    const essayScores = body.essayScores || {};
+    const part4Score =
+      typeof body.part4Score === 'number'
+        ? Math.max(0, Math.min(attempt.part4Max || 10, body.part4Score))
+        : Object.values(essayScores).reduce((acc, v) => acc + (Number(v) || 0), 0);
+
+    attempt.essayScores = essayScores;
+    attempt.part4Score = Number(part4Score.toFixed(2));
+    attempt.essayFeedback = String(body.essayFeedback || '').slice(0, 2000);
+    attempt.totalScore = Number(
+      (attempt.part1Score + attempt.part2Score + attempt.part3Score + attempt.part4Score).toFixed(2)
+    );
+    attempt.status = 'graded';
+    attempt.gradedAt = new Date().toISOString();
+    saveDb(db);
+    res.json({ attempt });
+  });
+
+  app.post('/api/exam-rooms/:roomId/export-excel', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        room?: OnlineExamRoom;
+        attempts?: OnlineExamAttempt[];
+        questions?: Question[];
+      };
+      const db = getDb();
+      db.onlineExamRooms = db.onlineExamRooms ?? [];
+      db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+
+      const room =
+        body.room ?? db.onlineExamRooms.find((r) => r.id === req.params.roomId) ?? null;
+      if (!room) {
+        res.status(404).json({ error: 'Không tìm thấy thông tin phòng thi để xuất Excel.' });
+        return;
+      }
+
+      const attempts = Array.isArray(body.attempts)
+        ? body.attempts
+        : db.onlineExamAttempts.filter((a) => a.roomId === room.id);
+
+      const qMap = new Map(db.questions.map((q) => [q.id, q]));
+      const questions = Array.isArray(body.questions)
+        ? body.questions
+        : room.questionIds.map((id) => qMap.get(id)).filter((q): q is Question => Boolean(q));
+
+      const buffer = await exportOnlineExamRoomExcel({ room, attempts, questions });
+      const safeName = (room.targetClass || room.grade || 'Lop')
+        .replace(/[^a-zA-Z0-9_-]/g, '');
+
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="BangDiem-PhongThi-${safeName}-${room.durationMinutes}p.xlsx"`
+      );
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi xuất tệp Excel bảng điểm phòng thi.',
       });
     }
   });

@@ -313,6 +313,72 @@ service cloud.firestore {
         (!('gradedAt' in data) || data.gradedAt is timestamp);
     }
 
+    function isValidExamRoom(data, roomId) {
+      return data.keys().hasAll(['id', 'title', 'category', 'mode', 'grade', 'targetClass', 'termLabel', 'examId', 'examTitle', 'questionIds', 'durationMinutes', 'accessCode', 'shuffleQuestions', 'shuffleOptions', 'allowRetake', 'showSolutionsAfterSubmit', 'detectTabSwitch', 'status', 'instructions', 'createdBy', 'createdByName', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'title', 'category', 'mode', 'grade', 'targetClass', 'termLabel', 'examId', 'examTitle', 'questionIds', 'durationMinutes', 'accessCode', 'shuffleQuestions', 'shuffleOptions', 'allowRetake', 'showSolutionsAfterSubmit', 'detectTabSwitch', 'status', 'scheduledStartAt', 'scheduledEndAt', 'startedAt', 'instructions', 'createdBy', 'createdByName', 'createdAt']) &&
+        data.id == roomId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.category in ['quick_test', 'midterm_final', 'thpt_qg'] &&
+        data.mode in ['exam', 'practice'] &&
+        data.grade in ['10', '11', '12'] &&
+        data.targetClass is string && data.targetClass.size() >= 1 && data.targetClass.size() <= 40 &&
+        data.termLabel is string && data.termLabel.size() >= 1 && data.termLabel.size() <= 80 &&
+        isValidId(data.examId) &&
+        data.examTitle is string && data.examTitle.size() >= 1 && data.examTitle.size() <= 240 &&
+        data.questionIds is list && data.questionIds.size() >= 1 && data.questionIds.size() <= 100 && data.questionIds[0] is string &&
+        data.durationMinutes is int && data.durationMinutes >= 5 && data.durationMinutes <= 240 &&
+        data.accessCode is string && data.accessCode.size() <= 16 &&
+        data.shuffleQuestions is bool &&
+        data.shuffleOptions is bool &&
+        data.allowRetake is bool &&
+        data.showSolutionsAfterSubmit is bool &&
+        data.detectTabSwitch is bool &&
+        data.status in ['waiting', 'open', 'closed'] &&
+        (!('scheduledStartAt' in data) || (data.scheduledStartAt is string && data.scheduledStartAt.size() <= 40)) &&
+        (!('scheduledEndAt' in data) || (data.scheduledEndAt is string && data.scheduledEndAt.size() <= 40)) &&
+        (!('startedAt' in data) || (data.startedAt is string && data.startedAt.size() <= 40)) &&
+        data.instructions is string && data.instructions.size() <= 1000 &&
+        isValidId(data.createdBy) &&
+        data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidExamRoomAttempt(data, roomId, attemptId) {
+      return data.keys().hasAll(['id', 'roomId', 'roomOwnerId', 'roomTitle', 'examId', 'studentId', 'studentName', 'studentClass', 'attemptNumber', 'answers', 'part1Score', 'part1Max', 'part2Score', 'part2Max', 'part3Score', 'part3Max', 'part4Score', 'part4Max', 'essayScores', 'essayFeedback', 'totalScore', 'maxTotalScore', 'correctCount', 'totalQuestions', 'durationUsedSec', 'tabSwitchCount', 'autoSubmitted', 'status', 'submittedAt']) &&
+        data.keys().hasOnly(['id', 'roomId', 'roomOwnerId', 'roomTitle', 'examId', 'studentId', 'studentName', 'studentClass', 'attemptNumber', 'answers', 'essayAttachments', 'part1Score', 'part1Max', 'part2Score', 'part2Max', 'part3Score', 'part3Max', 'part4Score', 'part4Max', 'essayScores', 'essayFeedback', 'totalScore', 'maxTotalScore', 'correctCount', 'totalQuestions', 'durationUsedSec', 'tabSwitchCount', 'autoSubmitted', 'status', 'submittedAt', 'gradedAt']) &&
+        data.id == attemptId &&
+        data.roomId == roomId &&
+        isValidId(data.roomOwnerId) &&
+        data.roomTitle is string && data.roomTitle.size() >= 1 && data.roomTitle.size() <= 240 &&
+        isValidId(data.examId) &&
+        isValidId(data.studentId) &&
+        data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120 &&
+        data.studentClass is string && data.studentClass.size() <= 32 &&
+        data.attemptNumber is int && data.attemptNumber >= 1 && data.attemptNumber <= 200 &&
+        data.answers is map &&
+        (!('essayAttachments' in data) || data.essayAttachments is map) &&
+        data.part1Score is number && data.part1Score >= 0 && data.part1Score <= 100 &&
+        data.part1Max is number && data.part1Max >= 0 && data.part1Max <= 100 &&
+        data.part2Score is number && data.part2Score >= 0 && data.part2Score <= 100 &&
+        data.part2Max is number && data.part2Max >= 0 && data.part2Max <= 100 &&
+        data.part3Score is number && data.part3Score >= 0 && data.part3Score <= 100 &&
+        data.part3Max is number && data.part3Max >= 0 && data.part3Max <= 100 &&
+        data.part4Score is number && data.part4Score >= 0 && data.part4Score <= 100 &&
+        data.part4Max is number && data.part4Max >= 0 && data.part4Max <= 100 &&
+        data.essayScores is map &&
+        data.essayFeedback is string && data.essayFeedback.size() <= 2000 &&
+        data.totalScore is number && data.totalScore >= 0 && data.totalScore <= 100 &&
+        data.maxTotalScore is number && data.maxTotalScore >= 1 && data.maxTotalScore <= 100 &&
+        data.correctCount is int && data.correctCount >= 0 &&
+        data.totalQuestions is int && data.totalQuestions >= 1 &&
+        data.durationUsedSec is int && data.durationUsedSec >= 0 && data.durationUsedSec <= 86400 &&
+        data.tabSwitchCount is int && data.tabSwitchCount >= 0 && data.tabSwitchCount <= 500 &&
+        data.autoSubmitted is bool &&
+        data.status in ['pending_grading', 'graded'] &&
+        data.submittedAt is timestamp &&
+        (!('gradedAt' in data) || data.gradedAt is timestamp);
+    }
+
     // Users public profile (no PII)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
@@ -459,6 +525,29 @@ service cloud.firestore {
           (studentId == request.auth.uid && get(/databases/$(database)/documents/classExams/$(classExamId)).data.allowRetake == true && incoming().submittedAt == request.time && incoming().essayScores == existing().essayScores && incoming().part4Score == existing().part4Score && incoming().essayFeedback == existing().essayFeedback && incoming().diff(existing()).affectedKeys().hasOnly(['answers', 'part1Score', 'part2Score', 'part3Score', 'totalScore', 'correctCount', 'durationUsedSec', 'status', 'submittedAt']))
         );
         allow delete: if isAdmin() && isValidId(classExamId) && isValidId(studentId);
+      }
+    }
+
+    // Online Exam Rooms (Phòng Thi Trực Tuyến: Kiểm tra nhanh 15-20p, Giữa/Cuối kỳ, THPT Quốc gia)
+    match /examRooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if isSignedIn() && resource.data.grade in ['10', '11', '12'];
+      allow create: if isVerified() && isValidId(roomId) && isValidExamRoom(incoming(), roomId) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && isTeacher();
+      allow update: if isVerified() && isValidId(roomId) && isValidExamRoom(incoming(), roomId) && (
+        isAdmin() ||
+        (isTeacher() && existing().createdBy == request.auth.uid && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().examId == existing().examId && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'mode', 'targetClass', 'termLabel', 'durationMinutes', 'accessCode', 'shuffleQuestions', 'shuffleOptions', 'allowRetake', 'showSolutionsAfterSubmit', 'detectTabSwitch', 'status', 'scheduledStartAt', 'scheduledEndAt', 'startedAt', 'instructions']))
+      );
+      allow delete: if isValidId(roomId) && (isAdmin() || (isTeacher() && existing().createdBy == request.auth.uid));
+
+      match /attempts/{attemptId} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidId(attemptId) && (existing().studentId == request.auth.uid || get(/databases/$(database)/documents/examRooms/$(roomId)).data.createdBy == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.roomOwnerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(roomId) && isValidId(attemptId) && incoming().studentId == request.auth.uid && isValidExamRoomAttempt(incoming(), roomId, attemptId) && incoming().submittedAt == request.time && exists(/databases/$(database)/documents/examRooms/$(roomId)) && incoming().roomOwnerId == get(/databases/$(database)/documents/examRooms/$(roomId)).data.createdBy;
+        allow update: if isVerified() && isValidId(roomId) && isValidId(attemptId) && isValidExamRoomAttempt(incoming(), roomId, attemptId) && (
+          isAdmin() ||
+          (existing().roomOwnerId == request.auth.uid && isTeacher() && incoming().gradedAt == request.time && incoming().studentId == existing().studentId && incoming().roomOwnerId == existing().roomOwnerId && incoming().submittedAt == existing().submittedAt && incoming().diff(existing()).affectedKeys().hasOnly(['essayScores', 'part4Score', 'essayFeedback', 'totalScore', 'status', 'gradedAt']))
+        );
+        allow delete: if isValidId(roomId) && isValidId(attemptId) && (isAdmin() || (isTeacher() && get(/databases/$(database)/documents/examRooms/$(roomId)).data.createdBy == request.auth.uid));
       }
     }
   }

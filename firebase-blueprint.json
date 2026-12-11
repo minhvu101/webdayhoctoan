@@ -302,6 +302,78 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "gradebookClassId", "teacherId", "studentCode", "fullName", "aiComment", "updatedAt"]
+    },
+    "OnlineExamRoom": {
+      "title": "OnlineExamRoom",
+      "description": "Phòng thi trực tuyến trong Lớp học số (Kiểm tra 15-20 phút, Giữa kỳ/Cuối kỳ, Luyện đề THPT Quốc gia)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "type": "string", "enum": ["quick_test", "midterm_final", "thpt_qg"] },
+        "mode": { "type": "string", "enum": ["exam", "practice"] },
+        "grade": { "type": "string", "enum": ["10", "11", "12"] },
+        "targetClass": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "termLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "examTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "questionIds": { "type": "array" },
+        "durationMinutes": { "type": "integer" },
+        "accessCode": { "type": "string", "maxLength": 16 },
+        "shuffleQuestions": { "type": "boolean" },
+        "shuffleOptions": { "type": "boolean" },
+        "allowRetake": { "type": "boolean" },
+        "showSolutionsAfterSubmit": { "type": "boolean" },
+        "detectTabSwitch": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["waiting", "open", "closed"] },
+        "scheduledStartAt": { "type": "string", "maxLength": 40 },
+        "scheduledEndAt": { "type": "string", "maxLength": 40 },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "instructions": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "mode", "grade", "targetClass", "termLabel", "examId", "examTitle", "questionIds", "durationMinutes", "accessCode", "shuffleQuestions", "shuffleOptions", "allowRetake", "showSolutionsAfterSubmit", "detectTabSwitch", "status", "instructions", "createdBy", "createdByName", "createdAt"]
+    },
+    "OnlineExamAttempt": {
+      "title": "OnlineExamAttempt",
+      "description": "Lượt làm bài và điểm chi tiết 4 phần của học sinh trong Phòng Thi Trực Tuyến",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomOwnerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "studentClass": { "type": "string", "maxLength": 32 },
+        "attemptNumber": { "type": "integer" },
+        "answers": { "type": "object" },
+        "essayAttachments": { "type": "object" },
+        "part1Score": { "type": "number" },
+        "part1Max": { "type": "number" },
+        "part2Score": { "type": "number" },
+        "part2Max": { "type": "number" },
+        "part3Score": { "type": "number" },
+        "part3Max": { "type": "number" },
+        "part4Score": { "type": "number" },
+        "part4Max": { "type": "number" },
+        "essayScores": { "type": "object" },
+        "essayFeedback": { "type": "string", "maxLength": 2000 },
+        "totalScore": { "type": "number" },
+        "maxTotalScore": { "type": "number" },
+        "correctCount": { "type": "integer" },
+        "totalQuestions": { "type": "integer" },
+        "durationUsedSec": { "type": "integer" },
+        "tabSwitchCount": { "type": "integer" },
+        "autoSubmitted": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending_grading", "graded"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "gradedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "roomId", "roomOwnerId", "roomTitle", "examId", "studentId", "studentName", "studentClass", "attemptNumber", "answers", "part1Score", "part1Max", "part2Score", "part2Max", "part3Score", "part3Max", "part4Score", "part4Max", "essayScores", "essayFeedback", "totalScore", "maxTotalScore", "correctCount", "totalQuestions", "durationUsedSec", "tabSwitchCount", "autoSubmitted", "status", "submittedAt"]
     }
   },
   "firestore": {
@@ -364,6 +436,14 @@
     "/classExams/{classExamId}/attempts/{studentId}": {
       "schema": { "$ref": "#/entities/ClassExamAttempt" },
       "description": "Bài làm và bảng điểm chi tiết 4 phần của học sinh trong lớp"
+    },
+    "/examRooms/{roomId}": {
+      "schema": { "$ref": "#/entities/OnlineExamRoom" },
+      "description": "Phòng thi trực tuyến (Kiểm tra 15-20 phút, Giữa kỳ/Cuối kỳ, Luyện đề THPT Quốc gia)"
+    },
+    "/examRooms/{roomId}/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/OnlineExamAttempt" },
+      "description": "Bài làm, điểm số và lịch sử luyện thi của học sinh trong Phòng Thi Trực Tuyến"
     }
   }
 }

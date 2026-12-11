@@ -9,6 +9,8 @@ import type {
   ExamAttempt,
   HomeroomClass,
   HomeroomStudent,
+  OnlineExamAttempt,
+  OnlineExamRoom,
   Question,
   SubjectGradebookClass,
   SubjectGradebookStudent,
@@ -33,6 +35,8 @@ export interface DatabaseSchema {
   gradebookClasses?: SubjectGradebookClass[];
   gradebookStudents?: SubjectGradebookStudent[];
   gradebookSeededTeachers?: string[];
+  onlineExamRooms?: OnlineExamRoom[];
+  onlineExamAttempts?: OnlineExamAttempt[];
   aiPersona?: AIPersonaConfig;
 }
 

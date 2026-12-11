@@ -448,7 +448,73 @@ export interface ClassExamAttempt {
   gradedAt?: string;
 }
 
+export type OnlineExamCategory = 'quick_test' | 'midterm_final' | 'thpt_qg';
+export type OnlineExamMode = 'exam' | 'practice';
+export type OnlineExamRoomStatus = 'waiting' | 'open' | 'closed';
+
+export interface OnlineExamRoom {
+  id: string;
+  title: string;
+  category: OnlineExamCategory;
+  mode: OnlineExamMode;
+  grade: GradeLevel;
+  targetClass: string;
+  termLabel: string;
+  examId: string;
+  examTitle: string;
+  questionIds: string[];
+  durationMinutes: number;
+  accessCode: string;
+  shuffleQuestions: boolean;
+  shuffleOptions: boolean;
+  allowRetake: boolean;
+  showSolutionsAfterSubmit: boolean;
+  detectTabSwitch: boolean;
+  status: OnlineExamRoomStatus;
+  scheduledStartAt?: string;
+  scheduledEndAt?: string;
+  startedAt?: string;
+  instructions: string;
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface OnlineExamAttempt {
+  id: string;
+  roomId: string;
+  roomOwnerId: string;
+  roomTitle: string;
+  examId: string;
+  studentId: string;
+  studentName: string;
+  studentClass: string;
+  attemptNumber: number;
+  answers: Record<string, number | string | Array<boolean | null>>;
+  essayAttachments?: Record<string, EssayAttachment[]>;
+  part1Score: number;
+  part1Max: number;
+  part2Score: number;
+  part2Max: number;
+  part3Score: number;
+  part3Max: number;
+  part4Score: number;
+  part4Max: number;
+  essayScores: Record<string, number>;
+  essayFeedback: string;
+  totalScore: number;
+  maxTotalScore: number;
+  correctCount: number;
+  totalQuestions: number;
+  durationUsedSec: number;
+  tabSwitchCount: number;
+  autoSubmitted: boolean;
+  status: 'graded' | 'pending_grading';
+  submittedAt: string;
+  gradedAt?: string;
+}
+
 export interface DeepLinkTarget {
-  kind: 'assignment' | 'exam' | 'classExam';
+  kind: 'assignment' | 'exam' | 'classExam' | 'examRoom';
   id: string;
 }
