@@ -4687,8 +4687,25 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   return app;
 }
 
+function resolveServerPort(): number {
+  const idx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
+  if (idx !== -1 && process.argv[idx + 1]) {
+    const cliPort = Number(process.argv[idx + 1]);
+    if (Number.isInteger(cliPort) && cliPort > 0) return cliPort;
+  }
+  const eqArg = process.argv.find((arg) => arg.startsWith('--port='));
+  if (eqArg) {
+    const cliPort = Number(eqArg.split('=')[1]);
+    if (Number.isInteger(cliPort) && cliPort > 0) return cliPort;
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    return 3000;
+  }
+  return Number(process.env.PORT) || 3000;
+}
+
 async function startServer() {
-  const PORT = Number(process.env.PORT) || 3000;
+  const PORT = resolveServerPort();
   const app = createApiApp({ includeFrontend: true });
   const server = http.createServer(app);
   server.requestTimeout = 300000;
