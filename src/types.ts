@@ -147,9 +147,15 @@ export interface Submission {
   studentId: string;
   studentName: string;
   studentClass: string;
-  mcqAnswers: Record<string, number>;
+  mcqAnswers: Record<string, number | string | Array<boolean | null>>;
   mcqScore: number;
   mcqMaxScore: number;
+  part1Score?: number;
+  part1Max?: number;
+  part2Score?: number;
+  part2Max?: number;
+  part3Score?: number;
+  part3Max?: number;
   essayAnswers: Record<string, string>;
   essayAttachments?: Record<string, EssayAttachment[]>;
   essayScores: Record<string, number>;

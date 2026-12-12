@@ -531,3 +531,110 @@ export function gradeFourPartExam(
     status: hasEssay ? 'pending_grading' : 'graded',
   };
 }
+
+export interface AssignmentGradeSummary {
+  part1Score: number;
+  part1Max: number;
+  part2Score: number;
+  part2Max: number;
+  part3Score: number;
+  part3Max: number;
+  mcqScore: number;
+  mcqMaxScore: number;
+  essayMaxScore: number;
+  totalScore: number;
+  maxTotalScore: number;
+  hasEssays: boolean;
+  status: 'graded' | 'pending_grading';
+}
+
+/**
+ * Auto-grades all 3 objective parts of an Assignment:
+ * - Part I: 4-option MCQ (mcq)
+ * - Part II: True/False 4-statement items (true_false, GDPT 2018 10/25/50/100% scale)
+ * - Part III: Short answer (short_answer, forgiving LaTeX/fraction/decimal math equivalence)
+ * Only Part IV (essayPrompts) remains for teacher manual grading.
+ */
+export function gradeAssignmentSubmission(params: {
+  objectiveQuestions: Question[];
+  mcqAnswers: Record<string, number | string | Array<boolean | null>>;
+  essayPrompts: Array<{ id: string; prompt: string; maxPoints: number }>;
+}): AssignmentGradeSummary {
+  const { objectiveQuestions, mcqAnswers, essayPrompts } = params;
+  const essayMaxScore = Number(
+    essayPrompts.reduce((sum, ep) => sum + (Number(ep.maxPoints) || 0), 0).toFixed(2)
+  );
+  const hasEssays = essayPrompts.length > 0;
+
+  if (objectiveQuestions.length === 0) {
+    return {
+      part1Score: 0,
+      part1Max: 0,
+      part2Score: 0,
+      part2Max: 0,
+      part3Score: 0,
+      part3Max: 0,
+      mcqScore: 0,
+      mcqMaxScore: 0,
+      essayMaxScore,
+      totalScore: 0,
+      maxTotalScore: essayMaxScore,
+      hasEssays,
+      status: hasEssays ? 'pending_grading' : 'graded',
+    };
+  }
+
+  const hasExplicitPts = objectiveQuestions.some(
+    (q) => typeof q.points === 'number' && q.points > 0
+  );
+  const hasNonMcq = objectiveQuestions.some(
+    (q) => (q.questionType || 'mcq') !== 'mcq'
+  );
+
+  let part1Score = 0;
+  let part1Max = 0;
+  let part2Score = 0;
+  let part2Max = 0;
+  let part3Score = 0;
+  let part3Max = 0;
+
+  if (hasExplicitPts || hasNonMcq) {
+    const fourPart = gradeFourPartExam(objectiveQuestions, mcqAnswers);
+    part1Score = fourPart.part1Score;
+    part1Max = fourPart.part1Max;
+    part2Score = fourPart.part2Score;
+    part2Max = fourPart.part2Max;
+    part3Score = fourPart.part3Score;
+    part3Max = fourPart.part3Max;
+  } else {
+    // Pure legacy MCQ without explicit points: scale cleanly to remaining points out of 10
+    const targetMcqMax = Math.max(0, Number((10 - essayMaxScore).toFixed(2))) || 10;
+    let correctMcq = 0;
+    for (const q of objectiveQuestions) {
+      if (mcqAnswers[q.id] === q.correctIndex) correctMcq++;
+    }
+    part1Max = targetMcqMax;
+    part1Score = Number(((correctMcq / objectiveQuestions.length) * targetMcqMax).toFixed(2));
+  }
+
+  const mcqScore = Number((part1Score + part2Score + part3Score).toFixed(2));
+  const mcqMaxScore = Number((part1Max + part2Max + part3Max).toFixed(2));
+  const maxTotalScore = Number((mcqMaxScore + essayMaxScore).toFixed(2));
+
+  return {
+    part1Score,
+    part1Max,
+    part2Score,
+    part2Max,
+    part3Score,
+    part3Max,
+    mcqScore,
+    mcqMaxScore,
+    essayMaxScore,
+    totalScore: mcqScore,
+    maxTotalScore,
+    hasEssays,
+    status: hasEssays ? 'pending_grading' : 'graded',
+  };
+}
+

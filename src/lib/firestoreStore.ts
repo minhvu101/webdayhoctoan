@@ -623,9 +623,15 @@ export async function saveFirestoreSubmission(params: {
   studentId: string;
   studentName: string;
   studentClass: string;
-  mcqAnswers: Record<string, number>;
+  mcqAnswers: Record<string, number | string | Array<boolean | null>>;
   mcqScore: number;
   mcqMaxScore: number;
+  part1Score?: number;
+  part1Max?: number;
+  part2Score?: number;
+  part2Max?: number;
+  part3Score?: number;
+  part3Max?: number;
   essayAnswers: Record<string, string>;
   essayAttachments?: Record<string, import('../types.ts').EssayAttachment[]>;
   essayMaxScore: number;
@@ -634,6 +640,9 @@ export async function saveFirestoreSubmission(params: {
   const path = `assignments/${params.assignmentId}/submissions/${params.studentId}`;
   const cleanAttachments = params.essayAttachments ?? {};
   const hasAttachments = Object.values(cleanAttachments).some((list) => list && list.length > 0);
+  const clampScore = (v: number | undefined) =>
+    Math.max(0, Math.min(100, Number((Number(v) || 0).toFixed(2))));
+
   const payload = {
     id: params.studentId,
     assignmentId: params.assignmentId,
@@ -643,15 +652,21 @@ export async function saveFirestoreSubmission(params: {
     studentName: params.studentName.slice(0, 120),
     studentClass: params.studentClass.slice(0, 32),
     mcqAnswers: params.mcqAnswers,
-    mcqScore: params.mcqScore,
-    mcqMaxScore: params.mcqMaxScore,
+    mcqScore: clampScore(params.mcqScore),
+    mcqMaxScore: clampScore(params.mcqMaxScore),
+    ...(typeof params.part1Score === 'number' ? { part1Score: clampScore(params.part1Score) } : {}),
+    ...(typeof params.part1Max === 'number' ? { part1Max: clampScore(params.part1Max) } : {}),
+    ...(typeof params.part2Score === 'number' ? { part2Score: clampScore(params.part2Score) } : {}),
+    ...(typeof params.part2Max === 'number' ? { part2Max: clampScore(params.part2Max) } : {}),
+    ...(typeof params.part3Score === 'number' ? { part3Score: clampScore(params.part3Score) } : {}),
+    ...(typeof params.part3Max === 'number' ? { part3Max: clampScore(params.part3Max) } : {}),
     essayAnswers: params.essayAnswers,
     ...(hasAttachments ? { essayAttachments: cleanAttachments } : {}),
     essayScores: {},
-    essayMaxScore: params.essayMaxScore,
+    essayMaxScore: clampScore(params.essayMaxScore),
     essayFeedback: '',
-    totalScore: params.mcqScore,
-    maxTotalScore: params.mcqMaxScore + params.essayMaxScore,
+    totalScore: clampScore(params.mcqScore),
+    maxTotalScore: clampScore(params.mcqMaxScore + params.essayMaxScore),
     status: params.status,
     submittedAt: serverTimestamp(),
   };

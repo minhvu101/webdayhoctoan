@@ -80,7 +80,11 @@ import type {
   Submission,
   TrueFalseStatement,
 } from './src/types.ts';
-import { gradeFourPartExam, isShortAnswerMatch } from './src/lib/examGrading.ts';
+import {
+  gradeAssignmentSubmission,
+  gradeFourPartExam,
+  isShortAnswerMatch,
+} from './src/lib/examGrading.ts';
 
 // Lazy-load heavy server modules (exceljs, docx, mammoth, pptxgenjs, jszip, @google/genai)
 // on first API use so cold-start boot binds port 3000 in <400ms with minimal memory.
@@ -2942,19 +2946,23 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   app.post('/api/assignments/:id/submit', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
     const { mcqAnswers, essayAnswers, essayAttachments, assignmentMeta, questionsData } = req.body as {
-      mcqAnswers?: Record<string, number>;
+      mcqAnswers?: Record<string, number | string | Array<boolean | null>>;
       essayAnswers?: Record<string, string>;
       essayAttachments?: Record<string, EssayAttachment[]>;
       assignmentMeta?: Assignment;
       questionsData?: Question[];
     };
 
+    const incomingQMap = new Map<string, Question>();
     if (Array.isArray(questionsData) && questionsData.length > 0) {
       const existingQIds = new Set(db.questions.map((q) => q.id));
       for (const q of questionsData.slice(0, 100)) {
-        if (q && typeof q.id === 'string' && q.id.trim() && !existingQIds.has(q.id)) {
-          db.questions.push(q);
-          existingQIds.add(q.id);
+        if (q && typeof q.id === 'string' && q.id.trim()) {
+          incomingQMap.set(q.id, q);
+          if (!existingQIds.has(q.id)) {
+            db.questions.push(q);
+            existingQIds.add(q.id);
+          }
         }
       }
     }
@@ -2995,22 +3003,16 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       }
     }
 
-    const hasEssays = assignment.essayPrompts.length > 0;
-    const essayMaxScore = assignment.essayPrompts.reduce((sum, ep) => sum + (ep.maxPoints || 0), 0);
-    const mcqMaxScore = Math.max(0, 10 - essayMaxScore) || (assignment.mcqQuestionIds.length > 0 ? 10 : 0);
+    const dbQMap = new Map(db.questions.map((item) => [item.id, item]));
+    const objectiveQuestions: Question[] = assignment.mcqQuestionIds
+      .map((qId) => dbQMap.get(qId) || incomingQMap.get(qId))
+      .filter((q): q is Question => Boolean(q));
 
-    let correctMcq = 0;
-    for (const qId of assignment.mcqQuestionIds) {
-      const q = db.questions.find((item) => item.id === qId);
-      if (q && mcqAns[qId] === q.correctIndex) {
-        correctMcq++;
-      }
-    }
-
-    const mcqScore =
-      assignment.mcqQuestionIds.length > 0
-        ? Number(((correctMcq / assignment.mcqQuestionIds.length) * mcqMaxScore).toFixed(2))
-        : 0;
+    const gradeRes = gradeAssignmentSubmission({
+      objectiveQuestions,
+      mcqAnswers: mcqAns,
+      essayPrompts: assignment.essayPrompts,
+    });
 
     // Remove previous submission by same student for this assignment if resubmitting
     db.submissions = db.submissions.filter(
@@ -3025,18 +3027,24 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       studentName: req.user!.name,
       studentClass: req.user!.className || assignment.className,
       mcqAnswers: mcqAns,
-      mcqScore,
-      mcqMaxScore,
+      mcqScore: gradeRes.mcqScore,
+      mcqMaxScore: gradeRes.mcqMaxScore,
+      part1Score: gradeRes.part1Score,
+      part1Max: gradeRes.part1Max,
+      part2Score: gradeRes.part2Score,
+      part2Max: gradeRes.part2Max,
+      part3Score: gradeRes.part3Score,
+      part3Max: gradeRes.part3Max,
       essayAnswers: essayAns,
       ...(Object.keys(sanitizedAttachments).length > 0 ? { essayAttachments: sanitizedAttachments } : {}),
       essayScores: {},
-      essayMaxScore,
+      essayMaxScore: gradeRes.essayMaxScore,
       essayFeedback: '',
-      totalScore: mcqScore,
-      maxTotalScore: mcqMaxScore + essayMaxScore,
-      status: hasEssays ? 'pending_grading' : 'graded',
+      totalScore: gradeRes.totalScore,
+      maxTotalScore: gradeRes.maxTotalScore,
+      status: gradeRes.status,
       submittedAt: new Date().toISOString(),
-      gradedAt: hasEssays ? undefined : new Date().toISOString(),
+      gradedAt: gradeRes.hasEssays ? undefined : new Date().toISOString(),
     };
     db.submissions.push(submission);
     saveDb(db);

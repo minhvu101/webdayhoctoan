@@ -163,7 +163,7 @@ service cloud.firestore {
 
     function isValidSubmission(data, assignId, studentId) {
       return data.keys().hasAll(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'essayAnswers', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt']) &&
-        data.keys().hasOnly(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'essayAnswers', 'essayAttachments', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt', 'gradedAt']) &&
+        data.keys().hasOnly(['id', 'assignmentId', 'assignmentTitle', 'assignmentOwnerId', 'studentId', 'studentName', 'studentClass', 'mcqAnswers', 'mcqScore', 'mcqMaxScore', 'part1Score', 'part1Max', 'part2Score', 'part2Max', 'part3Score', 'part3Max', 'essayAnswers', 'essayAttachments', 'essayScores', 'essayMaxScore', 'essayFeedback', 'totalScore', 'maxTotalScore', 'status', 'submittedAt', 'gradedAt']) &&
         data.id == studentId &&
         data.assignmentId == assignId &&
         data.assignmentTitle is string && data.assignmentTitle.size() >= 1 && data.assignmentTitle.size() <= 240 &&
@@ -174,6 +174,12 @@ service cloud.firestore {
         data.mcqAnswers is map &&
         data.mcqScore is number && data.mcqScore >= 0 && data.mcqScore <= 100 &&
         data.mcqMaxScore is number && data.mcqMaxScore >= 0 && data.mcqMaxScore <= 100 &&
+        (!('part1Score' in data) || (data.part1Score is number && data.part1Score >= 0 && data.part1Score <= 100)) &&
+        (!('part1Max' in data) || (data.part1Max is number && data.part1Max >= 0 && data.part1Max <= 100)) &&
+        (!('part2Score' in data) || (data.part2Score is number && data.part2Score >= 0 && data.part2Score <= 100)) &&
+        (!('part2Max' in data) || (data.part2Max is number && data.part2Max >= 0 && data.part2Max <= 100)) &&
+        (!('part3Score' in data) || (data.part3Score is number && data.part3Score >= 0 && data.part3Score <= 100)) &&
+        (!('part3Max' in data) || (data.part3Max is number && data.part3Max >= 0 && data.part3Max <= 100)) &&
         data.essayAnswers is map &&
         (!('essayAttachments' in data) || data.essayAttachments is map) &&
         data.essayScores is map &&
@@ -458,7 +464,7 @@ service cloud.firestore {
         allow update: if isVerified() && isValidId(assignmentId) && isValidId(studentId) && isValidSubmission(incoming(), assignmentId, studentId) && (
           isAdmin() ||
           (existing().assignmentOwnerId == request.auth.uid && isTeacher() && incoming().gradedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['essayScores', 'essayFeedback', 'totalScore', 'status', 'gradedAt'])) ||
-          (studentId == request.auth.uid && existing().status == 'pending_grading' && incoming().status == 'pending_grading' && incoming().submittedAt == request.time && incoming().essayScores == existing().essayScores && incoming().essayFeedback == existing().essayFeedback && incoming().diff(existing()).affectedKeys().hasOnly(['mcqAnswers', 'mcqScore', 'essayAnswers', 'essayAttachments', 'totalScore', 'submittedAt']))
+          (studentId == request.auth.uid && ((existing().status == 'pending_grading' && incoming().status == 'pending_grading') || (existing().essayMaxScore == 0 && incoming().essayMaxScore == 0 && incoming().status == 'graded')) && incoming().submittedAt == request.time && incoming().essayScores == existing().essayScores && incoming().essayFeedback == existing().essayFeedback && incoming().essayMaxScore == existing().essayMaxScore && incoming().diff(existing()).affectedKeys().hasOnly(['mcqAnswers', 'mcqScore', 'mcqMaxScore', 'part1Score', 'part1Max', 'part2Score', 'part2Max', 'part3Score', 'part3Max', 'essayAnswers', 'essayAttachments', 'totalScore', 'maxTotalScore', 'submittedAt']))
         );
         allow delete: if isAdmin() && isValidId(assignmentId) && isValidId(studentId);
       }

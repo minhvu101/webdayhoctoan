@@ -135,8 +135,11 @@ export function mergeTeacherClassesByGrade(params: {
 }
 
 /**
- * Converts a 4-part Exam (MCQ + True/False + Short Answer + Essay) into Assignment parts
- * that strictly adhere to Firestore security rules constraints (<= 60 MCQ IDs, <= 10 essay prompts).
+ * Converts a 4-part Exam (MCQ + True/False + Short Answer + Essay) into Assignment parts:
+ * - Parts I (mcq), II (true_false), and III (short_answer) stay as structured question IDs
+ *   in `mcqQuestionIds` so the system auto-grades all 3 parts immediately on submission.
+ * - Only Part IV (essay) goes into `essayPrompts` for teacher manual grading.
+ * Strictly adheres to Firestore security rules constraints (<= 60 objective IDs, <= 10 essay prompts).
  */
 export function convertExamToAssignmentParts(
   exam: Exam & { questions?: Question[] },
@@ -156,8 +159,8 @@ export function convertExamToAssignmentParts(
           .filter((q): q is Question => Boolean(q));
 
   const mcqIds: string[] = [];
-  const tfItems: Question[] = [];
-  const shortItems: Question[] = [];
+  const tfIds: string[] = [];
+  const shortIds: string[] = [];
   const essayItems: Question[] = [];
 
   for (const q of resolvedQuestions) {
@@ -165,55 +168,20 @@ export function convertExamToAssignmentParts(
     if (qt === 'mcq') {
       mcqIds.push(q.id);
     } else if (qt === 'true_false') {
-      tfItems.push(q);
+      tfIds.push(q.id);
     } else if (qt === 'short_answer') {
-      shortItems.push(q);
+      shortIds.push(q.id);
     } else {
       essayItems.push(q);
     }
   }
 
+  const objectiveIds = [...mcqIds, ...tfIds, ...shortIds].slice(0, 60);
+
   const essayPrompts: Array<{ id: string; prompt: string; maxPoints: number }> = [];
-
-  // Keep true/false & short answer grouped cleanly if needed so total essayPrompts stays <= 10
-  if (tfItems.length > 0) {
-    const tfText = tfItems
-      .map((q, i) => {
-        const statements = (q.trueFalseItems || [])
-          .map((st, sIdx) => `   ${['a', 'b', 'c', 'd'][sIdx] || sIdx + 1}) ${st.text}`)
-          .join('\n');
-        return `Câu ${i + 1}: ${q.content}${statements ? `\n${statements}` : ''}`;
-      })
-      .join('\n\n');
-    const tfPts = Number(
-      tfItems.reduce((sum, q) => sum + (q.points ?? 1), 0).toFixed(2)
-    );
+  essayItems.slice(0, 10).forEach((q, idx) => {
     essayPrompts.push({
-      id: `ep_tf_${Date.now()}`,
-      prompt: `[PHẦN II · ĐÚNG / SAI — Ghi rõ Đúng (Đ) hoặc Sai (S) cho từng ý]\n${tfText}`,
-      maxPoints: Math.max(1, Math.min(10, tfPts || 2)),
-    });
-  }
-
-  if (shortItems.length > 0) {
-    const shortText = shortItems
-      .map((q, i) => `Câu ${i + 1}: ${q.content}`)
-      .join('\n\n');
-    const shortPts = Number(
-      shortItems.reduce((sum, q) => sum + (q.points ?? 0.5), 0).toFixed(2)
-    );
-    essayPrompts.push({
-      id: `ep_short_${Date.now() + 1}`,
-      prompt: `[PHẦN III · TRẢ LỜI NGẮN — Ghi rõ đáp số từng câu]\n${shortText}`,
-      maxPoints: Math.max(1, Math.min(10, shortPts || 2)),
-    });
-  }
-
-  // Remaining slots (up to 10 total) for essay questions
-  const maxEssaySlots = Math.max(0, 10 - essayPrompts.length);
-  essayItems.slice(0, maxEssaySlots).forEach((q, idx) => {
-    essayPrompts.push({
-      id: `ep_essay_${Date.now() + idx + 2}`,
+      id: `ep_essay_${Date.now() + idx}`,
       prompt: q.content,
       maxPoints: Math.max(0.5, Math.min(10, q.points ?? 1.5)),
     });
@@ -221,18 +189,23 @@ export function convertExamToAssignmentParts(
 
   const partsText = [
     mcqIds.length > 0 ? `${mcqIds.length} câu Trắc nghiệm` : null,
-    tfItems.length > 0 ? `${tfItems.length} câu Đúng/Sai` : null,
-    shortItems.length > 0 ? `${shortItems.length} câu Trả lời ngắn` : null,
+    tfIds.length > 0 ? `${tfIds.length} câu Đúng/Sai` : null,
+    shortIds.length > 0 ? `${shortIds.length} câu Trả lời ngắn` : null,
     essayItems.length > 0 ? `${essayItems.length} câu Tự luận` : null,
   ]
     .filter(Boolean)
     .join(' · ');
 
-  const summaryDescription = `Đề kiểm tra Toán ${exam.grade} (${exam.durationMinutes} phút${partsText ? ` · ${partsText}` : ''}). Học sinh làm đầy đủ và nộp bài đúng hạn.`;
+  const autoNote =
+    essayItems.length > 0
+      ? 'Phần I–III máy chấm tự động ngay khi nộp; Phần IV Tự luận giáo viên chấm.'
+      : 'Cả 3 phần trắc nghiệm máy chấm tự động và trả điểm ngay khi nộp.';
+
+  const summaryDescription = `Đề kiểm tra Toán ${exam.grade} (${exam.durationMinutes} phút${partsText ? ` · ${partsText}` : ''}). ${autoNote}`;
 
   return {
-    mcqQuestionIds: mcqIds.slice(0, 60),
-    essayPrompts: essayPrompts.slice(0, 10),
+    mcqQuestionIds: objectiveIds,
+    essayPrompts,
     summaryDescription: summaryDescription.slice(0, 1000),
     totalQuestionCount: resolvedQuestions.length,
   };
