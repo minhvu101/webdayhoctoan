@@ -8,9 +8,9 @@
  */
 
 const KNOWN_TEX_COMMANDS =
-  'frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|sim|pm|mp|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|mu|in|notin|subset|subseteq|supset|cup|cap|bigcap|bigcup|bigsqcup|bigwedge|bigvee|emptyset|varnothing|forall|exists|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|rArr|lArr|hArr|rarr|larr|to|mapsto|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|csc|sec|ln|log|lim|int|iint|sum|prod|vec|overrightarrow|overline|underline|widehat|widetilde|hat|tilde|bar|mathbb|mathrm|mathbf|mathcal|text|textbf|operatorname|left|right|begin|end|quad|qquad|dots|cdots|ldots|max|min|binom|boxed|because|therefore';
+  'frac|dfrac|tfrac|sqrt|neq|ne|leq|le|geq|ge|approx|equiv|sim|pm|mp|times|cdot|div|pi|infty|alpha|beta|gamma|delta|Delta|theta|varphi|phi|omega|Omega|lambda|sigma|mu|in|notin|subset|subseteq|supset|cup|cap|bigcap|bigcup|bigsqcup|bigwedge|bigvee|emptyset|varnothing|forall|exists|Rightarrow|Leftarrow|Leftrightarrow|rightarrow|leftarrow|rArr|lArr|hArr|rarr|larr|to|mapsto|perp|parallel|angle|triangle|sin|cos|tan|cot|tg|cotg|arcsin|arccos|arctan|arctg|csc|sec|ln|log|lim|limits|nolimits|int|iint|sum|prod|vec|overrightarrow|overline|underline|widehat|widetilde|hat|tilde|bar|mathbb|mathrm|mathbf|mathcal|text|textbf|operatorname|left|right|begin|end|quad|qquad|dots|cdots|ldots|max|min|binom|boxed|because|therefore';
 
-const DOUBLE_BACKSLASH_CMD_RE = new RegExp(`\\\\\\\\(${KNOWN_TEX_COMMANDS})\\b`, 'g');
+const DOUBLE_BACKSLASH_CMD_RE = new RegExp(`\\\\\\\\(${KNOWN_TEX_COMMANDS})(?![a-zA-Z])`, 'g');
 
 const BARE_LATEX_INDICATOR_RE = new RegExp(
   `\\\\(?:${KNOWN_TEX_COMMANDS})(?:\\s*\\{|\\b)`,
@@ -270,6 +270,16 @@ export function convertSlashFractionsInTex(raw: string): string {
         const sliceBefore = s.slice(Math.max(0, prevNonSpace - 18), prevNonSpace + 1);
         if (/\\(?:leq?|geq?|neq?|approx|equiv|pm|mp|times|cdot|Rightarrow|Leftrightarrow|rightarrow|leftarrow|to|in|notin|quad|qquad)$/.test(sliceBefore)) {
           break;
+        }
+        // Do not pull a preceding \lim_{...} / \lim\limits_{...} operator into a fraction numerator
+        if (pCh === '}') {
+          const matchOpen = findMatchingOpenParen(s, prevNonSpace, '{', '}');
+          if (matchOpen > 0) {
+            const prefixBeforeGroup = s.slice(Math.max(0, matchOpen - 20), matchOpen);
+            if (/\\lim(?:\s*\\(?:no)?limits)?\s*_$/.test(prefixBeforeGroup)) {
+              break;
+            }
+          }
         }
         cur = prevNonSpace;
         continue;
@@ -580,12 +590,15 @@ export function normalizeTexExpression(rawTex: string): string {
     (_m, lead: string, fn: string) => `${lead}\\${fn} `
   );
   s = s.replace(
-    /(^|[^\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)\b/g,
+    /(^|[^\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)(?![a-zA-Z])/g,
     (_m, lead: string, fn: string) => `${lead}\\${fn}`
   );
 
   // Clean up accidental double space after \fn before ^ or _ (e.g. "\sin ^2 x" -> "\sin^2 x")
-  s = s.replace(/\\(sin|cos|tan|cot|ln|log)\s+([_^])/g, '\\$1$2');
+  s = s.replace(/\\(sin|cos|tan|cot|ln|log|lim)\s+([_^])/g, '\\$1$2');
+
+  // Always render limit subscript directly underneath "lim" (Vietnamese THPT standard), even in inline $...$ mode
+  s = s.replace(/\\lim(?![a-zA-Z])(?!\s*\\(?:no)?limits)\s*_/g, '\\lim\\limits_');
 
   // Convert inline slash fractions (-b/2a, -Δ/4a, A/B, 1/2) into stacked \dfrac{...}{...}
   s = convertSlashFractionsInTex(s);
@@ -725,7 +738,7 @@ function shouldWrapMathCandidate(coreMath: string, beforeCtx: string, afterCtx: 
 
   const hasPowerOrSub =
     /[a-zA-Z0-9)\]}]\s*\^\s*(?:\([^()]+\)|\{[^{}]+\}|-?[a-zA-Z0-9]+)/.test(coreMath) ||
-    /(?:^|[^a-zA-Z0-9])[a-zA-Z]\s*_\s*(?:\([^()]+\)|\{[^{}]+\}|max|min|[0-9]+|[a-zA-Z])(?![a-zA-Z0-9_])/.test(
+    /(?:^|[^a-zA-Z0-9])(?:[a-zA-Z]|lim)\s*_\s*(?:\([^()]+\)|\{[^{}]+\}|max|min|[0-9]+|[a-zA-Z])(?![a-zA-Z0-9_])/.test(
       coreMath
     );
   const hasMathUnicode = /[√≠≤≥±∞πΔ∀∃⇒⇔ℝℕℤℚ]/.test(coreMath);
@@ -1052,8 +1065,8 @@ export function formatMathPlainLabel(raw: string, maxLen?: number): string {
     .replace(/\\omega\b/g, 'ω')
     .replace(/\\Omega\b/g, 'Ω')
     .replace(/\\pi\b/g, 'π')
-    .replace(/\\(sin|cos|tan|cot|ln|log|lim|max|min)\b/g, '$1')
-    .replace(/\\(?:left|right)\b/g, '')
+    .replace(/\\(sin|cos|tan|cot|ln|log|lim|max|min)(?![a-zA-Z])/g, '$1')
+    .replace(/\\(?:left|right|limits|nolimits)(?![a-zA-Z])/g, '')
     .replace(/\^\{2\}/g, '²')
     .replace(/\^\{3\}/g, '³')
     .replace(/\^2(?![0-9])/g, '²')

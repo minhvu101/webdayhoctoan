@@ -83,7 +83,8 @@ const LATEX_SYMBOLS_PRE_SCRIPTS: Array<[RegExp, string]> = [
   [/\\;/g, ' '],
   [/\\qquad/g, '   '],
   [/\\quad/g, '  '],
-  [/\\(arcsin|arccos|arctan|csc|sec|sin|cos|tan|cot|ln|log|lim|max|min|exp)\b/g, '$1'],
+  [/\\(?:no)?limits(?![a-zA-Z])/g, ''],
+  [/\\(arcsin|arccos|arctan|csc|sec|sin|cos|tan|cot|ln|log|lim|max|min|exp)(?![a-zA-Z])/g, '$1'],
 ];
 
 const SUPERSCRIPTS: Record<string, string> = {

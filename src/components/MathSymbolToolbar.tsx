@@ -54,11 +54,11 @@ const MATH_CATEGORIES: MathSymbolCategory[] = [
     id: 'calculus',
     label: 'Giải tích 11–12',
     items: [
-      { preview: '$\\lim_{x \\to x_0}$', template: '\\lim_{x \\to §}', label: 'Giới hạn hàm số', keywords: 'gioi han lim' },
-      { preview: '$\\lim_{x \\to +\\infty}$', template: '\\lim_{x \\to +\\infty} §', label: 'Giới hạn ra +∞', keywords: 'gioi han duong vo cuc' },
-      { preview: '$\\lim_{x \\to -\\infty}$', template: '\\lim_{x \\to -\\infty} §', label: 'Giới hạn ra -∞', keywords: 'gioi han am vo cuc' },
-      { preview: '$\\lim_{x \\to x_0^{+}}$', template: '\\lim_{x \\to §^{+}}', label: 'Giới hạn bên phải', keywords: 'gioi han phai cong' },
-      { preview: '$\\lim_{x \\to x_0^{-}}$', template: '\\lim_{x \\to §^{-}}', label: 'Giới hạn bên trái', keywords: 'gioi han trai tru' },
+      { preview: '$\\lim\\limits_{x \\to x_0}$', template: '\\lim\\limits_{x \\to §}', label: 'Giới hạn hàm số', keywords: 'gioi han lim' },
+      { preview: '$\\lim\\limits_{x \\to +\\infty}$', template: '\\lim\\limits_{x \\to +\\infty} §', label: 'Giới hạn ra +∞', keywords: 'gioi han duong vo cuc' },
+      { preview: '$\\lim\\limits_{x \\to -\\infty}$', template: '\\lim\\limits_{x \\to -\\infty} §', label: 'Giới hạn ra -∞', keywords: 'gioi han am vo cuc' },
+      { preview: '$\\lim\\limits_{x \\to x_0^{+}}$', template: '\\lim\\limits_{x \\to §^{+}}', label: 'Giới hạn bên phải', keywords: 'gioi han phai cong' },
+      { preview: '$\\lim\\limits_{x \\to x_0^{-}}$', template: '\\lim\\limits_{x \\to §^{-}}', label: 'Giới hạn bên trái', keywords: 'gioi han trai tru' },
       { preview: '$\\to$', template: '\\to §', label: 'Tiến tới (→)', keywords: 'tien toi mui ten to' },
       { preview: "$f'(x)$", template: "f'(x)§", label: "Đạo hàm f'(x)", keywords: 'dao ham cap 1' },
       { preview: "$f''(x)$", template: "f''(x)§", label: "Đạo hàm cấp 2 f''(x)", keywords: 'dao ham cap 2' },
@@ -329,9 +329,9 @@ export const MathSymbolToolbar: React.FC<MathSymbolToolbarProps> = ({
                     e.preventDefault();
                     onInsert(item.template);
                   }}
-                  className="inline-flex items-center justify-center min-w-[38px] min-h-[34px] px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-900 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-900 shadow-2xs transition-colors text-xs"
+                  className="inline-flex items-center justify-center min-w-[38px] min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-900 hover:border-blue-500 hover:bg-blue-50 hover:text-blue-900 shadow-2xs transition-colors text-xs"
                 >
-                  <MathText text={item.preview} className="leading-none pointer-events-none" />
+                  <MathText text={item.preview} className="leading-snug pointer-events-none" />
                 </button>
               ))}
             </div>

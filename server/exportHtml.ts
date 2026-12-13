@@ -1754,8 +1754,9 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       .replace(/_(?:\\{(max|min)\\}|(max|min)\\b)/g, (_m, a, b) => '_{\\\\' + (a || b) + '}')
       .replace(/_([a-zA-Z0-9]{2,})(?![a-zA-Z0-9}])/g, '_{$1}');
     s = s.replace(/(^|[^\\\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)(?=(?:\\^|\\s*[a-zA-Z0-9(\\\\|]))/g, '$1\\\\$2 ');
-    s = s.replace(/(^|[^\\\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)\\b/g, '$1\\\\$2');
-    s = s.replace(/\\\\(sin|cos|tan|cot|ln|log)\\s+([_^])/g, '\\\\$1$2');
+    s = s.replace(/(^|[^\\\\a-zA-Z])(arcsin|arccos|arctan|sin|cos|tan|cot|ln|log|lim)(?![a-zA-Z])/g, '$1\\\\$2');
+    s = s.replace(/\\\\(sin|cos|tan|cot|ln|log|lim)\\s+([_^])/g, '\\\\$1$2');
+    s = s.replace(/\\\\lim(?![a-zA-Z])(?!\\s*\\\\(?:no)?limits)\\s*_/g, '\\\\lim\\\\limits_');
     s = convertSlashFractions(s);
     let depth = 0;
     for (let i = 0; i < s.length; i++) {
@@ -1908,9 +1909,10 @@ export function exportSlideDeckToHtml(deck: SlideDeckData, teacherName?: string)
       [/\\\\sin(?![a-zA-Z])/g, '<span style="font-style:normal;">sin</span>'], [/\\\\cos(?![a-zA-Z])/g, '<span style="font-style:normal;">cos</span>'],
       [/\\\\tan(?![a-zA-Z])/g, '<span style="font-style:normal;">tan</span>'], [/\\\\cot(?![a-zA-Z])/g, '<span style="font-style:normal;">cot</span>'],
       [/\\\\log(?![a-zA-Z])/g, '<span style="font-style:normal;">log</span>'], [/\\\\ln(?![a-zA-Z])/g, '<span style="font-style:normal;">ln</span>'],
-      [/\\\\(?:left|right)(?![a-zA-Z])/g, ''], [/\\\\,/g, ' '], [/\\\\;/g, ' '],
+      [/\\\\(?:left|right|limits|nolimits)(?![a-zA-Z])/g, ''], [/\\\\,/g, ' '], [/\\\\;/g, ' '],
     ];
     for (const [re, rep] of map) s = s.replace(re, rep);
+    s = s.replace(/<span style="font-style:normal;">lim<\\/span>_\\{([^{}]+)\\}/g, '<span style="display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;line-height:1.05;margin:0 2px;"><span style="font-style:normal;">lim</span><span style="font-size:0.72em;">$1</span></span>');
     s = s.replace(/\\^\\{([^{}]+)\\}/g, '<sup>$1</sup>').replace(/\\^([a-zA-Z0-9])/g, '<sup>$1</sup>');
     s = s.replace(/_\\{([^{}]+)\\}/g, '<sub>$1</sub>').replace(/_([a-zA-Z0-9])/g, '<sub>$1</sub>');
     for (let pass = 0; pass < 3; pass++) {
