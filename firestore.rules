@@ -64,9 +64,16 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidVisualSpec(spec) {
+      return spec is map &&
+        spec.keys().hasAll(['kind', 'caption']) &&
+        spec.kind is string && spec.kind.size() <= 40 &&
+        spec.caption is string && spec.caption.size() <= 200;
+    }
+
     function isValidQuestion(data, qId) {
       return data.keys().hasAll(['id', 'grade', 'chapter', 'topic', 'difficulty', 'content', 'options', 'correctIndex', 'explanation', 'createdBy', 'createdByName', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'grade', 'chapter', 'topic', 'difficulty', 'questionType', 'content', 'options', 'correctIndex', 'trueFalseItems', 'shortAnswer', 'points', 'explanation', 'solutionVisualSpec', 'createdBy', 'createdByName', 'source', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'grade', 'chapter', 'topic', 'difficulty', 'questionType', 'content', 'options', 'correctIndex', 'trueFalseItems', 'shortAnswer', 'points', 'explanation', 'visualSpec', 'imageDataUrl', 'solutionVisualSpec', 'solutionImageDataUrl', 'createdBy', 'createdByName', 'source', 'createdAt']) &&
         data.id == qId &&
         data.grade in ['10', '11', '12'] &&
         data.chapter is string && data.chapter.size() >= 1 && data.chapter.size() <= 200 &&
@@ -80,8 +87,11 @@ service cloud.firestore {
         (!('shortAnswer' in data) || (data.shortAnswer is string && data.shortAnswer.size() <= 120)) &&
         (!('points' in data) || (data.points is number && data.points >= 0 && data.points <= 10)) &&
         data.explanation is string && data.explanation.size() <= 4000 &&
-        (!('solutionVisualSpec' in data) || (data.solutionVisualSpec is map && data.solutionVisualSpec.keys().hasAll(['kind', 'caption']) && data.solutionVisualSpec.kind is string && data.solutionVisualSpec.kind.size() <= 40 && data.solutionVisualSpec.caption is string && data.solutionVisualSpec.caption.size() <= 200)) &&
-        data.createdBy == request.auth.uid &&
+        (!('visualSpec' in data) || isValidVisualSpec(data.visualSpec)) &&
+        (!('imageDataUrl' in data) || (data.imageDataUrl is string && data.imageDataUrl.size() <= 260000)) &&
+        (!('solutionVisualSpec' in data) || isValidVisualSpec(data.solutionVisualSpec)) &&
+        (!('solutionImageDataUrl' in data) || (data.solutionImageDataUrl is string && data.solutionImageDataUrl.size() <= 260000)) &&
+        isValidId(data.createdBy) &&
         data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120 &&
         (!('source' in data) || (data.source is string && data.source.size() <= 160)) &&
         data.createdAt is timestamp;
@@ -409,7 +419,7 @@ service cloud.firestore {
     match /questions/{questionId} {
       allow get: if isSignedIn() && isValidId(questionId);
       allow list: if isSignedIn() && resource.data.grade in ['10', '11', '12'];
-      allow create: if isValidId(questionId) && isValidQuestion(incoming(), questionId) && incoming().createdAt == request.time && isTeacher();
+      allow create: if isValidId(questionId) && isValidQuestion(incoming(), questionId) && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && isTeacher();
       allow update: if isValidId(questionId) && isValidQuestion(incoming(), questionId) && (isAdmin() || (isTeacher() && existing().createdBy == request.auth.uid && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt));
       allow delete: if isValidId(questionId) && (isAdmin() || (isTeacher() && existing().createdBy == request.auth.uid));
     }

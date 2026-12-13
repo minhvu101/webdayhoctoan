@@ -203,8 +203,17 @@ export async function saveFirestoreQuestion(
   if (typeof q.points === 'number' && Number.isFinite(q.points) && q.points >= 0 && q.points <= 10) {
     payload.points = Number(q.points.toFixed(2));
   }
+  if (q.visualSpec && q.visualSpec.kind && q.visualSpec.caption) {
+    payload.visualSpec = JSON.parse(JSON.stringify(q.visualSpec));
+  }
+  if (typeof q.imageDataUrl === 'string' && q.imageDataUrl.startsWith('data:image/') && q.imageDataUrl.length <= 260000) {
+    payload.imageDataUrl = q.imageDataUrl;
+  }
   if (q.solutionVisualSpec && q.solutionVisualSpec.kind && q.solutionVisualSpec.caption) {
     payload.solutionVisualSpec = JSON.parse(JSON.stringify(q.solutionVisualSpec));
+  }
+  if (typeof q.solutionImageDataUrl === 'string' && q.solutionImageDataUrl.startsWith('data:image/') && q.solutionImageDataUrl.length <= 260000) {
+    payload.solutionImageDataUrl = q.solutionImageDataUrl;
   }
 
   try {
@@ -223,21 +232,61 @@ export async function saveFirestoreQuestion(
   }
 }
 
+export async function updateFirestoreQuestionVisuals(
+  id: string,
+  patch: {
+    visualSpec?: SlideVisualSpec | null;
+    imageDataUrl?: string | null;
+    solutionVisualSpec?: SlideVisualSpec | null;
+    solutionImageDataUrl?: string | null;
+  }
+): Promise<void> {
+  const path = `questions/${id}`;
+  const updates: Record<string, unknown> = {};
+  if (patch.visualSpec !== undefined) {
+    updates.visualSpec =
+      patch.visualSpec && patch.visualSpec.kind && patch.visualSpec.caption
+        ? JSON.parse(JSON.stringify(patch.visualSpec))
+        : deleteField();
+  }
+  if (patch.imageDataUrl !== undefined) {
+    updates.imageDataUrl =
+      typeof patch.imageDataUrl === 'string' &&
+      patch.imageDataUrl.startsWith('data:image/') &&
+      patch.imageDataUrl.length <= 260000
+        ? patch.imageDataUrl
+        : deleteField();
+  }
+  if (patch.solutionVisualSpec !== undefined) {
+    updates.solutionVisualSpec =
+      patch.solutionVisualSpec && patch.solutionVisualSpec.kind && patch.solutionVisualSpec.caption
+        ? JSON.parse(JSON.stringify(patch.solutionVisualSpec))
+        : deleteField();
+  }
+  if (patch.solutionImageDataUrl !== undefined) {
+    updates.solutionImageDataUrl =
+      typeof patch.solutionImageDataUrl === 'string' &&
+      patch.solutionImageDataUrl.startsWith('data:image/') &&
+      patch.solutionImageDataUrl.length <= 260000
+        ? patch.solutionImageDataUrl
+        : deleteField();
+  }
+  if (Object.keys(updates).length === 0) return;
+  try {
+    await updateDoc(doc(db, 'questions', id), updates);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function updateFirestoreQuestionVisualSpec(
   id: string,
   solutionVisualSpec: SlideVisualSpec | null
 ): Promise<void> {
-  const path = `questions/${id}`;
-  try {
-    await updateDoc(doc(db, 'questions', id), {
-      solutionVisualSpec:
-        solutionVisualSpec && solutionVisualSpec.kind && solutionVisualSpec.caption
-          ? JSON.parse(JSON.stringify(solutionVisualSpec))
-          : deleteField(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await updateFirestoreQuestionVisuals(id, {
+    solutionVisualSpec,
+    solutionImageDataUrl: null,
+  });
 }
 
 export async function deleteFirestoreQuestion(id: string): Promise<void> {
@@ -545,6 +594,44 @@ export async function saveFirestoreAssignment(
   const id = makeId('assign');
   const path = `assignments/${id}`;
   const uid = auth.currentUser?.uid || a.createdBy;
+  // Sanitize essayPrompts and enforce a safe total raster image budget (< 650 KB) for Firestore 1MB doc limit
+  let imgBudget = 650_000;
+  const safeEssayPrompts = a.essayPrompts.slice(0, 10).map((ep) => {
+    const clean: Record<string, unknown> = {
+      id: ep.id,
+      prompt: String(ep.prompt || '').slice(0, 4000),
+      maxPoints: Number(ep.maxPoints) || 2,
+    };
+    if (ep.visualSpec && ep.visualSpec.kind && ep.visualSpec.caption) {
+      clean.visualSpec = JSON.parse(JSON.stringify(ep.visualSpec));
+    }
+    if (
+      typeof ep.imageDataUrl === 'string' &&
+      ep.imageDataUrl.startsWith('data:image/') &&
+      ep.imageDataUrl.length <= 220_000 &&
+      ep.imageDataUrl.length <= imgBudget
+    ) {
+      clean.imageDataUrl = ep.imageDataUrl;
+      imgBudget -= ep.imageDataUrl.length;
+    }
+    if (typeof ep.solutionGuide === 'string' && ep.solutionGuide.trim()) {
+      clean.solutionGuide = ep.solutionGuide.trim().slice(0, 4000);
+    }
+    if (ep.solutionVisualSpec && ep.solutionVisualSpec.kind && ep.solutionVisualSpec.caption) {
+      clean.solutionVisualSpec = JSON.parse(JSON.stringify(ep.solutionVisualSpec));
+    }
+    if (
+      typeof ep.solutionImageDataUrl === 'string' &&
+      ep.solutionImageDataUrl.startsWith('data:image/') &&
+      ep.solutionImageDataUrl.length <= 220_000 &&
+      ep.solutionImageDataUrl.length <= imgBudget
+    ) {
+      clean.solutionImageDataUrl = ep.solutionImageDataUrl;
+      imgBudget -= ep.solutionImageDataUrl.length;
+    }
+    return clean;
+  });
+
   try {
     await setDoc(doc(db, 'assignments', id), {
       id,
@@ -554,7 +641,7 @@ export async function saveFirestoreAssignment(
       className: a.className.slice(0, 32),
       dueDate: a.dueDate.slice(0, 32),
       mcqQuestionIds: a.mcqQuestionIds.slice(0, 60),
-      essayPrompts: a.essayPrompts.slice(0, 10),
+      essayPrompts: safeEssayPrompts,
       createdBy: uid,
       createdByName: a.createdByName.slice(0, 120),
       createdAt: serverTimestamp(),

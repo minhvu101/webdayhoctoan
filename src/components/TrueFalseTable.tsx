@@ -125,6 +125,7 @@ export function serializeTrueFalseGrid(
 interface TrueFalseTableProps {
   questionLabel: string;
   stem: string;
+  visualNode?: React.ReactNode;
   statements: TrueFalseTableRow[];
   choices: Array<boolean | null>;
   disabled?: boolean;
@@ -135,6 +136,7 @@ interface TrueFalseTableProps {
 export const TrueFalseTable: React.FC<TrueFalseTableProps> = ({
   questionLabel,
   stem,
+  visualNode,
   statements,
   choices,
   disabled = false,
@@ -148,6 +150,8 @@ export const TrueFalseTable: React.FC<TrueFalseTableProps> = ({
         <span className="font-bold text-slate-950 mr-1.5">{questionLabel}.</span>
         <MathText text={stem} className="inline" />
       </div>
+
+      {visualNode}
 
       {/* Clean 3-column table: Phát biểu | Đúng | Sai */}
       <div className="overflow-x-auto">

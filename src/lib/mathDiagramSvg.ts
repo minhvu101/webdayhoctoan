@@ -222,6 +222,183 @@ function resolveSafeColor(color: string | undefined, fallbackIdx = 0): string {
   return named[trimmed.toLowerCase()] || DEFAULT_COLORS[fallbackIdx % DEFAULT_COLORS.length];
 }
 
+function renderGeometryOverlays(
+  spec: SlideVisualSpec,
+  ptMap: Map<string, { x: number; y: number; label: string }>,
+  toX: (x: number) => number,
+  toY: (y: number) => number,
+  scaleX: number,
+  scaleY: number
+): { underLines: string[]; overLines: string[] } {
+  const underLines: string[] = [];
+  const overLines: string[] = [];
+
+  // 1. Shaded polygons (bases, cross-sections, buildings, ground, shaded areas)
+  const polygons = Array.isArray(spec.polygons) ? spec.polygons : [];
+  polygons.forEach((poly, idx) => {
+    if (!Array.isArray(poly?.points) || poly.points.length < 3) return;
+    const coords = poly.points
+      .map((lbl) => ptMap.get(String(lbl || '').trim()))
+      .filter((p): p is { x: number; y: number; label: string } => Boolean(p));
+    if (coords.length < 3) return;
+    const fill = resolveSafeColor(poly.fill, idx);
+    const stroke = poly.stroke ? resolveSafeColor(poly.stroke, idx) : 'none';
+    const opacity =
+      typeof poly.opacity === 'number' && Number.isFinite(poly.opacity)
+        ? Math.min(0.65, Math.max(0.06, poly.opacity))
+        : 0.14;
+    const ptsAttr = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    underLines.push(
+      `<polygon points="${ptsAttr}" fill="${fill}" fill-opacity="${opacity.toFixed(2)}" ${
+        stroke !== 'none' ? `stroke="${stroke}" stroke-width="1.4"` : 'stroke="none"'
+      }/>`
+    );
+    if (poly.label) {
+      const cx = coords.reduce((s, c) => s + c.x, 0) / coords.length;
+      const cy = coords.reduce((s, c) => s + c.y, 0) / coords.length;
+      overLines.push(
+        `<text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${fill}" stroke="#FFFFFF" stroke-width="3.2" paint-order="stroke">${escapeXml(poly.label)}</text>`
+      );
+    }
+  });
+
+  // 2. Ellipses (crucial for 3D cylinders, cones, spheres, tanks, wheels)
+  const ellipses = Array.isArray(spec.ellipses) ? spec.ellipses : [];
+  ellipses.forEach((el, idx) => {
+    if (
+      !el ||
+      !Number.isFinite(el.cx) ||
+      !Number.isFinite(el.cy) ||
+      !Number.isFinite(el.rx) ||
+      !Number.isFinite(el.ry) ||
+      el.rx <= 0 ||
+      el.ry <= 0
+    ) {
+      return;
+    }
+    const cx = toX(el.cx);
+    const cy = toY(el.cy);
+    const rx = el.rx * scaleX;
+    const ry = el.ry * scaleY;
+    const color = resolveSafeColor(el.color, idx);
+    const fillColor = el.fill ? resolveSafeColor(el.fill, idx) : color;
+
+    if (el.dashedTop) {
+      // Subtle filled interior + dashed upper/back half + solid lower/front half
+      underLines.push(
+        `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" fill="${fillColor}" fill-opacity="0.1" stroke="none"/>`
+      );
+      // Upper half (back hidden arc)
+      underLines.push(
+        `<path d="M ${(cx - rx).toFixed(1)} ${cy.toFixed(1)} A ${rx.toFixed(1)} ${ry.toFixed(1)} 0 0 1 ${(cx + rx).toFixed(1)} ${cy.toFixed(1)}" fill="none" stroke="#64748B" stroke-width="2" stroke-dasharray="6 4"/>`
+      );
+      // Lower half (front visible arc)
+      overLines.push(
+        `<path d="M ${(cx - rx).toFixed(1)} ${cy.toFixed(1)} A ${rx.toFixed(1)} ${ry.toFixed(1)} 0 0 0 ${(cx + rx).toFixed(1)} ${cy.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2.4"/>`
+      );
+    } else {
+      underLines.push(
+        `<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" fill="${fillColor}" fill-opacity="0.1" stroke="${color}" stroke-width="2.2" ${el.dashed ? 'stroke-dasharray="6 4"' : ''}/>`
+      );
+    }
+    if (el.label) {
+      overLines.push(
+        `<text x="${cx.toFixed(1)}" y="${(cy + ry + 15).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3" paint-order="stroke">${escapeXml(el.label)}</text>`
+      );
+    }
+  });
+
+  const resolveOverlayPt = (ref: unknown): { x: number; y: number } | undefined => {
+    if (typeof ref === 'string') return ptMap.get(ref.trim());
+    if (Array.isArray(ref) && ref.length >= 2 && Number.isFinite(ref[0]) && Number.isFinite(ref[1])) {
+      return { x: toX(Number(ref[0])), y: toY(Number(ref[1])) };
+    }
+    return undefined;
+  };
+
+  // 3. Right-angle markers (⊥)
+  const rightAngles = Array.isArray(spec.rightAngles) ? spec.rightAngles : [];
+  rightAngles.forEach((ra) => {
+    const v = resolveOverlayPt(ra?.vertex);
+    const a = resolveOverlayPt(ra?.from);
+    const b = resolveOverlayPt(ra?.to);
+    if (!v || !a || !b) return;
+    const da = Math.hypot(a.x - v.x, a.y - v.y);
+    const db = Math.hypot(b.x - v.x, b.y - v.y);
+    if (da < 6 || db < 6) return;
+    const sz = Math.min(13, da * 0.25, db * 0.25);
+    const ux = ((a.x - v.x) / da) * sz;
+    const uy = ((a.y - v.y) / da) * sz;
+    const vx = ((b.x - v.x) / db) * sz;
+    const vy = ((b.y - v.y) / db) * sz;
+    const p1x = v.x + ux;
+    const p1y = v.y + uy;
+    const p2x = v.x + ux + vx;
+    const p2y = v.y + uy + vy;
+    const p3x = v.x + vx;
+    const p3y = v.y + vy;
+    const color = ra.color ? resolveSafeColor(ra.color) : '#DC2626';
+    overLines.push(
+      `<polyline points="${p1x.toFixed(1)},${p1y.toFixed(1)} ${p2x.toFixed(1)},${p2y.toFixed(1)} ${p3x.toFixed(1)},${p3y.toFixed(1)}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/>`
+    );
+  });
+
+  // 4. Angle arcs & labels
+  const angles = Array.isArray(spec.angles) ? spec.angles : [];
+  angles.forEach((ang) => {
+    const v = resolveOverlayPt(ang?.vertex);
+    const a = resolveOverlayPt(ang?.from);
+    const b = resolveOverlayPt(ang?.to);
+    if (!v || !a || !b) return;
+    const da = Math.hypot(a.x - v.x, a.y - v.y);
+    const db = Math.hypot(b.x - v.x, b.y - v.y);
+    if (da < 10 || db < 10) return;
+
+    const angA = Math.atan2(a.y - v.y, a.x - v.x);
+    const angB = Math.atan2(b.y - v.y, b.x - v.x);
+    let diff = angB - angA;
+    while (diff <= -Math.PI) diff += Math.PI * 2;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+
+    const r = Math.min(26, da * 0.34, db * 0.34);
+    const sx = v.x + Math.cos(angA) * r;
+    const sy = v.y + Math.sin(angA) * r;
+    const ex = v.x + Math.cos(angB) * r;
+    const ey = v.y + Math.sin(angB) * r;
+    const sweepFlag = diff >= 0 ? 1 : 0;
+    const color = ang.color ? resolveSafeColor(ang.color) : '#D97706';
+
+    overLines.push(
+      `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 0 ${sweepFlag} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2"/>`
+    );
+    if (ang.label) {
+      const midAng = angA + diff / 2;
+      const lr = r + 15;
+      const lx = v.x + Math.cos(midAng) * lr;
+      const ly = v.y + Math.sin(midAng) * lr + 4;
+      overLines.push(
+        `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.2" paint-order="stroke">${escapeXml(ang.label)}</text>`
+      );
+    }
+  });
+
+  // 5. Contextual annotations (measurements, real-world labels)
+  const annotations = Array.isArray(spec.annotations) ? spec.annotations : [];
+  annotations.forEach((ann) => {
+    if (!ann?.text || !Number.isFinite(ann.x) || !Number.isFinite(ann.y)) return;
+    const ax = toX(ann.x);
+    const ay = toY(ann.y);
+    const color = ann.color ? resolveSafeColor(ann.color) : '#334155';
+    const anchor =
+      ann.align === 'left' ? 'start' : ann.align === 'right' ? 'end' : 'middle';
+    overLines.push(
+      `<text x="${ax.toFixed(1)}" y="${ay.toFixed(1)}" text-anchor="${anchor}" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.4" paint-order="stroke">${escapeXml(ann.text.slice(0, 48))}</text>`
+    );
+  });
+
+  return { underLines, overLines };
+}
+
 function renderCoordinateGraph(spec: SlideVisualSpec): string {
   const W = 640;
   const H = 420;
@@ -373,6 +550,13 @@ function renderCoordinateGraph(spec: SlideVisualSpec): string {
     }
   });
 
+  const scaleX = plotW / (xMax - xMin);
+  const scaleY = plotH / (yMax - yMin);
+  const overlays = renderGeometryOverlays(spec, pointsMap, toX, toY, scaleX, scaleY);
+
+  // Shaded polygons & ellipses beneath curves/segments
+  plotShapes.unshift(...overlays.underLines);
+
   const segments = Array.isArray(spec.segments) ? spec.segments : [];
   segments.forEach((seg, idx) => {
     const a = pointsMap.get((seg.from || '').trim());
@@ -390,6 +574,8 @@ function renderCoordinateGraph(spec: SlideVisualSpec): string {
       );
     }
   });
+
+  plotShapes.push(...overlays.overLines);
 
   // Render points on top
   pointsMap.forEach((pt) => {
@@ -429,10 +615,11 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
   const W = 640;
   const H = 420;
   const padX = 64;
-  const padT = 42;
+  const padT = 40;
   const padB = 56;
   const drawW = W - padX * 2;
   const drawH = H - padT - padB;
+  const isRealWorld = spec.kind === 'real_world_model';
 
   const points = Array.isArray(spec.points)
     ? spec.points.filter((p) => p?.label && Number.isFinite(p.x) && Number.isFinite(p.y))
@@ -440,8 +627,28 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
   const circles = Array.isArray(spec.circles)
     ? spec.circles.filter((c) => Number.isFinite(c.cx) && Number.isFinite(c.cy) && Number.isFinite(c.r) && c.r > 0)
     : [];
+  const ellipses = Array.isArray(spec.ellipses)
+    ? spec.ellipses.filter(
+        (e) =>
+          Number.isFinite(e.cx) &&
+          Number.isFinite(e.cy) &&
+          Number.isFinite(e.rx) &&
+          Number.isFinite(e.ry) &&
+          e.rx > 0 &&
+          e.ry > 0
+      )
+    : [];
+  const annotations = Array.isArray(spec.annotations)
+    ? spec.annotations.filter((a) => a?.text && Number.isFinite(a.x) && Number.isFinite(a.y))
+    : [];
+  const curves = Array.isArray(spec.curves) ? spec.curves.filter((c) => c?.expr) : [];
 
-  if (points.length === 0 && circles.length === 0) {
+  if (
+    points.length === 0 &&
+    circles.length === 0 &&
+    ellipses.length === 0 &&
+    curves.length === 0
+  ) {
     return renderFlowDiagram({
       ...spec,
       steps: [spec.caption || 'Hình học minh họa bài toán'],
@@ -453,6 +660,16 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
+
+  if (spec.xRange && Number.isFinite(spec.xRange[0]) && Number.isFinite(spec.xRange[1]) && spec.xRange[1] > spec.xRange[0]) {
+    minX = Math.min(minX, spec.xRange[0]);
+    maxX = Math.max(maxX, spec.xRange[1]);
+  }
+  if (spec.yRange && Number.isFinite(spec.yRange[0]) && Number.isFinite(spec.yRange[1]) && spec.yRange[1] > spec.yRange[0]) {
+    minY = Math.min(minY, spec.yRange[0]);
+    maxY = Math.max(maxY, spec.yRange[1]);
+  }
+
   points.forEach((p) => {
     minX = Math.min(minX, p.x);
     maxX = Math.max(maxX, p.x);
@@ -465,10 +682,31 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
     minY = Math.min(minY, c.cy - c.r);
     maxY = Math.max(maxY, c.cy + c.r);
   });
+  ellipses.forEach((e) => {
+    minX = Math.min(minX, e.cx - e.rx);
+    maxX = Math.max(maxX, e.cx + e.rx);
+    minY = Math.min(minY, e.cy - e.ry);
+    maxY = Math.max(maxY, e.cy + e.ry);
+  });
+  annotations.forEach((a) => {
+    minX = Math.min(minX, a.x);
+    maxX = Math.max(maxX, a.x);
+    minY = Math.min(minY, a.y);
+    maxY = Math.max(maxY, a.y);
+  });
+
+  if (!Number.isFinite(minX)) {
+    minX = -5;
+    maxX = 5;
+  }
+  if (!Number.isFinite(minY)) {
+    minY = 0;
+    maxY = 8;
+  }
 
   const spanX = Math.max(maxX - minX, 2);
   const spanY = Math.max(maxY - minY, 2);
-  const scale = Math.min(drawW / spanX, drawH / spanY) * 0.88;
+  const scale = Math.min(drawW / spanX, drawH / spanY) * 0.86;
   const midX = (minX + maxX) / 2;
   const midY = (minY + maxY) / 2;
   const centerX = W / 2;
@@ -479,25 +717,22 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
 
   const elements: string[] = [];
 
-  // Faint blueprint dot grid background for academic precision feel
-  for (let gx = 40; gx < W - 20; gx += 32) {
-    for (let gy = 36; gy < H - 46; gy += 32) {
-      elements.push(`<circle cx="${gx}" cy="${gy}" r="1" fill="#CBD5E1"/>`);
+  if (isRealWorld) {
+    // Clean architectural / textbook modeling stage backdrop
+    elements.push(
+      `<rect x="18" y="16" width="${W - 36}" height="${H - 64}" rx="12" fill="url(#realWorldSky)"/>`
+    );
+    elements.push(
+      `<line x1="26" y1="${H - 60}" x2="${W - 26}" y2="${H - 60}" stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="4 4"/>`
+    );
+  } else {
+    // Faint blueprint dot grid background for academic precision feel
+    for (let gx = 40; gx < W - 20; gx += 32) {
+      for (let gy = 36; gy < H - 46; gy += 32) {
+        elements.push(`<circle cx="${gx}" cy="${gy}" r="1" fill="#CBD5E1"/>`);
+      }
     }
   }
-
-  // Circles first
-  circles.forEach((c, idx) => {
-    const color = DEFAULT_COLORS[(idx + 1) % DEFAULT_COLORS.length];
-    elements.push(
-      `<circle cx="${toX(c.cx).toFixed(1)}" cy="${toY(c.cy).toFixed(1)}" r="${(c.r * scale).toFixed(1)}" fill="${color}12" stroke="${color}" stroke-width="2.2" ${c.dashed ? 'stroke-dasharray="6 4"' : ''}/>`
-    );
-    if (c.label) {
-      elements.push(
-        `<text x="${toX(c.cx).toFixed(1)}" y="${(toY(c.cy + c.r) - 8).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3" paint-order="stroke">${escapeXml(c.label)}</text>`
-      );
-    }
-  });
 
   const ptMap = new Map<string, { x: number; y: number; rawX: number; rawY: number; label: string }>();
   points.forEach((p) => {
@@ -508,6 +743,55 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
       rawY: p.y,
       label: p.label.trim(),
     });
+  });
+
+  const overlays = renderGeometryOverlays(spec, ptMap, toX, toY, scale, scale);
+  elements.push(...overlays.underLines);
+
+  // Curves (e.g., parabolic arch bridge, projectile trajectory, suspension cable)
+  if (curves.length > 0) {
+    const curveMinX = spec.xRange?.[0] ?? minX;
+    const curveMaxX = spec.xRange?.[1] ?? maxX;
+    curves.forEach((curve, idx) => {
+      const color = resolveSafeColor(curve.color, idx);
+      const samples = 180;
+      const paths: string[] = [];
+      let segPts: string[] = [];
+      let prevY: number | null = null;
+      for (let s = 0; s <= samples; s += 1) {
+        const x = curveMinX + (s / samples) * (curveMaxX - curveMinX);
+        const y = evalMathExpr(curve.expr, x);
+        const valid = Number.isFinite(y) && y >= minY - spanY * 1.5 && y <= maxY + spanY * 1.5;
+        const jump = prevY !== null && Math.abs(y - prevY) > spanY * 1.4;
+        if (!valid || jump) {
+          if (segPts.length >= 2) paths.push(`M ${segPts.join(' L ')}`);
+          segPts = [];
+          prevY = null;
+        } else {
+          segPts.push(`${toX(x).toFixed(1)},${toY(y).toFixed(1)}`);
+          prevY = y;
+        }
+      }
+      if (segPts.length >= 2) paths.push(`M ${segPts.join(' L ')}`);
+      if (paths.length > 0) {
+        elements.push(
+          `<path d="${paths.join(' ')}" fill="none" stroke="${color}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>`
+        );
+      }
+    });
+  }
+
+  // Circles
+  circles.forEach((c, idx) => {
+    const color = DEFAULT_COLORS[(idx + 1) % DEFAULT_COLORS.length];
+    elements.push(
+      `<circle cx="${toX(c.cx).toFixed(1)}" cy="${toY(c.cy).toFixed(1)}" r="${(c.r * scale).toFixed(1)}" fill="${color}12" stroke="${color}" stroke-width="2.2" ${c.dashed ? 'stroke-dasharray="6 4"' : ''}/>`
+    );
+    if (c.label) {
+      elements.push(
+        `<text x="${toX(c.cx).toFixed(1)}" y="${(toY(c.cy + c.r) - 8).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3" paint-order="stroke">${escapeXml(c.label)}</text>`
+      );
+    }
   });
 
   // Segments / edges / vectors
@@ -534,10 +818,12 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
       const mx = (a.x + b.x) / 2;
       const my = (a.y + b.y) / 2 - 8;
       elements.push(
-        `<text x="${mx.toFixed(1)}" y="${my.toFixed(1)}" text-anchor="middle" font-size="12.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke">${escapeXml(seg.label)}</text>`
+        `<text x="${mx.toFixed(1)}" y="${my.toFixed(1)}" text-anchor="middle" font-size="12" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.5" paint-order="stroke">${escapeXml(seg.label)}</text>`
       );
     }
   });
+
+  elements.push(...overlays.overLines);
 
   // Vertices & outward-pushed labels so labels never collide with figure center
   ptMap.forEach((pt) => {
@@ -550,14 +836,22 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
     const ly = Math.min(Math.max(pt.y + oy + 4, 24), H - 52);
 
     elements.push(
-      `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="4.2" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.8"/>`
+      `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="4" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.8"/>`
     );
     elements.push(
-      `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="14" font-weight="800" fill="#0F172A" stroke="#FFFFFF" stroke-width="4" paint-order="stroke">${escapeXml(pt.label)}</text>`
+      `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0F172A" stroke="#FFFFFF" stroke-width="4" paint-order="stroke">${escapeXml(pt.label)}</text>`
     );
   });
 
-  return wrapSvgFrame(W, H, spec.caption, elements.join(''));
+  const extraDefs = isRealWorld
+    ? `<linearGradient id="realWorldSky" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#F0F9FF"/>
+        <stop offset="75%" stop-color="#FFFFFF"/>
+        <stop offset="100%" stop-color="#F8FAFC"/>
+      </linearGradient>`
+    : '';
+
+  return wrapSvgFrame(W, H, spec.caption, elements.join(''), extraDefs);
 }
 
 function renderNumberLine(spec: SlideVisualSpec): string {
@@ -899,6 +1193,7 @@ export function renderSlideVisualSvg(spec: SlideVisualSpec | undefined): string 
       return renderCoordinateGraph(spec);
     case 'geometry_2d':
     case 'geometry_3d':
+    case 'real_world_model':
       return renderGeometryDiagram(spec);
     case 'number_line':
       return renderNumberLine(spec);
@@ -983,26 +1278,52 @@ export async function prepareDeckImagesForPptx(deck: SlideDeckData): Promise<Sli
 }
 
 /**
- * Rasterizes every question's solutionVisualSpec SVG into a crisp high-DPI PNG data URL
- * so Word (.docx) exams and answer keys display mathematical diagrams cleanly in Office/WPS/Google Docs.
+ * Rasterizes every question's visualSpec (question stem) AND solutionVisualSpec (answer key)
+ * SVGs into crisp high-DPI PNG data URLs so Word (.docx) exams and answer keys display
+ * mathematical diagrams cleanly in Office/WPS/Google Docs without losing uploaded custom images.
  */
 export async function prepareQuestionsWithDiagramPngs(questions: Question[]): Promise<Question[]> {
   return Promise.all(
     questions.map(async (q) => {
-      if (q.solutionImageDataUrl) return q;
-      if (!q.solutionVisualSpec) return q;
-      const svg = renderSlideVisualSvg(q.solutionVisualSpec);
-      if (!svg) return q;
-      try {
-        const pngDataUrl = await svgStringToPngDataUrl(svg, 1120, 735);
-        if (!pngDataUrl) return q;
-        return {
-          ...q,
-          solutionImageDataUrl: pngDataUrl,
-        };
-      } catch {
+      let nextImageDataUrl = q.imageDataUrl;
+      let nextSolutionImageDataUrl = q.solutionImageDataUrl;
+
+      if (!nextImageDataUrl && q.visualSpec) {
+        const svg = renderSlideVisualSvg(q.visualSpec);
+        if (svg) {
+          try {
+            const pngDataUrl = await svgStringToPngDataUrl(svg, 1120, 735);
+            if (pngDataUrl) nextImageDataUrl = pngDataUrl;
+          } catch {
+            // keep undefined, Word exporter falls back to SVG
+          }
+        }
+      }
+
+      if (!nextSolutionImageDataUrl && q.solutionVisualSpec) {
+        const svg = renderSlideVisualSvg(q.solutionVisualSpec);
+        if (svg) {
+          try {
+            const pngDataUrl = await svgStringToPngDataUrl(svg, 1120, 735);
+            if (pngDataUrl) nextSolutionImageDataUrl = pngDataUrl;
+          } catch {
+            // keep undefined, Word exporter falls back to SVG
+          }
+        }
+      }
+
+      if (
+        nextImageDataUrl === q.imageDataUrl &&
+        nextSolutionImageDataUrl === q.solutionImageDataUrl
+      ) {
         return q;
       }
+
+      return {
+        ...q,
+        ...(nextImageDataUrl ? { imageDataUrl: nextImageDataUrl } : {}),
+        ...(nextSolutionImageDataUrl ? { solutionImageDataUrl: nextSolutionImageDataUrl } : {}),
+      };
     })
   );
 }

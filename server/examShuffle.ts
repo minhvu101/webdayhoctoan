@@ -486,6 +486,32 @@ export async function exportExamVariantToDocx(
     keyLines.forEach((line) => {
       children.push(makeParagraph(line, { size: 23, spacingAfter: 60 }));
     });
+    const objectiveWithVisuals = variant.questions
+      .map((q, idx) => ({ q, label: variant.answerLabels?.[idx] || `Câu ${idx + 1}` }))
+      .filter(
+        ({ q }) =>
+          q.questionType !== 'essay' &&
+          Boolean(q.solutionVisualSpec || q.solutionImageDataUrl)
+      );
+    if (objectiveWithVisuals.length > 0) {
+      children.push(
+        makeParagraph('HÌNH MINH HỌA LỜI GIẢI PHẦN TRẮC NGHIỆM', {
+          bold: true,
+          size: 23,
+          color: '1E3A8A',
+          spacingAfter: 70,
+        })
+      );
+      objectiveWithVisuals.forEach(({ q, label }) => {
+        children.push(
+          makeParagraph(`${label}: ${q.explanation}`, {
+            size: 22,
+            spacingAfter: 60,
+          })
+        );
+        children.push(...buildQuestionDiagramParagraphs(q));
+      });
+    }
     const essayQs = variant.questions.filter((q) => q.questionType === 'essay');
     if (essayQs.length > 0) {
       children.push(

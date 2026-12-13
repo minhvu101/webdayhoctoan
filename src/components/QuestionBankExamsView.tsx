@@ -40,7 +40,7 @@ import {
   saveFirestoreExam,
   saveFirestoreExamAttempt,
   saveFirestoreQuestion,
-  updateFirestoreQuestionVisualSpec,
+  updateFirestoreQuestionVisuals,
 } from '../lib/firestoreStore.ts';
 import { prepareQuestionsWithDiagramPngs } from '../lib/mathDiagramSvg.ts';
 import {
@@ -51,7 +51,7 @@ import {
 import { isShortAnswerMatch } from '../lib/examGrading.ts';
 import { ExamShuffleModal } from './ExamShuffleModal.tsx';
 import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
-import { MathDiagramPreview } from './MathDiagramPreview.tsx';
+import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPreview.tsx';
 import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathSymbolToolbar } from './MathSymbolToolbar.tsx';
 import { MathText } from './MathText.tsx';
@@ -511,6 +511,11 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
   const qOptRefs = useRef<Array<HTMLInputElement | null>>([null, null, null, null]);
   const qShortRef = useRef<HTMLInputElement>(null);
   const qExplainRef = useRef<HTMLTextAreaElement>(null);
+  const [qVisualSpec, setQVisualSpec] = useState<SlideVisualSpec | undefined>(undefined);
+  const [qImageDataUrl, setQImageDataUrl] = useState<string | undefined>(undefined);
+  const [qSolutionVisualSpec, setQSolutionVisualSpec] = useState<SlideVisualSpec | undefined>(undefined);
+  const [qSolutionImageDataUrl, setQSolutionImageDataUrl] = useState<string | undefined>(undefined);
+  const [qDraftGeneratingVisual, setQDraftGeneratingVisual] = useState<'question' | 'solution' | 'both' | null>(null);
 
   // Teacher: AI generate questions into bank
   const [aiCount, setAiCount] = useState(3);
@@ -769,6 +774,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
         ...(qType === 'short_answer' ? { shortAnswer: qShortAnswer.trim() } : {}),
         points: qPoints > 0 ? qPoints : QUESTION_TYPE_META[qType].defaultPoints,
         explanation: qExplain.trim() || 'Đáp án chuẩn theo chương trình Toán THPT.',
+        ...(qVisualSpec ? { visualSpec: qVisualSpec } : {}),
+        ...(qImageDataUrl ? { imageDataUrl: qImageDataUrl } : {}),
+        ...(qSolutionVisualSpec ? { solutionVisualSpec: qSolutionVisualSpec } : {}),
+        ...(qSolutionImageDataUrl ? { solutionImageDataUrl: qSolutionImageDataUrl } : {}),
       };
 
       if (auth.currentUser && user) {
@@ -820,6 +829,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       ]);
       setQShortAnswer('');
       setQExplain('');
+      setQVisualSpec(undefined);
+      setQImageDataUrl(undefined);
+      setQSolutionVisualSpec(undefined);
+      setQSolutionImageDataUrl(undefined);
       setNotice(
         `Đã tạo câu hỏi (${QUESTION_TYPE_META[qType].shortLabel}) và cập nhật trực tiếp vào Ngân hàng câu hỏi!`
       );
@@ -1065,7 +1078,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
             shortAnswer: g.shortAnswer,
             points: g.points,
             explanation: g.explanation,
+            visualSpec: g.visualSpec,
+            imageDataUrl: g.imageDataUrl,
             solutionVisualSpec: g.solutionVisualSpec,
+            solutionImageDataUrl: g.solutionImageDataUrl,
             createdBy: auth.currentUser.uid,
             createdByName: user.name,
             source: 'AI biên soạn & cập nhật ngân hàng (Cloud)',
@@ -1560,7 +1576,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                 shortAnswer: q.shortAnswer,
                 points: q.points,
                 explanation: q.explanation,
+                visualSpec: q.visualSpec,
+                imageDataUrl: q.imageDataUrl,
                 solutionVisualSpec: q.solutionVisualSpec,
+                solutionImageDataUrl: q.solutionImageDataUrl,
                 createdBy: q.createdBy,
                 createdByName: q.createdByName,
                 createdAt: q.createdAt,
@@ -1809,7 +1828,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                 shortAnswer: gq.shortAnswer,
                 points: gq.points,
                 explanation: gq.explanation,
+                visualSpec: gq.visualSpec,
+                imageDataUrl: gq.imageDataUrl,
                 solutionVisualSpec: gq.solutionVisualSpec,
+                solutionImageDataUrl: gq.solutionImageDataUrl,
                 createdBy: fbUid,
                 createdByName: user.name,
                 source: gq.source || `Sinh từ ma trận: ${examTitle.trim()}`,
@@ -1895,14 +1917,38 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     setShuffleTarget({ exam: ex, questions: resolvedQuestions });
   };
 
-  const applyVisualSpecToLocalState = (
+  const applyVisualPatchToLocalState = (
     questionId: string,
-    visualSpec: SlideVisualSpec | undefined
+    patch: {
+      visualSpec?: SlideVisualSpec | null;
+      imageDataUrl?: string | null;
+      solutionVisualSpec?: SlideVisualSpec | null;
+      solutionImageDataUrl?: string | null;
+    }
   ) => {
-    const patchQuestion = (q: Question): Question =>
-      q.id === questionId
-        ? { ...q, solutionVisualSpec: visualSpec, solutionImageDataUrl: undefined }
-        : q;
+    const patchQuestion = (q: Question): Question => {
+      if (q.id !== questionId) return q;
+      const next: Question = { ...q };
+      if ('visualSpec' in patch) {
+        next.visualSpec = patch.visualSpec ?? undefined;
+        if (!('imageDataUrl' in patch)) next.imageDataUrl = undefined;
+      }
+      if ('imageDataUrl' in patch) {
+        next.imageDataUrl = patch.imageDataUrl ?? undefined;
+        if (patch.imageDataUrl && !('visualSpec' in patch)) next.visualSpec = undefined;
+      }
+      if ('solutionVisualSpec' in patch) {
+        next.solutionVisualSpec = patch.solutionVisualSpec ?? undefined;
+        if (!('solutionImageDataUrl' in patch)) next.solutionImageDataUrl = undefined;
+      }
+      if ('solutionImageDataUrl' in patch) {
+        next.solutionImageDataUrl = patch.solutionImageDataUrl ?? undefined;
+        if (patch.solutionImageDataUrl && !('solutionVisualSpec' in patch)) {
+          next.solutionVisualSpec = undefined;
+        }
+      }
+      return next;
+    };
 
     setQuestions((prev) => prev.map(patchQuestion));
     setAllQuestionsPool((prev) => prev.map(patchQuestion));
@@ -1924,9 +1970,85 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     );
   };
 
+  const handleGenerateDraftVisual = async (
+    target: 'question' | 'solution' | 'both',
+    customHint?: string,
+    styleCategory?: VisualStyleCategory
+  ) => {
+    if (!qContent.trim()) {
+      showToast({
+        variant: 'info',
+        title: 'Chưa có nội dung đề bài',
+        description: 'Thầy/cô vui lòng nhập đề bài trước để AI phân tích và vẽ hình chính xác.',
+      });
+      return;
+    }
+    setQDraftGeneratingVisual(target);
+    try {
+      const res = await apiFetch<{
+        visualSpec?: SlideVisualSpec;
+        questionVisualSpec?: SlideVisualSpec;
+        solutionVisualSpec?: SlideVisualSpec;
+        solutionGuide?: string;
+      }>('/api/questions/generate-solution-visual', {
+        method: 'POST',
+        body: JSON.stringify({
+          grade: qGrade,
+          chapter: qChapter.trim() || 'Toán THPT',
+          topic: qTopic.trim() || 'Tổng hợp',
+          questionType: qType,
+          content: qContent.trim(),
+          explanation: qExplain.trim(),
+          target,
+          styleCategory: styleCategory || 'auto',
+          customHint,
+          maxPoints: qPoints,
+          alsoGenerateSolutionText: !qExplain.trim() && target === 'both',
+        }),
+      });
+      if (target === 'question' || target === 'both') {
+        const qSpec = res.questionVisualSpec || (target === 'question' ? res.visualSpec : undefined);
+        if (qSpec) {
+          setQVisualSpec(qSpec);
+          setQImageDataUrl(undefined);
+        }
+      }
+      if (target === 'solution' || target === 'both') {
+        const sSpec = res.solutionVisualSpec || (target === 'solution' ? res.visualSpec : undefined);
+        if (sSpec) {
+          setQSolutionVisualSpec(sSpec);
+          setQSolutionImageDataUrl(undefined);
+        }
+      }
+      if (!qExplain.trim() && res.solutionGuide) {
+        setQExplain(res.solutionGuide);
+      }
+      showToast({
+        variant: 'success',
+        title:
+          target === 'both'
+            ? 'AI đã vẽ xong Hình Đề bài & Hình Đáp án'
+            : target === 'question'
+              ? 'AI đã vẽ xong Hình minh họa Đề bài'
+              : 'AI đã vẽ xong Hình minh họa Đáp án',
+        description: 'Thầy/cô xem trước ngay bên dưới và bấm Lưu câu hỏi.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể tạo hình minh họa lúc này',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setQDraftGeneratingVisual(null);
+    }
+  };
+
   const handleGenerateVisualForQuestion = async (
     q: Question,
-    customHint?: string
+    target: 'question' | 'solution' | 'both' = 'solution',
+    customHint?: string,
+    styleCategory?: VisualStyleCategory
   ): Promise<SlideVisualSpec | null> => {
     if (!isTeacher) {
       onOpenAuth('login', 'teacher');
@@ -1934,45 +2056,78 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     }
     setGeneratingVisualIds((prev) => new Set(prev).add(q.id));
     try {
-      const res = await apiFetch<{ visualSpec: SlideVisualSpec }>(
-        '/api/questions/generate-solution-visual',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            questionId: q.id,
-            grade: q.grade,
-            chapter: q.chapter,
-            topic: q.topic,
-            questionType: q.questionType || 'essay',
-            content: q.content,
-            explanation: q.explanation,
-            customHint,
-          }),
-        }
-      );
+      const res = await apiFetch<{
+        visualSpec?: SlideVisualSpec;
+        questionVisualSpec?: SlideVisualSpec;
+        solutionVisualSpec?: SlideVisualSpec;
+      }>('/api/questions/generate-solution-visual', {
+        method: 'POST',
+        body: JSON.stringify({
+          questionId: q.id,
+          grade: q.grade,
+          chapter: q.chapter,
+          topic: q.topic,
+          questionType: q.questionType || 'essay',
+          content: q.content,
+          explanation: q.explanation,
+          target,
+          styleCategory: styleCategory || 'auto',
+          customHint,
+          maxPoints: q.points,
+        }),
+      });
+
+      const qSpec = target === 'question' || target === 'both' ? res.questionVisualSpec : undefined;
+      const sSpec =
+        target === 'solution' || target === 'both'
+          ? res.solutionVisualSpec || res.visualSpec
+          : undefined;
+
+      const patch: {
+        visualSpec?: SlideVisualSpec | null;
+        imageDataUrl?: string | null;
+        solutionVisualSpec?: SlideVisualSpec | null;
+        solutionImageDataUrl?: string | null;
+      } = {};
+      if (qSpec) {
+        patch.visualSpec = qSpec;
+        patch.imageDataUrl = null;
+      }
+      if (sSpec) {
+        patch.solutionVisualSpec = sSpec;
+        patch.solutionImageDataUrl = null;
+      }
 
       if (cloudQuestionIds.has(q.id) && auth.currentUser) {
         const canWriteCloud = isAdmin || q.createdBy === auth.currentUser.uid;
         if (canWriteCloud) {
           try {
-            await updateFirestoreQuestionVisualSpec(q.id, res.visualSpec);
+            await updateFirestoreQuestionVisuals(q.id, patch);
           } catch {
             // Non-fatal: still display locally for immediate use & Word export
           }
         }
       }
 
-      applyVisualSpecToLocalState(q.id, res.visualSpec);
+      applyVisualPatchToLocalState(q.id, patch);
       showToast({
         variant: 'success',
-        title: 'AI đã vẽ hình minh họa lời giải',
-        description: res.visualSpec.caption || 'Hình vẽ SVG sẽ tự động chèn vào file Word (.docx) khi xuất đề.',
+        title:
+          target === 'both'
+            ? 'AI đã vẽ cả Hình Đề bài & Hình Đáp án'
+            : target === 'question'
+              ? 'AI đã vẽ Hình minh họa Đề bài'
+              : 'AI đã vẽ Hình minh họa Đáp án',
+        description:
+          sSpec?.caption ||
+          qSpec?.caption ||
+          'Hình vẽ sẽ tự động chèn vào đề thi trực tuyến và file Word (.docx).',
       });
-      return res.visualSpec;
+      return sSpec || qSpec || null;
     } catch (err) {
       showToast({
         variant: 'error',
-        title: 'Không thể tạo hình vẽ đáp án',
+        title: 'Không thể tạo hình vẽ minh họa',
         description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
       });
       return null;
@@ -1985,30 +2140,81 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     }
   };
 
-  const handleRemoveVisualForQuestion = async (q: Question) => {
+  const handleUploadVisualForQuestion = async (
+    q: Question,
+    role: 'question' | 'solution',
+    dataUrl: string
+  ) => {
     if (!isTeacher) return;
+    const patch =
+      role === 'question'
+        ? { imageDataUrl: dataUrl, visualSpec: null }
+        : { solutionImageDataUrl: dataUrl, solutionVisualSpec: null };
+
     if (cloudQuestionIds.has(q.id) && auth.currentUser) {
       const canWriteCloud = isAdmin || q.createdBy === auth.currentUser.uid;
       if (canWriteCloud) {
         try {
-          await updateFirestoreQuestionVisualSpec(q.id, null);
+          await updateFirestoreQuestionVisuals(q.id, patch);
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+    await apiFetch(`/api/questions/${q.id}/visuals`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }).catch(() => {});
+
+    applyVisualPatchToLocalState(q.id, patch);
+    showToast({
+      variant: 'success',
+      title: role === 'question' ? 'Đã tải ảnh minh họa Đề bài' : 'Đã tải ảnh minh họa Đáp án',
+      description: 'Ảnh đã được tối ưu dung lượng và sẽ tự động chèn khi xuất Word (.docx).',
+    });
+  };
+
+  const handleRemoveVisualForQuestion = async (
+    q: Question,
+    role: 'question' | 'solution' = 'solution'
+  ) => {
+    if (!isTeacher) return;
+    const patch =
+      role === 'question'
+        ? { visualSpec: null, imageDataUrl: null }
+        : { solutionVisualSpec: null, solutionImageDataUrl: null };
+
+    if (cloudQuestionIds.has(q.id) && auth.currentUser) {
+      const canWriteCloud = isAdmin || q.createdBy === auth.currentUser.uid;
+      if (canWriteCloud) {
+        try {
+          await updateFirestoreQuestionVisuals(q.id, patch);
         } catch {
           // ignore
         }
       }
     }
-    applyVisualSpecToLocalState(q.id, undefined);
+    await apiFetch(`/api/questions/${q.id}/visuals`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }).catch(() => {});
+
+    applyVisualPatchToLocalState(q.id, patch);
     showToast({
       variant: 'info',
-      title: 'Đã gỡ hình vẽ minh họa',
-      description: 'Thầy/cô có thể bấm "AI tự vẽ hình minh họa" bất cứ lúc nào để tạo lại.',
+      title: role === 'question' ? 'Đã gỡ Hình minh họa Đề bài' : 'Đã gỡ Hình minh họa Đáp án',
+      description: 'Thầy/cô có thể dùng AI vẽ lại hoặc tải ảnh từ máy bất cứ lúc nào.',
     });
   };
 
   const handleBatchDrawEssayVisuals = async () => {
     if (!isTeacher || batchDrawingEssays) return;
     const targets = questions
-      .filter((q) => q.questionType === 'essay' && !q.solutionVisualSpec)
+      .filter(
+        (q) =>
+          q.questionType === 'essay' &&
+          ((!q.visualSpec && !q.imageDataUrl) || (!q.solutionVisualSpec && !q.solutionImageDataUrl))
+      )
       .slice(0, 6);
     if (targets.length === 0) return;
 
@@ -2016,12 +2222,12 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     let okCount = 0;
     try {
       for (const q of targets) {
-        const res = await handleGenerateVisualForQuestion(q);
+        const res = await handleGenerateVisualForQuestion(q, 'both');
         if (res) okCount++;
       }
       if (okCount > 0) {
         setNotice(
-          `AI đã tự động vẽ xong hình minh họa SVG cho ${okCount}/${targets.length} câu Tự luận! Hình vẽ sẽ tự động chèn vào file Word (.docx) khi thầy/cô tải đề.`
+          `AI đã tự động vẽ xong cả Hình Đề bài & Hình Đáp án cho ${okCount}/${targets.length} câu Tự luận! Hình vẽ sẽ tự động chèn vào file Word (.docx) khi thầy/cô tải đề.`
         );
       }
     } finally {
@@ -2906,6 +3112,81 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                     }`}
                   />
 
+                  {/* Dual Illustration Builder (Question + Solution) */}
+                  <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-indigo-950">
+                          Hình minh họa Đề bài &amp; Đáp án (2D · 3D · Đồ thị · Thực tế)
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          AI tự vẽ đồng bộ 2 hình hoặc thầy/cô tải ảnh từ máy tính lên.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={qDraftGeneratingVisual !== null || !qContent.trim()}
+                        onClick={() => handleGenerateDraftVisual('both')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {qDraftGeneratingVisual === 'both' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {qDraftGeneratingVisual === 'both'
+                          ? 'AI đang vẽ 2 hình...'
+                          : 'AI vẽ cả Hình Đề & Đáp án'}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <MathDiagramPreview
+                        role="question"
+                        spec={qVisualSpec}
+                        imageDataUrl={qImageDataUrl}
+                        canEdit
+                        compact
+                        generating={
+                          qDraftGeneratingVisual === 'question' ||
+                          qDraftGeneratingVisual === 'both'
+                        }
+                        onGenerate={(hint, styleCat) =>
+                          handleGenerateDraftVisual('question', hint, styleCat)
+                        }
+                        onUploadImage={(dataUrl) => {
+                          setQImageDataUrl(dataUrl);
+                          setQVisualSpec(undefined);
+                        }}
+                        onRemove={() => {
+                          setQVisualSpec(undefined);
+                          setQImageDataUrl(undefined);
+                        }}
+                      />
+                      <MathDiagramPreview
+                        role="solution"
+                        spec={qSolutionVisualSpec}
+                        imageDataUrl={qSolutionImageDataUrl}
+                        canEdit
+                        compact
+                        generating={
+                          qDraftGeneratingVisual === 'solution' ||
+                          qDraftGeneratingVisual === 'both'
+                        }
+                        onGenerate={(hint, styleCat) =>
+                          handleGenerateDraftVisual('solution', hint, styleCat)
+                        }
+                        onUploadImage={(dataUrl) => {
+                          setQSolutionImageDataUrl(dataUrl);
+                          setQSolutionVisualSpec(undefined);
+                        }}
+                        onRemove={() => {
+                          setQSolutionVisualSpec(undefined);
+                          setQSolutionImageDataUrl(undefined);
+                        }}
+                      />
+                    </div>
+                  </div>
+
                   {/* Live KaTeX Preview */}
                   {showLivePreview &&
                     (qContent.trim() ||
@@ -3077,13 +3358,18 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                 Tìm
               </button>
               {isTeacher &&
-                questions.some((q) => q.questionType === 'essay' && !q.solutionVisualSpec) && (
+                questions.some(
+                  (q) =>
+                    q.questionType === 'essay' &&
+                    ((!q.visualSpec && !q.imageDataUrl) ||
+                      (!q.solutionVisualSpec && !q.solutionImageDataUrl))
+                ) && (
                   <button
                     type="button"
                     disabled={batchDrawingEssays}
                     onClick={handleBatchDrawEssayVisuals}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-60 whitespace-nowrap shrink-0"
-                    title="Tự động dùng AI phân tích và vẽ hình hình học/đồ thị SVG cho các câu Tự luận chưa có hình vẽ"
+                    title="Tự động dùng AI phân tích và vẽ cả Hình Đề bài & Hình Đáp án (2D, 3D, Đồ thị, Thực tế) cho các câu Tự luận"
                   >
                     {batchDrawingEssays ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -3091,8 +3377,8 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                       <Sparkles className="h-3.5 w-3.5" />
                     )}
                     {batchDrawingEssays
-                      ? 'AI đang vẽ hình Tự luận...'
-                      : `AI vẽ hình Tự luận (${questions.filter((q) => q.questionType === 'essay' && !q.solutionVisualSpec).length})`}
+                      ? 'AI đang vẽ Hình Đề & Đáp án...'
+                      : `AI vẽ Hình Đề & Đáp án Tự luận (${questions.filter((q) => q.questionType === 'essay' && ((!q.visualSpec && !q.imageDataUrl) || (!q.solutionVisualSpec && !q.solutionImageDataUrl))).length})`}
                   </button>
                 )}
             </div>
@@ -3159,6 +3445,24 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                           <MathText text={q.content} />
                         </div>
 
+                        {(q.visualSpec || q.imageDataUrl) && (
+                          <MathDiagramPreview
+                            role="question"
+                            spec={q.visualSpec}
+                            imageDataUrl={q.imageDataUrl}
+                            canEdit={isTeacher}
+                            generating={generatingVisualIds.has(q.id)}
+                            onGenerate={(hint, styleCat) =>
+                              handleGenerateVisualForQuestion(q, 'question', hint, styleCat)
+                            }
+                            onUploadImage={(dataUrl) =>
+                              handleUploadVisualForQuestion(q, 'question', dataUrl)
+                            }
+                            onRemove={() => handleRemoveVisualForQuestion(q, 'question')}
+                            compact
+                          />
+                        )}
+
                         {qt === 'mcq' && (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                             {q.options.map((opt, oIdx) => (
@@ -3214,16 +3518,16 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         {qt === 'essay' && (
                           <div className="rounded-xl border border-amber-200 bg-amber-50/60 px-3.5 py-2 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
                             <span>
-                              Bài tập Tự luận ({fmtVnNum(q.points ?? 1.5)} điểm) — Mở mục bên dưới để xem đáp án, biểu điểm &amp; hình vẽ minh họa.
+                              Bài tập Tự luận ({fmtVnNum(q.points ?? 1.5)} điểm) — Mở mục bên dưới để xem đáp án, biểu điểm &amp; hình minh họa.
                             </span>
-                            {q.solutionVisualSpec ? (
-                              <span className="font-bold text-emerald-700">Đã có hình vẽ SVG</span>
+                            {(q.visualSpec || q.imageDataUrl) && (q.solutionVisualSpec || q.solutionImageDataUrl) ? (
+                              <span className="font-bold text-emerald-700">Đủ Hình Đề &amp; Hình Đáp án</span>
                             ) : (
                               isTeacher && (
                                 <button
                                   type="button"
                                   disabled={generatingVisualIds.has(q.id)}
-                                  onClick={() => handleGenerateVisualForQuestion(q)}
+                                  onClick={() => handleGenerateVisualForQuestion(q, 'both')}
                                   className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                                 >
                                   {generatingVisualIds.has(q.id) ? (
@@ -3231,7 +3535,9 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                                   ) : (
                                     <Sparkles className="h-3 w-3" />
                                   )}
-                                  {generatingVisualIds.has(q.id) ? 'Đang vẽ hình...' : 'AI vẽ hình đáp án'}
+                                  {generatingVisualIds.has(q.id)
+                                    ? 'Đang vẽ hình...'
+                                    : 'AI vẽ cả Hình Đề & Đáp án'}
                                 </button>
                               )
                             )}
@@ -3240,21 +3546,66 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
 
                         <details
                           className="text-xs text-slate-700"
-                          open={qt === 'essay' && Boolean(q.solutionVisualSpec)}
+                          open={qt === 'essay' && Boolean(q.solutionVisualSpec || q.solutionImageDataUrl)}
                         >
                           <summary className="cursor-pointer font-semibold text-blue-700 hover:text-blue-800">
                             {qt === 'essay'
-                              ? `Xem hướng dẫn chấm, biểu điểm${q.solutionVisualSpec ? ' & hình vẽ minh họa' : ''}`
-                              : `Xem hướng dẫn giải${q.solutionVisualSpec ? ' & hình vẽ' : ''}`}
+                              ? `Xem hướng dẫn chấm, biểu điểm${q.solutionVisualSpec || q.solutionImageDataUrl ? ' & hình vẽ minh họa' : ''}`
+                              : `Xem hướng dẫn giải${q.solutionVisualSpec || q.solutionImageDataUrl ? ' & hình vẽ' : ''}`}
                           </summary>
-                          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
                             <MathText text={q.explanation} />
+                            {isTeacher && !q.visualSpec && !q.imageDataUrl && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200/80 bg-blue-50/50 px-2.5 py-2">
+                                <span className="text-[11px] font-semibold text-blue-900">
+                                  Câu này chưa có Hình minh họa Đề bài:
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={generatingVisualIds.has(q.id)}
+                                  onClick={() => handleGenerateVisualForQuestion(q, 'both')}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 disabled:opacity-60"
+                                >
+                                  {generatingVisualIds.has(q.id) ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Sparkles className="h-3 w-3" />
+                                  )}
+                                  AI vẽ đồng bộ Hình Đề &amp; Đáp án
+                                </button>
+                              </div>
+                            )}
+                            {isTeacher && !q.visualSpec && !q.imageDataUrl && (
+                              <MathDiagramPreview
+                                role="question"
+                                spec={q.visualSpec}
+                                imageDataUrl={q.imageDataUrl}
+                                canEdit={isTeacher}
+                                generating={generatingVisualIds.has(q.id)}
+                                onGenerate={(hint, styleCat) =>
+                                  handleGenerateVisualForQuestion(q, 'question', hint, styleCat)
+                                }
+                                onUploadImage={(dataUrl) =>
+                                  handleUploadVisualForQuestion(q, 'question', dataUrl)
+                                }
+                                onRemove={() => handleRemoveVisualForQuestion(q, 'question')}
+                                compact
+                              />
+                            )}
                             <MathDiagramPreview
+                              role="solution"
                               spec={q.solutionVisualSpec}
+                              imageDataUrl={q.solutionImageDataUrl}
                               canEdit={isTeacher}
                               generating={generatingVisualIds.has(q.id)}
-                              onGenerate={(hint) => handleGenerateVisualForQuestion(q, hint)}
-                              onRemove={() => handleRemoveVisualForQuestion(q)}
+                              onGenerate={(hint, styleCat) =>
+                                handleGenerateVisualForQuestion(q, 'solution', hint, styleCat)
+                              }
+                              onUploadImage={(dataUrl) =>
+                                handleUploadVisualForQuestion(q, 'solution', dataUrl)
+                              }
+                              onRemove={() => handleRemoveVisualForQuestion(q, 'solution')}
+                              compact
                             />
                           </div>
                         </details>
@@ -4403,6 +4754,13 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         <span className="text-blue-700 mr-1.5">Câu {idx + 1}:</span>
                         <MathText text={q.content} className="inline" />
                       </div>
+                      <MathDiagramPreview
+                        role="question"
+                        spec={q.visualSpec}
+                        imageDataUrl={q.imageDataUrl}
+                        hideWhenEmpty
+                        compact
+                      />
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                         {q.options.map((opt, oIdx) => {
                           const isPicked = picked === oIdx;
@@ -4429,9 +4787,27 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         })}
                       </div>
                       {submittedResult && (
-                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-                          <span className="font-bold">Giải thích: </span>
-                          <MathText text={q.explanation} className="inline" />
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 space-y-2">
+                          <div>
+                            <span className="font-bold">Giải thích: </span>
+                            <MathText text={q.explanation} className="inline" />
+                          </div>
+                          <MathDiagramPreview
+                            role="solution"
+                            spec={q.solutionVisualSpec}
+                            imageDataUrl={q.solutionImageDataUrl}
+                            canEdit={isTeacher}
+                            generating={generatingVisualIds.has(q.id)}
+                            onGenerate={(hint, styleCat) =>
+                              handleGenerateVisualForQuestion(q, 'solution', hint, styleCat)
+                            }
+                            onUploadImage={(dataUrl) =>
+                              handleUploadVisualForQuestion(q, 'solution', dataUrl)
+                            }
+                            onRemove={() => handleRemoveVisualForQuestion(q, 'solution')}
+                            hideWhenEmpty={!isTeacher}
+                            compact
+                          />
                         </div>
                       )}
                     </div>
@@ -4467,6 +4843,17 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                       <TrueFalseTable
                         questionLabel={`Câu ${idx + 1}`}
                         stem={q.content}
+                        visualNode={
+                          q.visualSpec || q.imageDataUrl ? (
+                            <MathDiagramPreview
+                              role="question"
+                              spec={q.visualSpec}
+                              imageDataUrl={q.imageDataUrl}
+                              hideWhenEmpty
+                              compact
+                            />
+                          ) : undefined
+                        }
                         statements={items.map((stmt, sIdx) => ({
                           letter: ['a', 'b', 'c', 'd'][sIdx] || String(sIdx + 1),
                           text: stmt.text,
@@ -4478,9 +4865,27 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         onSelect={setTfChoice}
                       />
                       {submittedResult && (
-                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-                          <span className="font-bold">Giải thích: </span>
-                          <MathText text={q.explanation} className="inline" />
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 space-y-2">
+                          <div>
+                            <span className="font-bold">Giải thích: </span>
+                            <MathText text={q.explanation} className="inline" />
+                          </div>
+                          <MathDiagramPreview
+                            role="solution"
+                            spec={q.solutionVisualSpec}
+                            imageDataUrl={q.solutionImageDataUrl}
+                            canEdit={isTeacher}
+                            generating={generatingVisualIds.has(q.id)}
+                            onGenerate={(hint, styleCat) =>
+                              handleGenerateVisualForQuestion(q, 'solution', hint, styleCat)
+                            }
+                            onUploadImage={(dataUrl) =>
+                              handleUploadVisualForQuestion(q, 'solution', dataUrl)
+                            }
+                            onRemove={() => handleRemoveVisualForQuestion(q, 'solution')}
+                            hideWhenEmpty={!isTeacher}
+                            compact
+                          />
                         </div>
                       )}
                     </div>
@@ -4504,6 +4909,13 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         <span className="text-teal-700 mr-1.5">Câu {idx + 1}:</span>
                         <MathText text={q.content} className="inline" />
                       </div>
+                      <MathDiagramPreview
+                        role="question"
+                        spec={q.visualSpec}
+                        imageDataUrl={q.imageDataUrl}
+                        hideWhenEmpty
+                        compact
+                      />
                       <MathFormulaInput
                         value={val}
                         disabled={Boolean(submittedResult)}
@@ -4533,9 +4945,27 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         </div>
                       )}
                       {submittedResult && (
-                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-                          <span className="font-bold">Hướng dẫn giải: </span>
-                          <MathText text={q.explanation} className="inline" />
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 space-y-2">
+                          <div>
+                            <span className="font-bold">Hướng dẫn giải: </span>
+                            <MathText text={q.explanation} className="inline" />
+                          </div>
+                          <MathDiagramPreview
+                            role="solution"
+                            spec={q.solutionVisualSpec}
+                            imageDataUrl={q.solutionImageDataUrl}
+                            canEdit={isTeacher}
+                            generating={generatingVisualIds.has(q.id)}
+                            onGenerate={(hint, styleCat) =>
+                              handleGenerateVisualForQuestion(q, 'solution', hint, styleCat)
+                            }
+                            onUploadImage={(dataUrl) =>
+                              handleUploadVisualForQuestion(q, 'solution', dataUrl)
+                            }
+                            onRemove={() => handleRemoveVisualForQuestion(q, 'solution')}
+                            hideWhenEmpty={!isTeacher}
+                            compact
+                          />
                         </div>
                       )}
                     </div>
@@ -4573,6 +5003,14 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                           <MathText text={q.content} className="inline" />
                         </div>
 
+                        <MathDiagramPreview
+                          role="question"
+                          spec={q.visualSpec}
+                          imageDataUrl={q.imageDataUrl}
+                          hideWhenEmpty
+                          compact
+                        />
+
                         {!submittedResult ? (
                           <EssayWorkUploader
                             attachments={qFiles}
@@ -4602,17 +5040,24 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                           className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:border-amber-500 focus:outline-none disabled:bg-slate-100"
                         />
                         {submittedResult && (
-                          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
-                            <div className="font-bold text-amber-900 mb-1">
+                          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 space-y-2">
+                            <div className="font-bold text-amber-900">
                               Hướng dẫn chấm &amp; Biểu điểm chi tiết ({fmtVnNum(q.points ?? 1.5)} điểm):
                             </div>
                             <MathText text={q.explanation} />
                             <MathDiagramPreview
+                              role="solution"
                               spec={q.solutionVisualSpec}
+                              imageDataUrl={q.solutionImageDataUrl}
                               canEdit={isTeacher}
                               generating={generatingVisualIds.has(q.id)}
-                              onGenerate={(hint) => handleGenerateVisualForQuestion(q, hint)}
-                              onRemove={() => handleRemoveVisualForQuestion(q)}
+                              onGenerate={(hint, styleCat) =>
+                                handleGenerateVisualForQuestion(q, 'solution', hint, styleCat)
+                              }
+                              onUploadImage={(dataUrl) =>
+                                handleUploadVisualForQuestion(q, 'solution', dataUrl)
+                              }
+                              onRemove={() => handleRemoveVisualForQuestion(q, 'solution')}
                               compact
                             />
                           </div>
@@ -5006,6 +5451,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
           canDrawVisuals={isTeacher}
           generatingVisualIds={generatingVisualIds}
           onGenerateVisual={handleGenerateVisualForQuestion}
+          onUploadVisual={handleUploadVisualForQuestion}
           onRemoveVisual={handleRemoveVisualForQuestion}
           onClose={() => setShuffleTarget(null)}
         />

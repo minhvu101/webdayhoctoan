@@ -24,6 +24,7 @@ import {
   prepareStudentExamQuestions,
 } from '../lib/onlineExamHelpers.ts';
 import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
+import { MathDiagramPreview } from './MathDiagramPreview.tsx';
 import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathText } from './MathText.tsx';
 import { TrueFalseTable } from './TrueFalseTable.tsx';
@@ -800,6 +801,17 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                               <TrueFalseTable
                                 questionLabel={labelText}
                                 stem={q.content}
+                                visualNode={
+                                  q.visualSpec || q.imageDataUrl ? (
+                                    <MathDiagramPreview
+                                      role="question"
+                                      spec={q.visualSpec}
+                                      imageDataUrl={q.imageDataUrl}
+                                      hideWhenEmpty
+                                      compact
+                                    />
+                                  ) : undefined
+                                }
                                 statements={q.trueFalseItems.map((st, sIdx) => ({
                                   letter: ['a', 'b', 'c', 'd'][sIdx] || String(sIdx + 1),
                                   text: st.text,
@@ -819,12 +831,23 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                   });
                                 }}
                               />
-                              {canShowSolutions && q.explanation && (
-                                <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs sm:text-sm text-slate-700 leading-relaxed">
-                                  <span className="font-bold text-slate-900 mr-1.5">
-                                    Lời giải chi tiết:
-                                  </span>
-                                  <MathText text={q.explanation} className="inline" />
+                              {canShowSolutions && (q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                                <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs sm:text-sm text-slate-700 leading-relaxed space-y-2">
+                                  {q.explanation && (
+                                    <div>
+                                      <span className="font-bold text-slate-900 mr-1.5">
+                                        Lời giải chi tiết:
+                                      </span>
+                                      <MathText text={q.explanation} className="inline" />
+                                    </div>
+                                  )}
+                                  <MathDiagramPreview
+                                    role="solution"
+                                    spec={q.solutionVisualSpec}
+                                    imageDataUrl={q.solutionImageDataUrl}
+                                    hideWhenEmpty
+                                    compact
+                                  />
                                 </div>
                               )}
                             </div>
@@ -886,6 +909,14 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                 )}
                               </div>
 
+                              <MathDiagramPreview
+                                role="question"
+                                spec={q.visualSpec}
+                                imageDataUrl={q.imageDataUrl}
+                                hideWhenEmpty
+                                compact
+                              />
+
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                 {preparedItem.optionOrder.map((canonicalIdx, displayIdx) => {
                                   const optText = q.options[canonicalIdx] ?? '';
@@ -938,12 +969,23 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                 })}
                               </div>
 
-                              {canShowSolutions && q.explanation && (
-                                <div className="pt-3 border-t border-slate-100 text-xs sm:text-sm text-slate-700 leading-relaxed">
-                                  <span className="font-bold text-slate-900 mr-1.5">
-                                    Lời giải:
-                                  </span>
-                                  <MathText text={q.explanation} className="inline" />
+                              {canShowSolutions && (q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                                <div className="pt-3 border-t border-slate-100 text-xs sm:text-sm text-slate-700 leading-relaxed space-y-2">
+                                  {q.explanation && (
+                                    <div>
+                                      <span className="font-bold text-slate-900 mr-1.5">
+                                        Lời giải:
+                                      </span>
+                                      <MathText text={q.explanation} className="inline" />
+                                    </div>
+                                  )}
+                                  <MathDiagramPreview
+                                    role="solution"
+                                    spec={q.solutionVisualSpec}
+                                    imageDataUrl={q.solutionImageDataUrl}
+                                    hideWhenEmpty
+                                    compact
+                                  />
                                 </div>
                               )}
                             </article>
@@ -986,6 +1028,14 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                   </button>
                                 )}
                               </div>
+
+                              <MathDiagramPreview
+                                role="question"
+                                spec={q.visualSpec}
+                                imageDataUrl={q.imageDataUrl}
+                                hideWhenEmpty
+                                compact
+                              />
 
                               <MathFormulaInput
                                 value={textVal}
@@ -1036,6 +1086,13 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                       <MathText text={q.explanation} className="inline" />
                                     </div>
                                   )}
+                                  <MathDiagramPreview
+                                    role="solution"
+                                    spec={q.solutionVisualSpec}
+                                    imageDataUrl={q.solutionImageDataUrl}
+                                    hideWhenEmpty
+                                    compact
+                                  />
                                 </div>
                               )}
                             </article>
@@ -1062,6 +1119,14 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                 {q.points ?? 1} điểm
                               </span>
                             </div>
+
+                            <MathDiagramPreview
+                              role="question"
+                              spec={q.visualSpec}
+                              imageDataUrl={q.imageDataUrl}
+                              hideWhenEmpty
+                              compact
+                            />
 
                             {!reviewAttempt ? (
                               <div className="space-y-3">
@@ -1098,12 +1163,23 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                                     {q.points ?? 1} điểm
                                   </div>
                                 )}
-                                {canShowSolutions && q.explanation && (
-                                  <div className="pt-3 border-t border-slate-100 text-xs sm:text-sm text-slate-700 leading-relaxed">
-                                    <span className="font-bold text-slate-900 mr-1.5">
-                                      Hướng dẫn chấm / Lời giải:
-                                    </span>
-                                    <MathText text={q.explanation} className="inline" />
+                                {canShowSolutions && (q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                                  <div className="pt-3 border-t border-slate-100 text-xs sm:text-sm text-slate-700 leading-relaxed space-y-2">
+                                    {q.explanation && (
+                                      <div>
+                                        <span className="font-bold text-slate-900 mr-1.5">
+                                          Hướng dẫn chấm / Lời giải:
+                                        </span>
+                                        <MathText text={q.explanation} className="inline" />
+                                      </div>
+                                    )}
+                                    <MathDiagramPreview
+                                      role="solution"
+                                      spec={q.solutionVisualSpec}
+                                      imageDataUrl={q.solutionImageDataUrl}
+                                      hideWhenEmpty
+                                      compact
+                                    />
                                   </div>
                                 )}
                               </div>

@@ -146,7 +146,7 @@ export function convertExamToAssignmentParts(
   allQuestions: Question[]
 ): {
   mcqQuestionIds: string[];
-  essayPrompts: Array<{ id: string; prompt: string; maxPoints: number }>;
+  essayPrompts: import('../types.ts').EssayPrompt[];
   summaryDescription: string;
   totalQuestionCount: number;
 } {
@@ -178,12 +178,17 @@ export function convertExamToAssignmentParts(
 
   const objectiveIds = [...mcqIds, ...tfIds, ...shortIds].slice(0, 60);
 
-  const essayPrompts: Array<{ id: string; prompt: string; maxPoints: number }> = [];
+  const essayPrompts: import('../types.ts').EssayPrompt[] = [];
   essayItems.slice(0, 10).forEach((q, idx) => {
     essayPrompts.push({
       id: `ep_essay_${Date.now() + idx}`,
       prompt: q.content,
       maxPoints: Math.max(0.5, Math.min(10, q.points ?? 1.5)),
+      ...(q.visualSpec ? { visualSpec: q.visualSpec } : {}),
+      ...(q.imageDataUrl ? { imageDataUrl: q.imageDataUrl } : {}),
+      ...(q.explanation ? { solutionGuide: q.explanation } : {}),
+      ...(q.solutionVisualSpec ? { solutionVisualSpec: q.solutionVisualSpec } : {}),
+      ...(q.solutionImageDataUrl ? { solutionImageDataUrl: q.solutionImageDataUrl } : {}),
     });
   });
 

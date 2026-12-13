@@ -14,7 +14,7 @@ import {
   type ParagraphChild,
 } from 'docx';
 import { latexToMath, Math as DocxMath, MathRun } from 'docx/math';
-import type { Exam, LessonPlanData, Question } from '../src/types.ts';
+import type { Exam, LessonPlanData, Question, SlideVisualSpec } from '../src/types.ts';
 import { renderSlideVisualSvg } from '../src/lib/mathDiagramSvg.ts';
 import { normalizeMathText, normalizeTexExpression } from '../src/lib/mathFormat.ts';
 import { latexToReadableMath } from './latexToUnicode.ts';
@@ -25,32 +25,36 @@ const FALLBACK_WHITE_PNG = Buffer.from(
   'base64'
 );
 
-export function buildQuestionDiagramParagraphs(q: Question): Paragraph[] {
-  const captionText =
-    q.solutionVisualSpec?.caption?.trim() || 'Hình vẽ minh họa lời giải';
-
+function buildVisualParagraphs(
+  spec: SlideVisualSpec | undefined,
+  imageDataUrl: string | undefined,
+  defaultCaption: string,
+  labelPrefix: string
+): Paragraph[] {
+  const captionText = spec?.caption?.trim() || defaultCaption;
   let imageRun: ImageRun | null = null;
-  if (
-    typeof q.solutionImageDataUrl === 'string' &&
-    q.solutionImageDataUrl.startsWith('data:image/png;base64,')
-  ) {
-    try {
-      const base64Data = q.solutionImageDataUrl.slice('data:image/png;base64,'.length);
-      const pngBuffer = Buffer.from(base64Data, 'base64');
-      if (pngBuffer.length > 64) {
-        imageRun = new ImageRun({
-          type: 'png',
-          data: pngBuffer,
-          transformation: { width: 420, height: 276 },
-        });
+
+  if (typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/')) {
+    const match = imageDataUrl.match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+    if (match) {
+      try {
+        const fmt = match[1].toLowerCase() === 'png' ? 'png' : 'jpg';
+        const imgBuffer = Buffer.from(match[2], 'base64');
+        if (imgBuffer.length > 64) {
+          imageRun = new ImageRun({
+            type: fmt,
+            data: imgBuffer,
+            transformation: { width: 420, height: 276 },
+          });
+        }
+      } catch {
+        imageRun = null;
       }
-    } catch {
-      imageRun = null;
     }
   }
 
-  if (!imageRun && q.solutionVisualSpec) {
-    const svgStr = renderSlideVisualSvg(q.solutionVisualSpec);
+  if (!imageRun && spec) {
+    const svgStr = renderSlideVisualSvg(spec);
     if (svgStr) {
       imageRun = new ImageRun({
         type: 'svg',
@@ -69,15 +73,15 @@ export function buildQuestionDiagramParagraphs(q: Question): Paragraph[] {
   return [
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 80, after: 40 },
+      spacing: { before: 70, after: 35 },
       children: [imageRun],
     }),
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { after: 110 },
+      spacing: { after: 95 },
       children: [
         new TextRun({
-          text: `Hình minh họa: ${captionText}`,
+          text: `${labelPrefix}: ${captionText}`,
           font: 'Times New Roman',
           size: 20,
           italics: true,
@@ -86,6 +90,24 @@ export function buildQuestionDiagramParagraphs(q: Question): Paragraph[] {
       ],
     }),
   ];
+}
+
+export function buildQuestionStemDiagramParagraphs(q: Question): Paragraph[] {
+  return buildVisualParagraphs(
+    q.visualSpec,
+    q.imageDataUrl,
+    'Hình vẽ minh họa đề bài',
+    'Hình vẽ đề bài'
+  );
+}
+
+export function buildQuestionDiagramParagraphs(q: Question): Paragraph[] {
+  return buildVisualParagraphs(
+    q.solutionVisualSpec,
+    q.solutionImageDataUrl,
+    'Hình vẽ minh họa lời giải',
+    'Hình minh họa lời giải'
+  );
 }
 
 function normalizeLatexForDocx(raw: string): string {
@@ -474,6 +496,7 @@ export function buildFourPartExamParagraphs(
           ],
         })
       );
+      out.push(...buildQuestionStemDiagramParagraphs(q));
       q.options.forEach((opt, optIdx) => {
         out.push(
           new Paragraph({
@@ -518,6 +541,7 @@ export function buildFourPartExamParagraphs(
           ],
         })
       );
+      out.push(...buildQuestionStemDiagramParagraphs(q));
       const items =
         Array.isArray(q.trueFalseItems) && q.trueFalseItems.length === 4
           ? q.trueFalseItems
@@ -566,6 +590,7 @@ export function buildFourPartExamParagraphs(
           ],
         })
       );
+      out.push(...buildQuestionStemDiagramParagraphs(q));
       out.push(
         new Paragraph({
           spacing: { after: 90 },
@@ -607,6 +632,7 @@ export function buildFourPartExamParagraphs(
           ],
         })
       );
+      out.push(...buildQuestionStemDiagramParagraphs(q));
     });
   }
 

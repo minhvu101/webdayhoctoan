@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { prepareQuestionsWithDiagramPngs } from '../lib/mathDiagramSvg.ts';
-import { MathDiagramPreview } from './MathDiagramPreview.tsx';
+import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPreview.tsx';
 import { MathText } from './MathText.tsx';
 import { useToast } from './ToastProvider.tsx';
 import type {
@@ -32,8 +32,18 @@ interface ExamShuffleModalProps {
   onSelectExam?: (exam: Exam & { questions?: Question[] }) => void;
   canDrawVisuals?: boolean;
   generatingVisualIds?: Set<string>;
-  onGenerateVisual?: (q: Question, customHint?: string) => Promise<SlideVisualSpec | null>;
-  onRemoveVisual?: (q: Question) => Promise<void>;
+  onGenerateVisual?: (
+    q: Question,
+    target?: 'question' | 'solution' | 'both',
+    customHint?: string,
+    styleCategory?: VisualStyleCategory
+  ) => Promise<SlideVisualSpec | null>;
+  onUploadVisual?: (
+    q: Question,
+    role: 'question' | 'solution',
+    dataUrl: string
+  ) => Promise<void>;
+  onRemoveVisual?: (q: Question, role?: 'question' | 'solution') => Promise<void>;
   onClose: () => void;
 }
 
@@ -65,6 +75,7 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
   canDrawVisuals = false,
   generatingVisualIds,
   onGenerateVisual,
+  onUploadVisual,
   onRemoveVisual,
   onClose,
 }) => {
@@ -141,18 +152,31 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exam?.id, questions.length]);
 
-  // Sync updated solutionVisualSpec from parent into already-generated variants without reshuffling
+  // Sync updated question & solution visuals from parent into already-generated variants without reshuffling
   useEffect(() => {
     if (variants.length === 0 || questions.length === 0) return;
-    const visualMap = new Map(questions.map((q) => [q.id, q.solutionVisualSpec]));
+    const parentById = new Map(questions.map((q) => [q.id, q]));
     setVariants((prev) =>
       prev.map((v) => ({
         ...v,
         questions: v.questions.map((vq) => {
-          const nextSpec = visualMap.get(vq.id);
-          return vq.solutionVisualSpec === nextSpec
-            ? vq
-            : { ...vq, solutionVisualSpec: nextSpec, solutionImageDataUrl: undefined };
+          const src = parentById.get(vq.id);
+          if (!src) return vq;
+          if (
+            vq.visualSpec === src.visualSpec &&
+            vq.imageDataUrl === src.imageDataUrl &&
+            vq.solutionVisualSpec === src.solutionVisualSpec &&
+            vq.solutionImageDataUrl === src.solutionImageDataUrl
+          ) {
+            return vq;
+          }
+          return {
+            ...vq,
+            visualSpec: src.visualSpec,
+            imageDataUrl: src.imageDataUrl,
+            solutionVisualSpec: src.solutionVisualSpec,
+            solutionImageDataUrl: src.solutionImageDataUrl,
+          };
         }),
       }))
     );
@@ -172,16 +196,26 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
     try {
       const safeId = exam.id.replace(/[^a-zA-Z0-9_-]/g, '');
       const originalWithPngs = await prepareQuestionsWithDiagramPngs(questions);
-      const pngById = new Map(
-        originalWithPngs
-          .filter((q) => q.solutionImageDataUrl)
-          .map((q) => [q.id, q.solutionImageDataUrl!])
+      const imgById = new Map(
+        originalWithPngs.map((q) => [
+          q.id,
+          {
+            imageDataUrl: q.imageDataUrl,
+            solutionImageDataUrl: q.solutionImageDataUrl,
+          },
+        ])
       );
       const variantsWithPngs = variants.map((v) => ({
         ...v,
-        questions: v.questions.map((vq) =>
-          pngById.has(vq.id) ? { ...vq, solutionImageDataUrl: pngById.get(vq.id) } : vq
-        ),
+        questions: v.questions.map((vq) => {
+          const imgs = imgById.get(vq.id);
+          if (!imgs) return vq;
+          return {
+            ...vq,
+            ...(imgs.imageDataUrl ? { imageDataUrl: imgs.imageDataUrl } : {}),
+            ...(imgs.solutionImageDataUrl ? { solutionImageDataUrl: imgs.solutionImageDataUrl } : {}),
+          };
+        }),
       }));
       await downloadBinaryFile(
         '/api/exams/export-variants-zip',
@@ -249,12 +283,10 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
   const handleDownloadSingleCode = async (variant: ShuffledExamVariant) => {
     setExportingSingle(variant.code);
     try {
-      const variantWithPngs = includeKeyInEachDocx
-        ? {
-            ...variant,
-            questions: await prepareQuestionsWithDiagramPngs(variant.questions),
-          }
-        : variant;
+      const variantWithPngs = {
+        ...variant,
+        questions: await prepareQuestionsWithDiagramPngs(variant.questions),
+      };
       await downloadBinaryFile(
         '/api/exams/export-variant-docx',
         `MaDe-${variant.code}.docx`,
@@ -693,6 +725,36 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
                               <div className="text-sm text-slate-900">
                                 <MathText text={q.content} />
                               </div>
+                              <MathDiagramPreview
+                                role="question"
+                                spec={q.visualSpec}
+                                imageDataUrl={q.imageDataUrl}
+                                canEdit={canDrawVisuals && Boolean(onGenerateVisual)}
+                                generating={Boolean(generatingVisualIds?.has(q.id))}
+                                onGenerate={
+                                  onGenerateVisual
+                                    ? (hint, styleCat) => {
+                                        void onGenerateVisual(q, 'question', hint, styleCat);
+                                      }
+                                    : undefined
+                                }
+                                onUploadImage={
+                                  onUploadVisual
+                                    ? (dataUrl) => {
+                                        void onUploadVisual(q, 'question', dataUrl);
+                                      }
+                                    : undefined
+                                }
+                                onRemove={
+                                  onRemoveVisual
+                                    ? () => {
+                                        void onRemoveVisual(q, 'question');
+                                      }
+                                    : undefined
+                                }
+                                hideWhenEmpty={!canDrawVisuals || (qType !== 'essay' && !q.visualSpec && !q.imageDataUrl)}
+                                compact
+                              />
 
                               {qType === 'mcq' && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
@@ -758,26 +820,67 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
                                   </div>
                                   <MathText text={q.explanation} />
                                   <MathDiagramPreview
+                                    role="solution"
                                     spec={q.solutionVisualSpec}
+                                    imageDataUrl={q.solutionImageDataUrl}
                                     canEdit={canDrawVisuals && Boolean(onGenerateVisual)}
                                     generating={Boolean(generatingVisualIds?.has(q.id))}
                                     onGenerate={
                                       onGenerateVisual
-                                        ? (hint) => {
-                                            void onGenerateVisual(q, hint);
+                                        ? (hint, styleCat) => {
+                                            void onGenerateVisual(q, 'solution', hint, styleCat);
+                                          }
+                                        : undefined
+                                    }
+                                    onUploadImage={
+                                      onUploadVisual
+                                        ? (dataUrl) => {
+                                            void onUploadVisual(q, 'solution', dataUrl);
                                           }
                                         : undefined
                                     }
                                     onRemove={
                                       onRemoveVisual
                                         ? () => {
-                                            void onRemoveVisual(q);
+                                            void onRemoveVisual(q, 'solution');
                                           }
                                         : undefined
                                     }
                                     compact
                                   />
                                 </div>
+                              )}
+
+                              {qType !== 'essay' && (q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                                <MathDiagramPreview
+                                  role="solution"
+                                  spec={q.solutionVisualSpec}
+                                  imageDataUrl={q.solutionImageDataUrl}
+                                  canEdit={canDrawVisuals && Boolean(onGenerateVisual)}
+                                  generating={Boolean(generatingVisualIds?.has(q.id))}
+                                  onGenerate={
+                                    onGenerateVisual
+                                      ? (hint, styleCat) => {
+                                          void onGenerateVisual(q, 'solution', hint, styleCat);
+                                        }
+                                      : undefined
+                                  }
+                                  onUploadImage={
+                                    onUploadVisual
+                                      ? (dataUrl) => {
+                                          void onUploadVisual(q, 'solution', dataUrl);
+                                        }
+                                      : undefined
+                                  }
+                                  onRemove={
+                                    onRemoveVisual
+                                      ? () => {
+                                          void onRemoveVisual(q, 'solution');
+                                        }
+                                      : undefined
+                                  }
+                                  compact
+                                />
                               )}
                             </div>
                           );

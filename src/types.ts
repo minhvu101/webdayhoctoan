@@ -39,6 +39,8 @@ export interface Question {
   shortAnswer?: string;
   points?: number;
   explanation: string;
+  visualSpec?: SlideVisualSpec;
+  imageDataUrl?: string;
   solutionVisualSpec?: SlideVisualSpec;
   solutionImageDataUrl?: string;
   createdBy: string;
@@ -116,6 +118,11 @@ export interface EssayPrompt {
   id: string;
   prompt: string;
   maxPoints: number;
+  visualSpec?: SlideVisualSpec;
+  imageDataUrl?: string;
+  solutionGuide?: string;
+  solutionVisualSpec?: SlideVisualSpec;
+  solutionImageDataUrl?: string;
 }
 
 export interface Assignment {
@@ -265,11 +272,55 @@ export interface SlideVisualCurve {
   color?: string;
 }
 
+export interface SlideVisualPolygon {
+  points: string[];
+  fill?: string;
+  stroke?: string;
+  opacity?: number;
+  label?: string;
+}
+
+export interface SlideVisualRightAngle {
+  vertex: string;
+  from: string;
+  to: string;
+  color?: string;
+}
+
+export interface SlideVisualAngle {
+  vertex: string;
+  from: string;
+  to: string;
+  label?: string;
+  color?: string;
+}
+
+export interface SlideVisualEllipse {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  dashed?: boolean;
+  dashedTop?: boolean;
+  fill?: string;
+  color?: string;
+  label?: string;
+}
+
+export interface SlideVisualAnnotation {
+  x: number;
+  y: number;
+  text: string;
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+}
+
 export interface SlideVisualSpec {
   kind:
     | 'coordinate_graph'
     | 'geometry_2d'
     | 'geometry_3d'
+    | 'real_world_model'
     | 'number_line'
     | 'flow_diagram'
     | 'roadmap_stages'
@@ -281,6 +332,11 @@ export interface SlideVisualSpec {
   points?: SlideVisualPoint[];
   segments?: SlideVisualSegment[];
   circles?: SlideVisualCircle[];
+  ellipses?: SlideVisualEllipse[];
+  polygons?: SlideVisualPolygon[];
+  rightAngles?: SlideVisualRightAngle[];
+  angles?: SlideVisualAngle[];
+  annotations?: SlideVisualAnnotation[];
   marks?: string[];
   signs?: string[];
   steps?: string[];

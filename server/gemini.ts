@@ -1223,6 +1223,7 @@ const VALID_VISUAL_KINDS = new Set([
   'coordinate_graph',
   'geometry_2d',
   'geometry_3d',
+  'real_world_model',
   'number_line',
   'flow_diagram',
   'roadmap_stages',
@@ -1329,11 +1330,114 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
       ? ([Number(v.yRange[0]), Number(v.yRange[1])] as [number, number])
       : undefined;
 
+  const ellipses = Array.isArray(v.ellipses)
+    ? v.ellipses
+        .filter(
+          (e) =>
+            e &&
+            Number.isFinite(Number(e.cx)) &&
+            Number.isFinite(Number(e.cy)) &&
+            Number.isFinite(Number(e.rx)) &&
+            Number.isFinite(Number(e.ry)) &&
+            Number(e.rx) > 0 &&
+            Number(e.ry) > 0
+        )
+        .slice(0, 4)
+        .map((e) => ({
+          cx: Number(e.cx),
+          cy: Number(e.cy),
+          rx: Number(e.rx),
+          ry: Number(e.ry),
+          dashed: Boolean(e.dashed),
+          dashedTop: Boolean(e.dashedTop),
+          fill: e.fill ? sanitizeSlideText(e.fill, 20) : undefined,
+          color: e.color ? sanitizeSlideText(e.color, 20) : undefined,
+          label: e.label ? sanitizeSlideText(e.label, 24) : undefined,
+        }))
+    : undefined;
+
+  const polygons = Array.isArray(v.polygons)
+    ? v.polygons
+        .filter((p) => p && Array.isArray(p.points) && p.points.length >= 3)
+        .slice(0, 6)
+        .map((p) => ({
+          points: p.points.map((pt) => sanitizeSlideText(String(pt), 14)).filter(Boolean).slice(0, 8),
+          fill: p.fill ? sanitizeSlideText(p.fill, 20) : undefined,
+          stroke: p.stroke ? sanitizeSlideText(p.stroke, 20) : undefined,
+          opacity: Number.isFinite(Number(p.opacity))
+            ? Math.min(0.65, Math.max(0.06, Number(p.opacity)))
+            : undefined,
+          label: p.label ? sanitizeSlideText(p.label, 24) : undefined,
+        }))
+        .filter((p) => p.points.length >= 3)
+    : undefined;
+
+  const rightAngles = Array.isArray(v.rightAngles)
+    ? v.rightAngles
+        .filter(
+          (ra) =>
+            ra &&
+            typeof ra.vertex === 'string' &&
+            typeof ra.from === 'string' &&
+            typeof ra.to === 'string'
+        )
+        .slice(0, 6)
+        .map((ra) => ({
+          vertex: sanitizeSlideText(ra.vertex, 14),
+          from: sanitizeSlideText(ra.from, 14),
+          to: sanitizeSlideText(ra.to, 14),
+          color: ra.color ? sanitizeSlideText(ra.color, 20) : undefined,
+        }))
+    : undefined;
+
+  const angles = Array.isArray(v.angles)
+    ? v.angles
+        .filter(
+          (a) =>
+            a &&
+            typeof a.vertex === 'string' &&
+            typeof a.from === 'string' &&
+            typeof a.to === 'string'
+        )
+        .slice(0, 6)
+        .map((a) => ({
+          vertex: sanitizeSlideText(a.vertex, 14),
+          from: sanitizeSlideText(a.from, 14),
+          to: sanitizeSlideText(a.to, 14),
+          label: a.label ? sanitizeSlideText(a.label, 18) : undefined,
+          color: a.color ? sanitizeSlideText(a.color, 20) : undefined,
+        }))
+    : undefined;
+
+  const annotations = Array.isArray(v.annotations)
+    ? v.annotations
+        .filter(
+          (a) =>
+            a &&
+            typeof a.text === 'string' &&
+            a.text.trim().length > 0 &&
+            Number.isFinite(Number(a.x)) &&
+            Number.isFinite(Number(a.y))
+        )
+        .slice(0, 8)
+        .map((a) => ({
+          x: Number(a.x),
+          y: Number(a.y),
+          text: sanitizeSlideText(a.text, 48),
+          color: a.color ? sanitizeSlideText(a.color, 20) : undefined,
+          align:
+            a.align === 'left' || a.align === 'right' || a.align === 'center'
+              ? a.align
+              : undefined,
+        }))
+    : undefined;
+
   // Reject empty visual specs that have no drawable payload
   const hasPayload = Boolean(
     (curves && curves.length > 0) ||
       (points && points.length > 0) ||
       (circles && circles.length > 0) ||
+      (ellipses && ellipses.length > 0) ||
       (marks && marks.length > 0) ||
       (steps && steps.length > 0)
   );
@@ -1348,6 +1452,11 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
     ...(points && points.length > 0 ? { points } : {}),
     ...(segments && segments.length > 0 ? { segments } : {}),
     ...(circles && circles.length > 0 ? { circles } : {}),
+    ...(ellipses && ellipses.length > 0 ? { ellipses } : {}),
+    ...(polygons && polygons.length > 0 ? { polygons } : {}),
+    ...(rightAngles && rightAngles.length > 0 ? { rightAngles } : {}),
+    ...(angles && angles.length > 0 ? { angles } : {}),
+    ...(annotations && annotations.length > 0 ? { annotations } : {}),
     ...(marks && marks.length > 0 ? { marks } : {}),
     ...(signs && signs.length > 0 ? { signs } : {}),
     ...(steps && steps.length > 0 ? { steps } : {}),
@@ -1510,6 +1619,79 @@ const SLIDE_VISUAL_SPEC_SCHEMA = {
           label: { type: Type.STRING },
         },
         required: ['cx', 'cy', 'r'],
+      },
+    },
+    ellipses: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          cx: { type: Type.NUMBER },
+          cy: { type: Type.NUMBER },
+          rx: { type: Type.NUMBER },
+          ry: { type: Type.NUMBER },
+          dashed: { type: Type.BOOLEAN },
+          dashedTop: { type: Type.BOOLEAN },
+          fill: { type: Type.STRING },
+          color: { type: Type.STRING },
+          label: { type: Type.STRING },
+        },
+        required: ['cx', 'cy', 'rx', 'ry'],
+      },
+    },
+    polygons: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          points: { type: Type.ARRAY, items: { type: Type.STRING } },
+          fill: { type: Type.STRING },
+          stroke: { type: Type.STRING },
+          opacity: { type: Type.NUMBER },
+          label: { type: Type.STRING },
+        },
+        required: ['points'],
+      },
+    },
+    rightAngles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          vertex: { type: Type.STRING },
+          from: { type: Type.STRING },
+          to: { type: Type.STRING },
+          color: { type: Type.STRING },
+        },
+        required: ['vertex', 'from', 'to'],
+      },
+    },
+    angles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          vertex: { type: Type.STRING },
+          from: { type: Type.STRING },
+          to: { type: Type.STRING },
+          label: { type: Type.STRING },
+          color: { type: Type.STRING },
+        },
+        required: ['vertex', 'from', 'to'],
+      },
+    },
+    annotations: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          x: { type: Type.NUMBER },
+          y: { type: Type.NUMBER },
+          text: { type: Type.STRING },
+          color: { type: Type.STRING },
+          align: { type: Type.STRING },
+        },
+        required: ['x', 'y', 'text'],
       },
     },
     marks: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -2353,6 +2535,7 @@ export async function generateQuestionsAI(params: {
     shortAnswer?: string;
     points: number;
     explanation: string;
+    visualSpec?: SlideVisualSpec;
     solutionVisualSpec?: SlideVisualSpec;
   }>
 > {
@@ -2370,18 +2553,32 @@ export async function generateQuestionsAI(params: {
     : '';
   const chapterLabel = (params.chapter || params.topic || 'Tổng hợp').trim();
   const topicLabel = (params.topic || params.chapter || 'Tổng hợp').trim();
+  const topicLower = `${chapterLabel} ${topicLabel} ${specText || ''}`.toLowerCase();
+  const topicLikelyNeedsVisual =
+    /(hình học|không gian|chóp|lăng trụ|lập phương|hộp|nón|trụ|cầu|mặt phẳng|khoảng cách|góc|tam giác|đường tròn|elip|parabol|hypebol|vectơ|vector|tọa độ|oxy|oxyz|đồ thị|hàm số|cực trị|tiệm cận|tích phân|diện tích|thể tích|thực tế|tháp|cầu|thang|bể|hồ|quỹ đạo|hình vẽ)/i.test(
+      topicLower
+    );
 
   const visualGuidelineForEssay = includeVisuals
     ? `
-- "solutionVisualSpec" (QUAN TRỌNG — HÌNH VẼ MINH HỌA TRONG ĐÁP ÁN TỰ LUẬN):
-  + BẮT BUỘC tạo "solutionVisualSpec" chuẩn xác nếu bài toán thuộc Hình học không gian (hình chóp S.ABCD, S.ABC, lăng trụ, góc, khoảng cách), Hình học phẳng / Tọa độ Oxy / Oxyz (tam giác, đường tròn, elip, parabol, vectơ, tiếp tuyến), Khảo sát đồ thị hàm số / Tích phân diện tích, hoặc Bất phương trình / Xét dấu đạo hàm (trục xét dấu).
-  + Chọn "kind" phù hợp nhất:
-    * "geometry_3d": dùng tọa độ 2D chiếu phối cảnh đẹp (x trong [0..10], y trong [0..8]), đánh nhãn rõ đỉnh S, A, B, C, D, H, M..., nét khuất dùng dashed:true, đường cao/khoảng cách tô màu nổi bật (color:"#DC2626" hoặc "#0D9488").
-    * "geometry_2d": dùng tọa độ Oxy cân đối, kèm "points", "segments" (arrow:true cho vectơ, dashed:true cho đường phụ/đường cao), "circles" (nếu có đường tròn).
-    * "coordinate_graph": đặt xRange, yRange hợp lý, "curves" dùng biểu thức đại số thuần (ví dụ "x^3 - 3*x + 1", "(2*x - 1)/(x - 1)", "x^2 - 4*x + 3"), đánh dấu điểm cực trị / giao điểm / đỉnh trong "points" và đường tiệm cận / tiếp tuyến trong "segments".
-    * "number_line": dùng "marks" (các nghiệm tăng dần) và "signs" ("+", "-") cho bài xét dấu / bất phương trình.
-  + Với bài thuần đại số/xác suất/tổ hợp không có hình học hay đồ thị, có thể tạo "flow_diagram" gồm 3–4 bước giải trọng tâm trong "steps" hoặc bỏ qua trường này.`
+- "visualSpec" (HÌNH MINH HỌA ĐỀ BÀI — sạch, đúng giả thiết, KHÔNG lộ lời giải/nét phụ):
+  + BẮT BUỘC tạo "visualSpec" chuẩn SGK khi bài toán thuộc Hình học không gian (hình chóp S.ABCD, S.ABC, lăng trụ, hình nón, hình trụ, mặt cầu), Hình học phẳng / Oxy / Oxyz (tam giác, đường tròn, vectơ, conic), Đồ thị hàm số / Tích phân, hoặc Bài toán thực tế (cầu parabol, tháp đo góc nâng, thang tựa tường, bể chứa trụ/nón/hộp, bánh xe, khoảng cách qua sông...).
+  + Chọn "kind":
+    * "geometry_3d": chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), nét khuất dashed:true, đáy/mặt dùng "polygons", đáy tròn nón/trụ/cầu dùng "ellipses" với dashedTop:true, góc vuông dùng "rightAngles".
+    * "geometry_2d": tọa độ Oxy cân đối kèm "points", "segments", "circles", "polygons", "rightAngles", "angles".
+    * "coordinate_graph": xRange, yRange hợp lý, "curves" biểu thức đại số thuần, "points" cho điểm đặc biệt.
+    * "real_world_model": mô hình hóa bài toán thực tế chuẩn SGK dùng kết hợp "polygons" (mặt đất/tòa nhà/bể), "curves" (vòm cầu parabol/quỹ đạo), "ellipses" (bể trụ/bánh xe), "segments" (kích thước kèm label như "40 m", "h"), "rightAngles", "angles" ("30°", "45°"), và "annotations" (nhãn bối cảnh thực tế).
+- "solutionVisualSpec" (HÌNH MINH HỌA ĐÁP ÁN / HƯỚNG DẪN CHẤM):
+  + BẮT BUỘC tạo "solutionVisualSpec" đồng bộ với "visualSpec" (giữ nguyên tên đỉnh & tọa độ), VẼ THÊM các nét phụ giải toán (đường cao SH, hình chiếu vuông góc HK, mặt cắt/thiết diện tô màu qua "polygons", góc cần tính qua "angles", ký hiệu vuông góc qua "rightAngles") bằng màu nổi bật "#DC2626" hoặc "#0D9488", hoặc vẽ trục xét dấu ("number_line") / sơ đồ bước giải ("flow_diagram") nếu phù hợp.`
     : '';
+
+  const visualGuidelineForObjective =
+    includeVisuals && topicLikelyNeedsVisual
+      ? `
+- HÌNH MINH HỌA KÉP (tạo cho các câu thuộc Hình học phẳng, Hình học không gian 3D, Đồ thị hàm số hoặc Bài toán thực tế):
+  + "visualSpec": hình minh họa ĐỀ BÀI sạch, thể hiện đúng giả thiết (chọn kind: "geometry_2d" | "geometry_3d" | "coordinate_graph" | "real_world_model", dùng dashed:true cho cạnh khuất, ellipses với dashedTop:true cho nón/trụ/cầu, rightAngles cho góc vuông, angles cho cung góc, annotations cho kích thước thực tế; KHÔNG lộ đáp án).
+  + "solutionVisualSpec": hình minh họa ĐÁP ÁN giữ nguyên hệ tọa độ & đỉnh của đề, bổ sung nét phụ/đường cao/góc/thiết diện/cực trị màu đỏ "#DC2626" hoặc xanh "#0D9488" giúp học sinh hiểu ngay lời giải.`
+      : '';
 
   type GeneratedItem = {
     grade: GradeLevel;
@@ -2401,6 +2598,7 @@ export async function generateQuestionsAI(params: {
     shortAnswer?: string;
     points: number;
     explanation: string;
+    visualSpec?: SlideVisualSpec;
     solutionVisualSpec?: SlideVisualSpec;
   };
 
@@ -2422,7 +2620,7 @@ export async function generateQuestionsAI(params: {
 Mỗi câu gồm:
 - "content": đề dẫn bài toán (ngắn gọn, rõ ràng, sát đúng nội dung kiến thức trên; gắn bối cảnh thực tế nếu mức Vận dụng).
 - "trueFalseItems": ĐÚNG 4 mệnh đề tương ứng ý a), b), c), d) bám sát 100% nội dung và mức độ tư duy của từng ý ở trên (nếu có phân bổ từng ý thì bắt buộc khớp 1-1), mỗi mệnh đề có "text" (KHÔNG ghi tiền tố "a)", "b)") và "isTrue" (boolean true/false, trộn hợp lý cả Đúng và Sai).
-- "explanation": hướng dẫn giải và giải thích ngắn gọn vì sao từng ý a), b), c), d) Đúng hay Sai.
+- "explanation": hướng dẫn giải và giải thích ngắn gọn vì sao từng ý a), b), c), d) Đúng hay Sai.${visualGuidelineForObjective}
 Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON.`;
 
       const arr = await generateJsonResilient<
@@ -2430,6 +2628,8 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
           content: string;
           trueFalseItems: Array<{ text: string; isTrue: boolean }>;
           explanation: string;
+          visualSpec?: Partial<SlideVisualSpec>;
+          solutionVisualSpec?: Partial<SlideVisualSpec>;
         }>
       >(
         ai,
@@ -2437,7 +2637,7 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
           contents: prompt,
           config: {
             systemInstruction: buildMasterSystemInstruction(
-              `Biên soạn câu hỏi Trắc nghiệm Đúng/Sai 4 ý (Phần II) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và bản đặc tả được giao. Tự kiểm chứng từng phép tính để 4 mệnh đề a, b, c, d có giá trị Đúng/Sai chính xác 100%, không mơ hồ, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              `Biên soạn câu hỏi Trắc nghiệm Đúng/Sai 4 ý (Phần II) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và bản đặc tả được giao. Tự kiểm chứng từng phép tính để 4 mệnh đề a, b, c, d có giá trị Đúng/Sai chính xác 100%, không mơ hồ, công thức chuẩn LaTeX. Khi bài toán thuộc hình học phẳng/không gian, đồ thị hoặc bài toán thực tế, tạo đầy đủ visualSpec (hình đề bài) và solutionVisualSpec (hình đáp án). Trả về JSON đúng schema.`,
               'teacher',
               { compactForJson: true }
             ),
@@ -2461,6 +2661,12 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
                     },
                   },
                   explanation: { type: Type.STRING },
+                  ...(includeVisuals && topicLikelyNeedsVisual
+                    ? {
+                        visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                        solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                      }
+                    : {}),
                 },
                 required: ['content', 'trueFalseItems', 'explanation'],
               },
@@ -2485,6 +2691,8 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
             { text: (rawItems[2]?.text || 'Mệnh đề c').trim(), isTrue: Boolean(rawItems[2]?.isTrue) },
             { text: (rawItems[3]?.text || 'Mệnh đề d').trim(), isTrue: Boolean(rawItems[3]?.isTrue) },
           ];
+          const cleanQuestionVisual = includeVisuals ? normalizeVisualSpec(q.visualSpec) : undefined;
+          const cleanSolutionVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
           return {
             grade: params.grade,
             chapter: chapterLabel,
@@ -2502,6 +2710,8 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
             trueFalseItems: tfItems,
             points,
             explanation: (q.explanation || 'Đáp án theo hướng dẫn giải chuẩn GDPT 2018.').trim(),
+            ...(cleanQuestionVisual ? { visualSpec: cleanQuestionVisual } : {}),
+            ...(cleanSolutionVisual ? { solutionVisualSpec: cleanSolutionVisual } : {}),
           };
         });
     }
@@ -2511,7 +2721,7 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
 Mỗi câu gồm:
 - "content": đề bài rõ ràng, sát đúng chuyên đề và yêu cầu cần đạt, có yêu cầu làm tròn cụ thể nếu kết quả là số thập phân (ví dụ: "làm tròn đến hàng phần chục" hoặc "hàng phần trăm").
 - "shortAnswer": ĐÁP SỐ NGẮN GỌN là một con số duy nhất tối đa 4 ký tự tính cả dấu trừ và dấu phẩy thập phân (ví dụ: "12", "-4", "2,5", "0,75") phù hợp tô phiếu trả lời ngắn THPT.
-- "explanation": lời giải chi tiết từng bước dẫn tới đúng đáp số trên.
+- "explanation": lời giải chi tiết từng bước dẫn tới đúng đáp số trên.${visualGuidelineForObjective}
 Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON.`;
 
       const arr = await generateJsonResilient<
@@ -2519,6 +2729,8 @@ Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn 
           content: string;
           shortAnswer: string;
           explanation: string;
+          visualSpec?: Partial<SlideVisualSpec>;
+          solutionVisualSpec?: Partial<SlideVisualSpec>;
         }>
       >(
         ai,
@@ -2526,7 +2738,7 @@ Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn 
           contents: prompt,
           config: {
             systemInstruction: buildMasterSystemInstruction(
-              `Biên soạn câu hỏi Trả lời ngắn (Phần III) Toán THPT chuẩn GDPT 2018. Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Đáp số phải là số ngắn gọn, tính toán kiểm chứng chính xác 100%, lời giải rõ ràng, công thức chuẩn LaTeX. Trả về JSON đúng schema.`,
+              `Biên soạn câu hỏi Trả lời ngắn (Phần III) Toán THPT chuẩn GDPT 2018. Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Đáp số phải là số ngắn gọn, tính toán kiểm chứng chính xác 100%, lời giải rõ ràng, công thức chuẩn LaTeX. Nếu câu hỏi liên quan đến hình học phẳng/không gian, đồ thị hoặc bài toán thực tế, tạo đầy đủ visualSpec (hình đề bài) và solutionVisualSpec (hình đáp án). Trả về JSON đúng schema.`,
               'teacher',
               { compactForJson: true }
             ),
@@ -2540,6 +2752,12 @@ Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn 
                   content: { type: Type.STRING },
                   shortAnswer: { type: Type.STRING },
                   explanation: { type: Type.STRING },
+                  ...(includeVisuals && topicLikelyNeedsVisual
+                    ? {
+                        visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                        solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                      }
+                    : {}),
                 },
                 required: ['content', 'shortAnswer', 'explanation'],
               },
@@ -2551,19 +2769,25 @@ Mọi công thức toán trong đề và lời giải bọc trong $...$ chuẩn 
 
       return arr
         .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
-        .map((q) => ({
-          grade: params.grade,
-          chapter: chapterLabel,
-          topic: topicLabel,
-          difficulty: params.difficulty,
-          questionType: 'short_answer' as QuestionType,
-          content: q.content.trim(),
-          options: ['', '', '', ''] as [string, string, string, string],
-          correctIndex: 0,
-          shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
-          points,
-          explanation: (q.explanation || 'Lời giải chi tiết theo chương trình Toán THPT.').trim(),
-        }));
+        .map((q) => {
+          const cleanQuestionVisual = includeVisuals ? normalizeVisualSpec(q.visualSpec) : undefined;
+          const cleanSolutionVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
+          return {
+            grade: params.grade,
+            chapter: chapterLabel,
+            topic: topicLabel,
+            difficulty: params.difficulty,
+            questionType: 'short_answer' as QuestionType,
+            content: q.content.trim(),
+            options: ['', '', '', ''] as [string, string, string, string],
+            correctIndex: 0,
+            shortAnswer: String(q.shortAnswer ?? '').trim().slice(0, 60) || '0',
+            points,
+            explanation: (q.explanation || 'Lời giải chi tiết theo chương trình Toán THPT.').trim(),
+            ...(cleanQuestionVisual ? { visualSpec: cleanQuestionVisual } : {}),
+            ...(cleanSolutionVisual ? { solutionVisualSpec: cleanSolutionVisual } : {}),
+          };
+        });
     }
 
     if (questionType === 'essay') {
@@ -2588,6 +2812,7 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
         Array<{
           content: string;
           explanation: string;
+          visualSpec?: Partial<SlideVisualSpec>;
           solutionVisualSpec?: Partial<SlideVisualSpec>;
         }>
       >(
@@ -2596,7 +2821,7 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
           contents: prompt,
           config: {
             systemInstruction: buildMasterSystemInstruction(
-              `Biên soạn câu hỏi Tự luận (Phần IV) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Tự kiểm chứng 100% lời giải và biểu điểm chi tiết cộng đủ đúng thang điểm yêu cầu, công thức chuẩn LaTeX. Khi bài toán liên quan đến hình học không gian, hình phẳng, tọa độ, đồ thị hàm số hoặc xét dấu, BẮT BUỘC vẽ hình minh họa chính xác qua solutionVisualSpec (đúng tên đỉnh, nét khuất dashed, đường cao, đồ thị). Trả về JSON đúng schema.`,
+              `Biên soạn câu hỏi Tự luận (Phần IV) Toán THPT chuẩn GDPT 2018 (Kết nối tri thức với cuộc sống). Bám sát 100% chương, đơn vị kiến thức và yêu cầu cần đạt. Tự kiểm chứng 100% lời giải và biểu điểm chi tiết cộng đủ đúng thang điểm yêu cầu, công thức chuẩn LaTeX. Khi bài toán liên quan đến hình học không gian, hình phẳng, tọa độ, đồ thị hàm số hoặc bài toán thực tế, BẮT BUỘC vẽ đầy đủ cả visualSpec (hình minh họa đề bài sạch, đúng giả thiết) VÀ solutionVisualSpec (hình minh họa đáp án có thêm nét phụ, đường cao, góc, thiết diện tô màu). Trả về JSON đúng schema.`,
               'teacher',
               { compactForJson: true }
             ),
@@ -2609,7 +2834,12 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
                 properties: {
                   content: { type: Type.STRING },
                   explanation: { type: Type.STRING },
-                  ...(includeVisuals ? { solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA } : {}),
+                  ...(includeVisuals
+                    ? {
+                        visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                        solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                      }
+                    : {}),
                 },
                 required: ['content', 'explanation'],
               },
@@ -2622,7 +2852,8 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
       return arr
         .filter((q) => q && typeof q.content === 'string' && q.content.trim().length > 0)
         .map((q) => {
-          const cleanVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
+          const cleanQuestionVisual = includeVisuals ? normalizeVisualSpec(q.visualSpec) : undefined;
+          const cleanSolutionVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
           return {
             grade: params.grade,
             chapter: chapterLabel,
@@ -2634,14 +2865,15 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. BẮT BUỘC trả v�
             correctIndex: 0,
             points,
             explanation: (q.explanation || 'Hướng dẫn chấm chi tiết theo thang điểm.').trim(),
-            ...(cleanVisual ? { solutionVisualSpec: cleanVisual } : {}),
+            ...(cleanQuestionVisual ? { visualSpec: cleanQuestionVisual } : {}),
+            ...(cleanSolutionVisual ? { solutionVisualSpec: cleanSolutionVisual } : {}),
           };
         });
     }
 
     // Default: Phần I — Trắc nghiệm nhiều lựa chọn (4 phương án A, B, C, D)
     const prompt = `Tạo ĐÚNG ${batchCount} câu hỏi trắc nghiệm nhiều lựa chọn (Phần I) Toán THPT lớp ${params.grade}, chương "${chapterLabel}", nội dung/đơn vị kiến thức "${topicLabel}", mức độ "${params.difficulty}".${specClause}
-Mỗi câu có đúng 4 phương án trả lời (KHÔNG ghi tiền tố A., B., C., D.), 1 đáp án đúng (correctIndex từ 0 đến 3) và lời giải chi tiết.
+Mỗi câu có đúng 4 phương án trả lời (KHÔNG ghi tiền tố A., B., C., D.), 1 đáp án đúng (correctIndex từ 0 đến 3) và lời giải chi tiết.${visualGuidelineForObjective}
 Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BUỘC trả về đúng ${batchCount} phần tử trong mảng JSON (các câu khác nhau, không trùng lặp).`;
 
     const arr = await generateJsonResilient<
@@ -2650,6 +2882,8 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
         options: string[];
         correctIndex: number;
         explanation: string;
+        visualSpec?: Partial<SlideVisualSpec>;
+        solutionVisualSpec?: Partial<SlideVisualSpec>;
       }>
     >(
       ai,
@@ -2660,6 +2894,7 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
             `Biên soạn câu hỏi trắc nghiệm Toán THPT chuẩn GDPT 2018 (bộ sách Kết nối tri thức với cuộc sống) và định hướng đề thi Tốt nghiệp THPT mới.
 - Bám sát 100% chương, nội dung kiến thức và yêu cầu cần đạt của ma trận đề thi.
 - Với mức Vận dụng / Vận dụng cao, ưu tiên lồng ghép bối cảnh bài toán thực tế sinh động khi phù hợp.
+- Khi câu hỏi liên quan đến hình học phẳng, hình học không gian, đồ thị hoặc bài toán thực tế, tạo đầy đủ visualSpec (hình đề bài) và solutionVisualSpec (hình đáp án).
 - Tự kiểm chứng toàn bộ phép tính, điều kiện xác định và đảm bảo chỉ có đúng 1 đáp án chính xác 100%, lời giải chi tiết, công thức chuẩn LaTeX/MathType. Trả về JSON đúng schema.`,
             'teacher',
             { compactForJson: true }
@@ -2675,6 +2910,12 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
                 options: { type: Type.ARRAY, items: { type: Type.STRING } },
                 correctIndex: { type: Type.INTEGER },
                 explanation: { type: Type.STRING },
+                ...(includeVisuals && topicLikelyNeedsVisual
+                  ? {
+                      visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                      solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+                    }
+                  : {}),
               },
               required: ['content', 'options', 'correctIndex', 'explanation'],
             },
@@ -2694,6 +2935,8 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
           String(rawOpts[2] ?? 'Đáp án C'),
           String(rawOpts[3] ?? 'Đáp án D'),
         ];
+        const cleanQuestionVisual = includeVisuals ? normalizeVisualSpec(q.visualSpec) : undefined;
+        const cleanSolutionVisual = includeVisuals ? normalizeVisualSpec(q.solutionVisualSpec) : undefined;
         return {
           grade: params.grade,
           chapter: chapterLabel,
@@ -2705,6 +2948,8 @@ Mọi công thức toán học đặt trong dấu $...$ chuẩn LaTeX. BẮT BU�
           correctIndex: Math.min(Math.max(Number(q.correctIndex ?? 0) || 0, 0), 3),
           points,
           explanation: (q.explanation || 'Đáp án chuẩn theo chương trình Toán THPT.').trim(),
+          ...(cleanQuestionVisual ? { visualSpec: cleanQuestionVisual } : {}),
+          ...(cleanSolutionVisual ? { solutionVisualSpec: cleanSolutionVisual } : {}),
         };
       });
   };
@@ -2758,6 +3003,7 @@ export async function generateMultiSlotQuestionsAI(
       shortAnswer?: string;
       points: number;
       explanation: string;
+      visualSpec?: SlideVisualSpec;
       solutionVisualSpec?: SlideVisualSpec;
     };
   }>
@@ -3125,41 +3371,154 @@ Mọi công thức toán bọc trong $...$ chuẩn LaTeX. Trả về đúng ${to
   return finalResults;
 }
 
+export type VisualStyleCategory =
+  | 'auto'
+  | 'geometry_2d'
+  | 'geometry_3d'
+  | 'coordinate_graph'
+  | 'real_world_model';
+
+const VISUAL_DESIGN_RULES_BLOCK = `QUY TẮC THIẾT KẾ HÌNH VẼ CHUẨN SÁCH GIÁO KHOA TOÁN THPT (GeoGebra / TikZ):
+1. Chọn "kind" phù hợp nhất với bản chất bài toán:
+   - "geometry_3d": Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, hình hộp, hình nón, hình trụ, mặt cầu, góc và khoảng cách).
+     + Dùng tọa độ chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), đỉnh S ở phía trên, đáy nghiêng nhìn rõ không gian 3D.
+     + BẮT BUỘC đặt dashed:true cho các cạnh khuất.
+     + Với hình nón, hình trụ, mặt cầu: dùng "ellipses" với dashedTop:true cho mặt đáy tròn / đường xích đạo (nửa sau tự động vẽ nét đứt, nửa trước nét liền!).
+     + Dùng "polygons" để tô bóng mờ đáy (opacity: 0.12) hoặc thiết diện cần tìm (fill:"#0D9488", opacity: 0.2).
+     + Dùng "rightAngles" để ký hiệu góc vuông ⊥ (VD: SA ⊥ AB, SH ⊥ BC) và "angles" để vẽ cung góc (VD: ∠SCA = 60°).
+   - "geometry_2d": Hình học phẳng, tọa độ Oxy, tam giác, tứ giác, đường tròn, tiếp tuyến, vectơ (arrow:true), elip/parabol hình học.
+     + Đặt tọa độ (x, y) đúng tỷ lệ hình học, không để nhãn điểm đè lên nhau. Dùng "rightAngles", "angles", "circles", "polygons" khi thích hợp.
+   - "coordinate_graph": Khảo sát hàm số, đồ thị parabol/bậc 3/phân thức/mũ-logarit/lượng giác, tương giao, diện tích hình phẳng tích phân.
+     + Đặt xRange, yRange bao trọn cực trị/giao điểm; "curves" dùng biểu thức đại số thuần (VD: "x^3 - 3*x + 1", "(2*x - 1)/(x - 1)", "-0.02*x^2 + 8"); đánh dấu điểm đặc biệt trong "points", tiệm cận/tiếp tuyến trong "segments" (dashed:true cho tiệm cận), miền diện tích trong "polygons".
+   - "real_world_model": Bài toán thực tế (cầu vòm parabol, cổng chào, tháp/cây đo góc nâng, thang tựa tường, bể chứa trụ/nón/hộp chữ nhật, bánh xe đu quay, quỹ đạo chuyển động, đo khoảng cách qua sông...).
+     + Kết hợp "polygons" (tòa nhà, mặt đất, mặt nước, thân bể), "curves" (vòm cầu parabol, quỹ đạo), "ellipses" (bể tròn, bánh xe, mặt cắt trụ với dashedTop:true), "segments" (kích thước kèm label như "40 m", "h = 12 m"), "rightAngles", "angles" ("30°", "45°"), và "annotations" ghi rõ đối tượng thực tế ("Mặt đất", "Đỉnh tháp", "Mặt nước", "Vòm cầu").
+   - "number_line": Trục xét dấu tam thức / đạo hàm / bất phương trình ("marks", "signs").
+   - "flow_diagram": CHỈ dùng khi bài toán thuần đại số/xác suất/tổ hợp hoàn toàn không có hình học, đồ thị hay mô hình không gian.
+2. "caption": chú thích ngắn gọn tiếng Việt chuẩn mực dưới hình vẽ.`;
+
 /**
- * On-demand AI generator that inspects a math question and its detailed solution
- * and produces a clean, mathematically accurate SlideVisualSpec diagram (3D geometry,
- * 2D plane geometry, coordinate function graph, derivative sign line, or step diagram).
+ * Generates mathematically accurate diagram(s) for Question stem (Đề bài),
+ * Solution/Answer Key (Đáp án), or BOTH synchronized in a single AI call.
+ * Optionally generates a structured solution guide for Essay prompts when missing.
  */
-export async function generateSolutionVisualAI(params: {
+export async function generateQuestionVisualPairAI(params: {
   grade?: GradeLevel;
   chapter?: string;
   topic?: string;
   questionType?: QuestionType;
   content: string;
-  explanation: string;
+  explanation?: string;
+  target: 'question' | 'solution' | 'both';
+  styleCategory?: VisualStyleCategory;
   customHint?: string;
-}): Promise<SlideVisualSpec> {
+  maxPoints?: number;
+  alsoGenerateSolutionText?: boolean;
+}): Promise<{
+  visualSpec?: SlideVisualSpec;
+  solutionVisualSpec?: SlideVisualSpec;
+  solutionGuide?: string;
+}> {
   const ai = getClient();
+  const categoryInstruction =
+    params.styleCategory && params.styleCategory !== 'auto'
+      ? `\nLOẠI HÌNH GIÁO VIÊN CHỌN BẮT BUỘC: kind = "${params.styleCategory}".`
+      : '';
   const hintClause = params.customHint?.trim()
     ? `\nYêu cầu bổ sung của giáo viên về hình vẽ: "${params.customHint.trim()}"`
     : '';
+  const explanationBlock = params.explanation?.trim()
+    ? `\nLỜI GIẢI / ĐÁP ÁN HIỆN CÓ:\n${params.explanation.slice(0, 2600)}`
+    : '\n(Chưa có lời giải sẵn — hãy tự giải bài toán chính xác 100% trước khi vẽ hình).';
 
-  const prompt = `Hãy phân tích kỹ đề bài Toán THPT lớp ${params.grade || '12'} (chương "${params.chapter || 'Toán THPT'}", chủ đề "${params.topic || ''}") và lời giải chi tiết dưới đây, sau đó thiết kế ĐÚNG 1 hình vẽ minh họa đáp án ("visualSpec") thật chuẩn xác, rõ nét như sách giáo khoa Kết nối tri thức để chèn trực tiếp vào đáp án Word và hiển thị cho học sinh.
+  if (params.target === 'both') {
+    const needGuide = Boolean(params.alsoGenerateSolutionText && !params.explanation?.trim());
+    const prompt = `Hãy phân tích bài Toán THPT lớp ${params.grade || '12'} (chương "${params.chapter || 'Toán THPT'}", chủ đề "${params.topic || ''}") dưới đây và thiết kế ĐỒNG BỘ CẢ 2 HÌNH MINH HỌA chuẩn Sách giáo khoa:
+1) "visualSpec" — HÌNH MINH HỌA ĐỀ BÀI:
+   - Sạch đẹp, chính xác 100% theo giả thiết đề bài (đúng tên đỉnh, kích thước, góc, hàm số, bối cảnh thực tế).
+   - TUYỆT ĐỐI KHÔNG vẽ thêm đường phụ giải bài, KHÔNG tô điểm/góc là đáp số để giữ tính khách quan cho đề thi/bài tập!
+2) "solutionVisualSpec" — HÌNH MINH HỌA ĐÁP ÁN / HƯỚNG DẪN CHẤM:
+   - Giữ nguyên hệ tọa độ, tỷ lệ và tên đỉnh của "visualSpec".
+   - VẼ THÊM đầy đủ các nét phụ phục vụ lời giải (đường cao phụ SH, hình chiếu vuông góc HK, mặt phẳng/thiết diện tô màu trong "polygons", góc cần tính trong "angles", ký hiệu vuông góc trong "rightAngles", tọa độ cực trị/giao điểm/đáp số) bằng màu nổi bật "#DC2626" hoặc "#0D9488".${
+     needGuide
+       ? `\n3) "solutionGuide" — ĐÁP ÁN & HƯỚNG DẪN CHẤM CHI TIẾT (thang điểm ${params.maxPoints ?? 2} điểm, chia bước rõ ràng +0,25đ / +0,5đ, mọi công thức bọc trong $...$ chuẩn LaTeX).`
+       : ''
+   }
 
 ĐỀ BÀI:
-${params.content.slice(0, 2200)}
+${params.content.slice(0, 2400)}${explanationBlock}${categoryInstruction}${hintClause}
 
-LỜI GIẢI / ĐÁP ÁN:
-${params.explanation.slice(0, 2600)}${hintClause}
+${VISUAL_DESIGN_RULES_BLOCK}
+Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
 
-QUY TẮC THIẾT KẾ HÌNH VẼ BẮT BUỘC:
-1. Chọn "kind" sát nhất với bản chất bài toán:
-   - "geometry_3d": cho Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, góc giữa đường & mặt, khoảng cách...). Dùng tọa độ chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), đỉnh S phía trên, đáy là hình bình hành hoặc tam giác lệch nhìn rõ không gian 3D. BẮT BUỘC đặt dashed:true cho các cạnh khuất, đường cao / đoạn vuông góc phụ (như SH, AH, HK) dùng màu nổi bật (color:"#DC2626" hoặc "#0D9488") kèm nhãn tên đỉnh chính xác 100% theo đề bài.
-   - "geometry_2d": cho Hình học phẳng, tọa độ Oxy, tam giác, đường tròn, tiếp tuyến, vectơ (arrow:true), thiết diện. Đặt tọa độ (x, y) đúng tỷ lệ thực tế của bài toán, không để nhãn điểm đè lên nhau.
-   - "coordinate_graph": cho bài khảo sát hàm số, đồ thị parabol/bậc 3/phân thức/mũ-logarit/lượng giác, tương giao, diện tích tích phân. Cung cấp xRange, yRange bao trọn cực trị/giao điểm; "curves" dùng biểu thức đại số thuần (ví dụ "x^3 - 3*x + 1", "(2*x - 1)/(x - 1)", "x^2 - 4*x + 3"); đánh dấu các điểm đặc biệt (đỉnh, cực trị, giao điểm) trong "points" và đường tiệm cận/tiếp tuyến bằng "segments" (dashed:true cho tiệm cận).
-   - "number_line": cho bài xét dấu tam thức/đạo hàm, bất phương trình, khoảng đồng biến/nghịch biến ("marks" là các nghiệm tăng dần, "signs" là mảng dấu "+" / "-").
-   - "flow_diagram": CHỈ dùng khi bài toán thuần đại số/xác suất/tổ hợp hoàn toàn không có hình học hay đồ thị; liệt kê 3–4 bước giải trọng tâm ngắn gọn trong "steps".
-2. "caption": chú thích ngắn gọn tiếng Việt chuẩn mực dưới hình vẽ (ví dụ: "Hình chóp S.ABCD có SA ⊥ (ABCD), góc giữa SC và (ABCD) là ∠SCA").
+    const raw = await generateJsonResilient<{
+      visualSpec?: Partial<SlideVisualSpec>;
+      solutionVisualSpec?: Partial<SlideVisualSpec>;
+      solutionGuide?: string;
+    } | null>(
+      ai,
+      {
+        contents: prompt,
+        config: {
+          systemInstruction: buildMasterSystemInstruction(
+            `Chuyên gia vẽ hình học 2D/3D, đồ thị hàm số và mô hình hóa bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
+- Đảm bảo 100% khớp tên đỉnh, tọa độ, nét liền/nét đứt (dashed), đáy tròn 3D (ellipses dashedTop:true), góc vuông (rightAngles), cung góc (angles), và kích thước thực tế.
+- Hình đề bài ("visualSpec") sạch, không lộ đáp án; Hình đáp án ("solutionVisualSpec") kế thừa cùng hệ tọa độ và bổ sung nét phụ màu nổi bật.
+- Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
+            'teacher',
+            { compactForJson: true }
+          ),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+              solutionVisualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+              ...(needGuide ? { solutionGuide: { type: Type.STRING } } : {}),
+            },
+            required: ['visualSpec', 'solutionVisualSpec'],
+          },
+        },
+      },
+      { fallback: null, maxFieldLen: 8000 }
+    );
+
+    const visualSpec = normalizeVisualSpec(raw?.visualSpec);
+    const solutionVisualSpec = normalizeVisualSpec(raw?.solutionVisualSpec);
+    const solutionGuide =
+      needGuide && typeof raw?.solutionGuide === 'string' && raw.solutionGuide.trim()
+        ? normalizeRichMathString(raw.solutionGuide.trim())
+        : undefined;
+
+    if (!visualSpec && !solutionVisualSpec) {
+      throw new Error(
+        'AI chưa thể dựng hình vẽ phù hợp cho bài toán này. Thầy/cô thử mô tả thêm gợi ý hình vẽ nhé!'
+      );
+    }
+    return {
+      visualSpec: visualSpec || solutionVisualSpec,
+      solutionVisualSpec: solutionVisualSpec || visualSpec,
+      ...(solutionGuide ? { solutionGuide } : {}),
+    };
+  }
+
+  const isQuestionOnly = params.target === 'question';
+  const prompt = isQuestionOnly
+    ? `Hãy phân tích bài Toán THPT lớp ${params.grade || '12'} (chương "${params.chapter || 'Toán THPT'}", chủ đề "${params.topic || ''}") dưới đây và thiết kế ĐÚNG 1 HÌNH MINH HỌA ĐỀ BÀI ("visualSpec") thật chuẩn xác, rõ nét như sách giáo khoa để chèn vào đề thi / bài tập cho học sinh.
+CHÚ Ý: Đây là HÌNH ĐỀ BÀI — chỉ thể hiện đúng giả thiết đề bài cho (đỉnh, kích thước, góc, đồ thị hoặc mô hình thực tế), KHÔNG vẽ lộ nét phụ giải bài hay ghi đáp án!
+
+ĐỀ BÀI:
+${params.content.slice(0, 2400)}${categoryInstruction}${hintClause}
+
+${VISUAL_DESIGN_RULES_BLOCK}
+Trả về ĐÚNG 1 đối tượng JSON theo schema.`
+    : `Hãy phân tích kỹ đề bài Toán THPT lớp ${params.grade || '12'} (chương "${params.chapter || 'Toán THPT'}", chủ đề "${params.topic || ''}") và lời giải chi tiết dưới đây, sau đó thiết kế ĐÚNG 1 HÌNH MINH HỌA ĐÁP ÁN / HƯỚNG DẪN CHẤM ("visualSpec") thật chuẩn xác, rõ nét như sách giáo khoa để chèn vào đáp án Word và hiển thị cho học sinh.
+CHÚ Ý: Đây là HÌNH ĐÁP ÁN — hãy thể hiện đầy đủ cả hình gốc lẫn các nét phụ giải bài (đường cao phụ, hình chiếu vuông góc, góc cần tìm, thiết diện tô màu, điểm cực trị/giao điểm) bằng màu nổi bật "#DC2626" hoặc "#0D9488".
+
+ĐỀ BÀI:
+${params.content.slice(0, 2200)}${explanationBlock}${categoryInstruction}${hintClause}
+
+${VISUAL_DESIGN_RULES_BLOCK}
 Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
 
   const raw = await generateJsonResilient<Partial<SlideVisualSpec> | null>(
@@ -3168,8 +3527,8 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
       contents: prompt,
       config: {
         systemInstruction: buildMasterSystemInstruction(
-          `Chuyên gia vẽ hình học và đồ thị Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
-- Đảm bảo 100% khớp tên đỉnh, tọa độ, phương trình hàm số, nét liền/nét đứt (dashed) theo đúng đề bài và lời giải.
+          `Chuyên gia vẽ hình học 2D/3D, đồ thị và mô hình bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
+- Đảm bảo 100% khớp tên đỉnh, tọa độ, phương trình hàm số, nét liền/nét đứt (dashed), đáy tròn 3D (ellipses dashedTop:true), góc vuông (rightAngles), cung góc (angles).
 - Hình vẽ phải cân đối, dễ nhìn khi in lên giấy A4 Word (.docx).
 - Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
           'teacher',
@@ -3185,9 +3544,35 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
 
   const normalized = normalizeVisualSpec(raw);
   if (!normalized) {
-    throw new Error('AI chưa thể dựng hình vẽ phù hợp cho câu hỏi này. Thầy/cô thử mô tả thêm gợi ý hình vẽ nhé!');
+    throw new Error(
+      'AI chưa thể dựng hình vẽ phù hợp cho câu hỏi này. Thầy/cô thử mô tả thêm gợi ý hình vẽ nhé!'
+    );
   }
-  return normalized;
+
+  return isQuestionOnly ? { visualSpec: normalized } : { solutionVisualSpec: normalized };
+}
+
+/**
+ * Backward-compatible wrapper that generates a solution diagram for a math question.
+ */
+export async function generateSolutionVisualAI(params: {
+  grade?: GradeLevel;
+  chapter?: string;
+  topic?: string;
+  questionType?: QuestionType;
+  content: string;
+  explanation: string;
+  customHint?: string;
+  styleCategory?: VisualStyleCategory;
+}): Promise<SlideVisualSpec> {
+  const res = await generateQuestionVisualPairAI({
+    ...params,
+    target: 'solution',
+  });
+  if (!res.solutionVisualSpec) {
+    throw new Error('AI chưa thể dựng hình vẽ phù hợp cho câu hỏi này.');
+  }
+  return res.solutionVisualSpec;
 }
 
 export interface ParsedMatrixResult {

@@ -150,6 +150,9 @@ const generateMultiSlotQuestionsAI = async (
 const generateSolutionVisualAI = async (
   ...args: Parameters<GeminiModule['generateSolutionVisualAI']>
 ) => (await loadGemini()).generateSolutionVisualAI(...args);
+const generateQuestionVisualPairAI = async (
+  ...args: Parameters<GeminiModule['generateQuestionVisualPairAI']>
+) => (await loadGemini()).generateQuestionVisualPairAI(...args);
 const matchQuestionsFromBank = async (...args: Parameters<GeminiModule['matchQuestionsFromBank']>) =>
   (await loadGemini()).matchQuestionsFromBank(...args);
 const parseExamDocumentsWithAI = async (...args: Parameters<GeminiModule['parseExamDocumentsWithAI']>) =>
@@ -1445,47 +1448,123 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/questions/generate-solution-visual', requireTeacher, async (req: AuthedRequest, res) => {
     try {
-      const { questionId, grade, chapter, topic, questionType, content, explanation, customHint } =
-        req.body as {
-          questionId?: string;
-          grade?: GradeLevel;
-          chapter?: string;
-          topic?: string;
-          questionType?: QuestionType;
-          content?: string;
-          explanation?: string;
-          customHint?: string;
-        };
+      const {
+        questionId,
+        grade,
+        chapter,
+        topic,
+        questionType,
+        content,
+        explanation,
+        customHint,
+        target,
+        styleCategory,
+        maxPoints,
+        alsoGenerateSolutionText,
+      } = req.body as {
+        questionId?: string;
+        grade?: GradeLevel;
+        chapter?: string;
+        topic?: string;
+        questionType?: QuestionType;
+        content?: string;
+        explanation?: string;
+        customHint?: string;
+        target?: 'question' | 'solution' | 'both';
+        styleCategory?: 'auto' | 'geometry_2d' | 'geometry_3d' | 'coordinate_graph' | 'real_world_model';
+        maxPoints?: number;
+        alsoGenerateSolutionText?: boolean;
+      };
       if (!content?.trim()) {
         res.status(400).json({ error: 'Thiếu nội dung câu hỏi để AI phân tích và vẽ hình.' });
         return;
       }
-      const visualSpec = await generateSolutionVisualAI({
+
+      const resolvedTarget: 'question' | 'solution' | 'both' =
+        target === 'question' || target === 'both' ? target : 'solution';
+
+      const result = await generateQuestionVisualPairAI({
         grade: grade || '12',
         chapter: chapter || 'Toán THPT',
         topic: topic || '',
         questionType: questionType || 'essay',
         content: content.trim(),
         explanation: explanation?.trim() || '',
+        target: resolvedTarget,
+        styleCategory: styleCategory || 'auto',
         customHint: customHint?.trim(),
+        maxPoints: typeof maxPoints === 'number' ? maxPoints : undefined,
+        alsoGenerateSolutionText: Boolean(alsoGenerateSolutionText),
       });
 
       if (questionId) {
         const db = getDb();
         const existingQ = db.questions.find((q) => q.id === questionId);
         if (existingQ) {
-          existingQ.solutionVisualSpec = visualSpec;
+          if (result.visualSpec) {
+            existingQ.visualSpec = result.visualSpec;
+            existingQ.imageDataUrl = undefined;
+          }
+          if (result.solutionVisualSpec) {
+            existingQ.solutionVisualSpec = result.solutionVisualSpec;
+            existingQ.solutionImageDataUrl = undefined;
+          }
           saveDb(db);
         }
       }
 
-      res.json({ visualSpec });
+      res.json({
+        visualSpec: result.solutionVisualSpec || result.visualSpec,
+        questionVisualSpec: result.visualSpec,
+        solutionVisualSpec: result.solutionVisualSpec,
+        ...(result.solutionGuide ? { solutionGuide: result.solutionGuide } : {}),
+      });
     } catch (err) {
       const status = await getGeminiErrorStatus(err);
       res
         .status(status)
-        .json({ error: err instanceof Error ? err.message : 'Lỗi AI vẽ hình minh họa đáp án.' });
+        .json({ error: err instanceof Error ? err.message : 'Lỗi AI vẽ hình minh họa.' });
     }
+  });
+
+  app.put('/api/questions/:id/visuals', requireTeacher, (req: AuthedRequest, res) => {
+    const qId = String(req.params.id || '').trim();
+    const {
+      visualSpec,
+      imageDataUrl,
+      solutionVisualSpec,
+      solutionImageDataUrl,
+    } = req.body as {
+      visualSpec?: Question['visualSpec'] | null;
+      imageDataUrl?: string | null;
+      solutionVisualSpec?: Question['solutionVisualSpec'] | null;
+      solutionImageDataUrl?: string | null;
+    };
+
+    const db = getDb();
+    const existingQ = db.questions.find((q) => q.id === qId);
+    if (existingQ) {
+      if (visualSpec !== undefined) {
+        existingQ.visualSpec = visualSpec ?? undefined;
+      }
+      if (imageDataUrl !== undefined) {
+        existingQ.imageDataUrl =
+          typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image/')
+            ? imageDataUrl.slice(0, 260_000)
+            : undefined;
+      }
+      if (solutionVisualSpec !== undefined) {
+        existingQ.solutionVisualSpec = solutionVisualSpec ?? undefined;
+      }
+      if (solutionImageDataUrl !== undefined) {
+        existingQ.solutionImageDataUrl =
+          typeof solutionImageDataUrl === 'string' && solutionImageDataUrl.startsWith('data:image/')
+            ? solutionImageDataUrl.slice(0, 260_000)
+            : undefined;
+      }
+      saveDb(db);
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/questions/batch', requireTeacher, (req: AuthedRequest, res) => {
@@ -1535,6 +1614,14 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           : {}),
         ...(typeof item.points === 'number' && item.points > 0 ? { points: item.points } : {}),
         explanation: item.explanation?.trim() || 'Đáp án chuẩn theo chương trình Toán THPT.',
+        ...(item.visualSpec ? { visualSpec: item.visualSpec } : {}),
+        ...(typeof item.imageDataUrl === 'string' && item.imageDataUrl.startsWith('data:image/')
+          ? { imageDataUrl: item.imageDataUrl.slice(0, 260_000) }
+          : {}),
+        ...(item.solutionVisualSpec ? { solutionVisualSpec: item.solutionVisualSpec } : {}),
+        ...(typeof item.solutionImageDataUrl === 'string' && item.solutionImageDataUrl.startsWith('data:image/')
+          ? { solutionImageDataUrl: item.solutionImageDataUrl.slice(0, 260_000) }
+          : {}),
         createdBy: req.user!.id,
         createdByName: req.user!.name,
         createdAt: new Date().toISOString(),

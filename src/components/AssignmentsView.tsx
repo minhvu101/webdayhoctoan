@@ -26,6 +26,7 @@ import {
   LogIn,
   RefreshCw,
   Timer,
+  Sparkles,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
@@ -59,6 +60,7 @@ import {
   type TeacherClassItem,
 } from '../lib/teacherClasses.ts';
 import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
+import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPreview.tsx';
 import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathText } from './MathText.tsx';
 import { OnlineExamRoomView } from './OnlineExamRoomView.tsx';
@@ -77,6 +79,7 @@ import type {
   GradeLevel,
   HomeroomClass,
   Question,
+  SlideVisualSpec,
   SubjectGradebookClass,
   SubjectGradebookStudent,
   Submission,
@@ -182,6 +185,12 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   const [showAllGradesQuestions, setShowAllGradesQuestions] = useState(false);
   const [essayPromptText, setEssayPromptText] = useState('');
   const [essayMaxPoints, setEssayMaxPoints] = useState(4);
+  const [essayVisualSpec, setEssayVisualSpec] = useState<SlideVisualSpec | undefined>(undefined);
+  const [essayImageDataUrl, setEssayImageDataUrl] = useState<string | undefined>(undefined);
+  const [essaySolutionGuide, setEssaySolutionGuide] = useState('');
+  const [essaySolutionVisualSpec, setEssaySolutionVisualSpec] = useState<SlideVisualSpec | undefined>(undefined);
+  const [essaySolutionImageDataUrl, setEssaySolutionImageDataUrl] = useState<string | undefined>(undefined);
+  const [essayGeneratingVisual, setEssayGeneratingVisual] = useState<'question' | 'solution' | 'both' | null>(null);
   const [autoPublishReview, setAutoPublishReview] = useState(true);
   const [publishedReviewPath, setPublishedReviewPath] = useState<string | null>(null);
   const [submittingAssign, setSubmittingAssign] = useState(false);
@@ -585,6 +594,83 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     }
   };
 
+  const handleGenerateEssayVisual = async (
+    target: 'question' | 'solution' | 'both',
+    customHint?: string,
+    styleCategory?: VisualStyleCategory
+  ) => {
+    if (!essayPromptText.trim()) {
+      showToast({
+        variant: 'info',
+        title: 'Chưa nhập đề bài tự luận',
+        description: 'Thầy/cô vui lòng nhập đề bài tự luận trước để AI phân tích và vẽ hình chuẩn xác.',
+      });
+      return;
+    }
+    setEssayGeneratingVisual(target);
+    try {
+      const res = await apiFetch<{
+        visualSpec?: SlideVisualSpec;
+        questionVisualSpec?: SlideVisualSpec;
+        solutionVisualSpec?: SlideVisualSpec;
+        solutionGuide?: string;
+      }>('/api/questions/generate-solution-visual', {
+        method: 'POST',
+        body: JSON.stringify({
+          grade,
+          chapter: title.trim() || `Bài tập tự luận Toán ${grade}`,
+          topic: title.trim() || 'Tự luận Toán THPT',
+          questionType: 'essay',
+          content: essayPromptText.trim(),
+          explanation: essaySolutionGuide.trim(),
+          target,
+          styleCategory: styleCategory || 'auto',
+          customHint,
+          maxPoints: essayMaxPoints,
+          alsoGenerateSolutionText: !essaySolutionGuide.trim() && target === 'both',
+        }),
+      });
+      if (target === 'question' || target === 'both') {
+        const qSpec = res.questionVisualSpec || (target === 'question' ? res.visualSpec : undefined);
+        if (qSpec) {
+          setEssayVisualSpec(qSpec);
+          setEssayImageDataUrl(undefined);
+        }
+      }
+      if (target === 'solution' || target === 'both') {
+        const sSpec = res.solutionVisualSpec || (target === 'solution' ? res.visualSpec : undefined);
+        if (sSpec) {
+          setEssaySolutionVisualSpec(sSpec);
+          setEssaySolutionImageDataUrl(undefined);
+        }
+      }
+      if (!essaySolutionGuide.trim() && res.solutionGuide) {
+        setEssaySolutionGuide(res.solutionGuide);
+      }
+      showToast({
+        variant: 'success',
+        title:
+          target === 'both'
+            ? 'AI đã vẽ Hình Đề bài & Hình Đáp án tự luận'
+            : target === 'question'
+              ? 'AI đã vẽ Hình minh họa Đề bài'
+              : 'AI đã vẽ Hình minh họa Đáp án',
+        description:
+          !essaySolutionGuide.trim() && res.solutionGuide
+            ? 'AI cũng đã soạn sẵn hướng dẫn chấm & biểu điểm kèm theo.'
+            : 'Thầy/cô xem trước ngay bên dưới và bấm Giao bài.',
+      });
+    } catch (err) {
+      showToast({
+        variant: 'error',
+        title: 'Không thể tạo hình minh họa lúc này',
+        description: err instanceof Error ? err.message : 'Vui lòng thử lại.',
+      });
+    } finally {
+      setEssayGeneratingVisual(null);
+    }
+  };
+
   const handleCreateAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
     setAssignError('');
@@ -601,7 +687,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     }
 
     let finalMcqIds = [...selectedMcqIds];
-    let finalEssayPrompts: Array<{ id: string; prompt: string; maxPoints: number }> = [];
+    let finalEssayPrompts: EssayPrompt[] = [];
     let finalDescription = description.trim() || 'Hoàn thành phần trắc nghiệm và tự luận đúng hạn.';
 
     if (assignMode === 'exam') {
@@ -619,7 +705,16 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
     } else {
       if (essayPromptText.trim()) {
         finalEssayPrompts = [
-          { id: `ep_${Date.now()}`, prompt: essayPromptText.trim(), maxPoints: essayMaxPoints },
+          {
+            id: `ep_${Date.now()}`,
+            prompt: essayPromptText.trim(),
+            maxPoints: essayMaxPoints,
+            ...(essayVisualSpec ? { visualSpec: essayVisualSpec } : {}),
+            ...(essayImageDataUrl ? { imageDataUrl: essayImageDataUrl } : {}),
+            ...(essaySolutionGuide.trim() ? { solutionGuide: essaySolutionGuide.trim() } : {}),
+            ...(essaySolutionVisualSpec ? { solutionVisualSpec: essaySolutionVisualSpec } : {}),
+            ...(essaySolutionImageDataUrl ? { solutionImageDataUrl: essaySolutionImageDataUrl } : {}),
+          },
         ];
       }
       if (finalMcqIds.length === 0 && finalEssayPrompts.length === 0) {
@@ -706,6 +801,11 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       setDescription('');
       setSelectedMcqIds([]);
       setEssayPromptText('');
+      setEssayVisualSpec(undefined);
+      setEssayImageDataUrl(undefined);
+      setEssaySolutionGuide('');
+      setEssaySolutionVisualSpec(undefined);
+      setEssaySolutionImageDataUrl(undefined);
       setSelectedGrade(grade);
       setSelectedClassFilter('all');
 
@@ -2145,10 +2245,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-amber-700">
-                        Câu hỏi tự luận (giáo viên tự chấm)
+                  <div className="space-y-2.5 rounded-xl border border-amber-200/80 bg-amber-50/35 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-amber-900">
+                        Câu hỏi tự luận (giáo viên chấm — hỗ trợ Hình Đề bài &amp; Hình Đáp án)
                       </label>
                       <div className="flex items-center gap-2 text-xs text-slate-600">
                         <span>Điểm tối đa:</span>
@@ -2166,9 +2266,86 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                       rows={3}
                       value={essayPromptText}
                       onChange={(e) => setEssayPromptText(e.target.value)}
-                      placeholder="Nhập đề bài tự luận (có thể dùng $...$ cho công thức toán)..."
+                      placeholder="Nhập đề bài tự luận (Hình học phẳng 2D, Hình không gian 3D, Đồ thị hoặc Bài toán thực tế; hỗ trợ công thức $...$)..."
                       className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none"
                     />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-slate-600">
+                        Chọn loại hình (2D · 3D · Đồ thị · Thực tế) hoặc tải ảnh từ máy cho cả Đề bài &amp; Đáp án:
+                      </span>
+                      <button
+                        type="button"
+                        disabled={essayGeneratingVisual !== null || !essayPromptText.trim()}
+                        onClick={() => handleGenerateEssayVisual('both')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {essayGeneratingVisual === 'both' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {essayGeneratingVisual === 'both'
+                          ? 'AI đang vẽ 2 hình & soạn đáp án...'
+                          : 'AI vẽ Hình Đề & Đáp án (+ Lời giải)'}
+                      </button>
+                    </div>
+
+                    <MathDiagramPreview
+                      role="question"
+                      spec={essayVisualSpec}
+                      imageDataUrl={essayImageDataUrl}
+                      canEdit
+                      compact
+                      generating={
+                        essayGeneratingVisual === 'question' || essayGeneratingVisual === 'both'
+                      }
+                      onGenerate={(hint, styleCat) =>
+                        handleGenerateEssayVisual('question', hint, styleCat)
+                      }
+                      onUploadImage={(dataUrl) => {
+                        setEssayImageDataUrl(dataUrl);
+                        setEssayVisualSpec(undefined);
+                      }}
+                      onRemove={() => {
+                        setEssayVisualSpec(undefined);
+                        setEssayImageDataUrl(undefined);
+                      }}
+                    />
+
+                    <div className="space-y-1.5 pt-1 border-t border-amber-200/70">
+                      <label className="block text-[11px] font-bold text-emerald-900">
+                        Đáp án &amp; Hướng dẫn chấm tự luận (học sinh chỉ xem sau khi thầy chấm xong)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={essaySolutionGuide}
+                        onChange={(e) => setEssaySolutionGuide(e.target.value)}
+                        placeholder="Nhập lời giải chi tiết & biểu điểm từng bước (hoặc bấm nút AI ở trên để AI tự soạn giúp thầy)..."
+                        className="w-full rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-emerald-500 focus:outline-none"
+                      />
+                      <MathDiagramPreview
+                        role="solution"
+                        spec={essaySolutionVisualSpec}
+                        imageDataUrl={essaySolutionImageDataUrl}
+                        canEdit
+                        compact
+                        generating={
+                          essayGeneratingVisual === 'solution' || essayGeneratingVisual === 'both'
+                        }
+                        onGenerate={(hint, styleCat) =>
+                          handleGenerateEssayVisual('solution', hint, styleCat)
+                        }
+                        onUploadImage={(dataUrl) => {
+                          setEssaySolutionImageDataUrl(dataUrl);
+                          setEssaySolutionVisualSpec(undefined);
+                        }}
+                        onRemove={() => {
+                          setEssaySolutionVisualSpec(undefined);
+                          setEssaySolutionImageDataUrl(undefined);
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
               )}
@@ -2591,6 +2768,30 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                         <div className="text-xs text-slate-700 whitespace-pre-wrap">
                           <MathText text={ep.prompt} />
                         </div>
+                        <MathDiagramPreview
+                          role="question"
+                          spec={ep.visualSpec}
+                          imageDataUrl={ep.imageDataUrl}
+                          hideWhenEmpty
+                          compact
+                        />
+                        {(ep.solutionGuide || ep.solutionVisualSpec || ep.solutionImageDataUrl) && (
+                          <details className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-950">
+                            <summary className="cursor-pointer font-bold text-emerald-800 hover:text-emerald-900">
+                              Xem Đáp án &amp; Hình minh họa hướng dẫn chấm
+                            </summary>
+                            <div className="mt-2 space-y-2">
+                              {ep.solutionGuide && <MathText text={ep.solutionGuide} />}
+                              <MathDiagramPreview
+                                role="solution"
+                                spec={ep.solutionVisualSpec}
+                                imageDataUrl={ep.solutionImageDataUrl}
+                                hideWhenEmpty
+                                compact
+                              />
+                            </div>
+                          </details>
+                        )}
                         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 space-y-2">
                           {studentText ? (
                             <MathText
@@ -2872,6 +3073,13 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                             </span>
                           )}
                         </div>
+                        <MathDiagramPreview
+                          role="question"
+                          spec={q.visualSpec}
+                          imageDataUrl={q.imageDataUrl}
+                          hideWhenEmpty
+                          compact
+                        />
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                           {q.options.map((opt, oIdx) => {
                             const isSelected = picked === oIdx;
@@ -2904,6 +3112,23 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                             );
                           })}
                         </div>
+                        {showAutoReview && (q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                          <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs text-emerald-900 space-y-1.5">
+                            {q.explanation && (
+                              <div>
+                                <strong className="mr-1">Hướng dẫn giải:</strong>
+                                <MathText text={q.explanation} className="inline" />
+                              </div>
+                            )}
+                            <MathDiagramPreview
+                              role="solution"
+                              spec={q.solutionVisualSpec}
+                              imageDataUrl={q.solutionImageDataUrl}
+                              hideWhenEmpty
+                              compact
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2936,6 +3161,17 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                         <TrueFalseTable
                           questionLabel={`Câu ${idx + 1}`}
                           stem={q.content}
+                          visualNode={
+                            q.visualSpec || q.imageDataUrl ? (
+                              <MathDiagramPreview
+                                role="question"
+                                spec={q.visualSpec}
+                                imageDataUrl={q.imageDataUrl}
+                                hideWhenEmpty
+                                compact
+                              />
+                            ) : undefined
+                          }
                           statements={items.map((st, sIdx) => ({
                             letter: ['a', 'b', 'c', 'd'][sIdx] || String(sIdx + 1),
                             text: st.text,
@@ -2955,8 +3191,27 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                           }}
                         />
                         {showAutoReview && (
-                          <div className="text-right text-xs font-semibold text-indigo-800 tabular-nums px-1">
-                            Đúng {subCorrectCount}/4 ý · Điểm câu này: {earnedPts} / {q.points ?? 1} đ
+                          <div className="space-y-1.5">
+                            <div className="text-right text-xs font-semibold text-indigo-800 tabular-nums px-1">
+                              Đúng {subCorrectCount}/4 ý · Điểm câu này: {earnedPts} / {q.points ?? 1} đ
+                            </div>
+                            {(q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs text-emerald-900 space-y-1.5">
+                                {q.explanation && (
+                                  <div>
+                                    <strong className="mr-1">Hướng dẫn giải:</strong>
+                                    <MathText text={q.explanation} className="inline" />
+                                  </div>
+                                )}
+                                <MathDiagramPreview
+                                  role="solution"
+                                  spec={q.solutionVisualSpec}
+                                  imageDataUrl={q.solutionImageDataUrl}
+                                  hideWhenEmpty
+                                  compact
+                                />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -3004,38 +3259,65 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                           )}
                         </div>
 
+                        <MathDiagramPreview
+                          role="question"
+                          spec={q.visualSpec}
+                          imageDataUrl={q.imageDataUrl}
+                          hideWhenEmpty
+                          compact
+                        />
+
                         {showAutoReview ? (
-                          <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs space-y-1">
-                            <div>
-                              <span className="text-slate-500">Đáp số của em: </span>
-                              <strong className="text-slate-900">
-                                {studentVal ? (
-                                  <MathText
-                                    text={
-                                      /\\|\^|_/.test(studentVal) && !studentVal.includes('$')
-                                        ? `$${studentVal}$`
-                                        : studentVal
-                                    }
-                                    className="inline"
-                                  />
-                                ) : (
-                                  '(Bỏ trống)'
-                                )}
-                              </strong>
-                            </div>
-                            {!isMatched && q.shortAnswer && (
-                              <div className="text-emerald-700">
-                                <span>Đáp án đúng: </span>
-                                <strong>
-                                  <MathText
-                                    text={
-                                      /\\|\^|_/.test(q.shortAnswer) && !q.shortAnswer.includes('$')
-                                        ? `$${q.shortAnswer}$`
-                                        : q.shortAnswer
-                                    }
-                                    className="inline"
-                                  />
+                          <div className="space-y-2">
+                            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs space-y-1">
+                              <div>
+                                <span className="text-slate-500">Đáp số của em: </span>
+                                <strong className="text-slate-900">
+                                  {studentVal ? (
+                                    <MathText
+                                      text={
+                                        /\\|\^|_/.test(studentVal) && !studentVal.includes('$')
+                                          ? `$${studentVal}$`
+                                          : studentVal
+                                      }
+                                      className="inline"
+                                    />
+                                  ) : (
+                                    '(Bỏ trống)'
+                                  )}
                                 </strong>
+                              </div>
+                              {!isMatched && q.shortAnswer && (
+                                <div className="text-emerald-700">
+                                  <span>Đáp án đúng: </span>
+                                  <strong>
+                                    <MathText
+                                      text={
+                                        /\\|\^|_/.test(q.shortAnswer) && !q.shortAnswer.includes('$')
+                                          ? `$${q.shortAnswer}$`
+                                          : q.shortAnswer
+                                      }
+                                      className="inline"
+                                    />
+                                  </strong>
+                                </div>
+                              )}
+                            </div>
+                            {(q.explanation || q.solutionVisualSpec || q.solutionImageDataUrl) && (
+                              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-xs text-emerald-900 space-y-1.5">
+                                {q.explanation && (
+                                  <div>
+                                    <strong className="mr-1">Hướng dẫn giải:</strong>
+                                    <MathText text={q.explanation} className="inline" />
+                                  </div>
+                                )}
+                                <MathDiagramPreview
+                                  role="solution"
+                                  spec={q.solutionVisualSpec}
+                                  imageDataUrl={q.solutionImageDataUrl}
+                                  hideWhenEmpty
+                                  compact
+                                />
                               </div>
                             )}
                           </div>
@@ -3211,14 +3493,40 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                             )}
                           </div>
 
+                          <MathDiagramPreview
+                            role="question"
+                            spec={ep.visualSpec}
+                            imageDataUrl={ep.imageDataUrl}
+                            hideWhenEmpty
+                            compact
+                          />
+
                           {showAutoReview ? (
-                            <div className="space-y-2">
+                            <div className="space-y-2.5">
                               {epFiles.length > 0 && <EssayAttachmentGallery attachments={epFiles} />}
                               {essayAnswers[ep.id] && (
                                 <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 whitespace-pre-wrap">
                                   <MathText text={essayAnswers[ep.id]} />
                                 </div>
                               )}
+                              {activeSub?.status === 'graded' &&
+                                (ep.solutionGuide ||
+                                  ep.solutionVisualSpec ||
+                                  ep.solutionImageDataUrl) && (
+                                  <div className="rounded-xl border border-emerald-300 bg-emerald-50/80 p-3 text-xs text-emerald-950 space-y-2">
+                                    <div className="font-bold text-emerald-900">
+                                      Đáp án &amp; Hình minh họa hướng dẫn giải của giáo viên:
+                                    </div>
+                                    {ep.solutionGuide && <MathText text={ep.solutionGuide} />}
+                                    <MathDiagramPreview
+                                      role="solution"
+                                      spec={ep.solutionVisualSpec}
+                                      imageDataUrl={ep.solutionImageDataUrl}
+                                      hideWhenEmpty
+                                      compact
+                                    />
+                                  </div>
+                                )}
                             </div>
                           ) : (
                             <>
