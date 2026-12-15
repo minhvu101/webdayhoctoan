@@ -3,6 +3,7 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  LineRuleType,
   Packer,
   Paragraph,
   ShadingType,
@@ -312,23 +313,24 @@ export async function exportExamVariantToDocx(
                 }),
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
+                  spacing: { line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: 'TRƯỜNG THPT BÌNH LONG',
                       font: 'Times New Roman',
-                      size: 23,
+                      size: 26,
                       bold: true,
                     }),
                   ],
                 }),
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
-                  spacing: { after: 60 },
+                  spacing: { after: 60, line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: 'ĐỀ CHÍNH THỨC',
                       font: 'Times New Roman',
-                      size: 20,
+                      size: 24,
                       italics: true,
                     }),
                   ],
@@ -340,11 +342,12 @@ export async function exportExamVariantToDocx(
               children: [
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
+                  spacing: { line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: exam.title.toUpperCase(),
                       font: 'Times New Roman',
-                      size: 23,
+                      size: 26,
                       bold: true,
                       color: '1E3A8A',
                     }),
@@ -352,23 +355,24 @@ export async function exportExamVariantToDocx(
                 }),
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
+                  spacing: { line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: `Môn: TOÁN ${exam.grade}`,
                       font: 'Times New Roman',
-                      size: 22,
+                      size: 26,
                       bold: true,
                     }),
                   ],
                 }),
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
-                  spacing: { after: 60 },
+                  spacing: { after: 60, line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: `Thời gian làm bài: ${exam.durationMinutes} phút (không kể thời gian phát đề)`,
                       font: 'Times New Roman',
-                      size: 20,
+                      size: 24,
                       italics: true,
                     }),
                   ],
@@ -400,12 +404,12 @@ export async function exportExamVariantToDocx(
               width: { size: 74, type: WidthType.PERCENTAGE },
               children: [
                 new Paragraph({
-                  spacing: { before: 80, after: 80 },
+                  spacing: { before: 80, after: 80, line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: 'Họ, tên thí sinh: ....................................................  Lớp: ..........  SBD: .............',
                       font: 'Times New Roman',
-                      size: 22,
+                      size: 26,
                     }),
                   ],
                 }),
@@ -423,12 +427,12 @@ export async function exportExamVariantToDocx(
               children: [
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
-                  spacing: { before: 60, after: 60 },
+                  spacing: { before: 60, after: 60, line: 276, lineRule: LineRuleType.AUTO },
                   children: [
                     new TextRun({
                       text: `Mã đề thi: ${variant.code}`,
                       font: 'Times New Roman',
-                      size: 24,
+                      size: 26,
                       bold: true,
                       color: '1E3A8A',
                     }),
@@ -442,7 +446,12 @@ export async function exportExamVariantToDocx(
     })
   );
 
-  children.push(new Paragraph({ text: '', spacing: { after: 140 } }));
+  children.push(
+    new Paragraph({
+      text: '',
+      spacing: { after: 120, line: 276, lineRule: LineRuleType.AUTO },
+    })
+  );
 
   // 4-part structured Questions with OMML MathType runs
   children.push(...buildFourPartExamParagraphs(variant.questions, { showDifficultyTag: false }));
@@ -450,12 +459,12 @@ export async function exportExamVariantToDocx(
   children.push(
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 120, after: 120 },
+      spacing: { before: 120, after: 120, line: 276, lineRule: LineRuleType.AUTO },
       children: [
         new TextRun({
           text: '------------- HẾT -------------',
           font: 'Times New Roman',
-          size: 23,
+          size: 26,
           bold: true,
           italics: true,
         }),
@@ -467,9 +476,11 @@ export async function exportExamVariantToDocx(
     children.push(
       makeParagraph(`ĐÁP ÁN MÃ ĐỀ ${variant.code}`, {
         bold: true,
-        size: 26,
+        size: 28,
         color: '1E3A8A',
-        spacingAfter: 100,
+        alignment: AlignmentType.CENTER,
+        spacingAfter: 120,
+        pageBreakBefore: true,
       })
     );
     const keyLines: string[] = [];
@@ -484,7 +495,7 @@ export async function exportExamVariantToDocx(
       keyLines.push(chunk);
     }
     keyLines.forEach((line) => {
-      children.push(makeParagraph(line, { size: 23, spacingAfter: 60 }));
+      children.push(makeParagraph(line, { size: 26, spacingAfter: 60 }));
     });
     const objectiveWithVisuals = variant.questions
       .map((q, idx) => ({ q, label: variant.answerLabels?.[idx] || `Câu ${idx + 1}` }))
@@ -497,15 +508,16 @@ export async function exportExamVariantToDocx(
       children.push(
         makeParagraph('HÌNH MINH HỌA LỜI GIẢI PHẦN TRẮC NGHIỆM', {
           bold: true,
-          size: 23,
+          size: 26,
           color: '1E3A8A',
+          spacingBefore: 100,
           spacingAfter: 70,
         })
       );
       objectiveWithVisuals.forEach(({ q, label }) => {
         children.push(
           makeParagraph(`${label}: ${q.explanation}`, {
-            size: 22,
+            size: 26,
             spacingAfter: 60,
           })
         );
@@ -517,15 +529,16 @@ export async function exportExamVariantToDocx(
       children.push(
         makeParagraph('HƯỚNG DẪN CHẤM PHẦN TỰ LUẬN & HÌNH VẼ MINH HỌA', {
           bold: true,
-          size: 23,
+          size: 26,
           color: '1E3A8A',
+          spacingBefore: 100,
           spacingAfter: 70,
         })
       );
       essayQs.forEach((q, idx) => {
         children.push(
           makeParagraph(`Câu ${idx + 1} (${q.points ?? 1.5} điểm): ${q.explanation}`, {
-            size: 22,
+            size: 26,
             spacingAfter: 70,
           })
         );
@@ -535,10 +548,26 @@ export async function exportExamVariantToDocx(
   }
 
   const doc = new Document({
+    styles: {
+      default: {
+        document: {
+          run: {
+            font: 'Times New Roman',
+            size: 26,
+          },
+          paragraph: {
+            spacing: {
+              line: 276,
+              lineRule: LineRuleType.AUTO,
+            },
+          },
+        },
+      },
+    },
     sections: [
       {
         properties: {
-          page: { margin: { top: 900, right: 900, bottom: 900, left: 1134 } },
+          page: { margin: { top: 1134, right: 1134, bottom: 1134, left: 1417 } },
         },
         children,
       },

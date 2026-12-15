@@ -4,6 +4,7 @@ import {
   Document,
   HeadingLevel,
   ImageRun,
+  LineRuleType,
   Packer,
   Paragraph,
   Table,
@@ -17,7 +18,20 @@ import { latexToMath, Math as DocxMath, MathRun } from 'docx/math';
 import type { Exam, LessonPlanData, Question, SlideVisualSpec } from '../src/types.ts';
 import { renderSlideVisualSvg } from '../src/lib/mathDiagramSvg.ts';
 import { normalizeMathText, normalizeTexExpression } from '../src/lib/mathFormat.ts';
+import { computeMcqOptionColumns, stripLeadingOptionPrefix } from '../src/lib/examLayout.ts';
 import { latexToReadableMath } from './latexToUnicode.ts';
+
+const EXAM_FONT = 'Times New Roman';
+const EXAM_SIZE = 26; // 13pt in Word half-points
+const EXAM_LINE_SPACING = 276; // 1.15x single line spacing (240 * 1.15 = 276)
+const NO_TABLE_BORDERS = {
+  top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  insideHorizontal: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+  insideVertical: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+} as const;
 
 // Valid 1x1 white PNG fallback required by docx SvgMediaOptions when SVG is embedded directly server-side
 const FALLBACK_WHITE_PNG = Buffer.from(
@@ -217,18 +231,29 @@ export function makeParagraph(
     bold?: boolean;
     italics?: boolean;
     size?: number;
+    spacingBefore?: number;
     spacingAfter?: number;
     bullet?: boolean;
     alignment?: (typeof AlignmentType)[keyof typeof AlignmentType];
     color?: string;
+    pageBreakBefore?: boolean;
+    keepNext?: boolean;
   }
 ): Paragraph {
   const lines = text.split('\n').filter((l) => l.trim().length > 0);
+  const spacing = {
+    before: opts?.spacingBefore ?? 0,
+    after: opts?.spacingAfter ?? 120,
+    line: EXAM_LINE_SPACING,
+    lineRule: LineRuleType.AUTO,
+  };
   if (lines.length <= 1) {
     return new Paragraph({
       alignment: opts?.alignment,
       bullet: opts?.bullet ? { level: 0 } : undefined,
-      spacing: { after: opts?.spacingAfter ?? 120, line: 276 },
+      pageBreakBefore: opts?.pageBreakBefore,
+      keepNext: opts?.keepNext,
+      spacing,
       children: textWithMathRuns(text, opts),
     });
   }
@@ -242,7 +267,9 @@ export function makeParagraph(
   return new Paragraph({
     alignment: opts?.alignment,
     bullet: opts?.bullet ? { level: 0 } : undefined,
-    spacing: { after: opts?.spacingAfter ?? 120, line: 276 },
+    pageBreakBefore: opts?.pageBreakBefore,
+    keepNext: opts?.keepNext,
+    spacing,
     children,
   });
 }
@@ -455,92 +482,244 @@ function getQuestionPoints(q: Question): number {
   return 0.25;
 }
 
+function buildExamSectionHeader(
+  title: string,
+  instruction: string,
+  isFirstSection: boolean
+): Paragraph[] {
+  return [
+    new Paragraph({
+      keepNext: true,
+      spacing: {
+        before: isFirstSection ? 60 : 200,
+        after: 40,
+        line: EXAM_LINE_SPACING,
+        lineRule: LineRuleType.AUTO,
+      },
+      children: [
+        new TextRun({
+          text: title,
+          font: EXAM_FONT,
+          size: EXAM_SIZE,
+          bold: true,
+          color: '1E3A8A',
+        }),
+      ],
+    }),
+    new Paragraph({
+      keepNext: true,
+      spacing: {
+        before: 0,
+        after: 100,
+        line: EXAM_LINE_SPACING,
+        lineRule: LineRuleType.AUTO,
+      },
+      children: [
+        new TextRun({
+          text: instruction,
+          font: EXAM_FONT,
+          size: EXAM_SIZE,
+          italics: true,
+        }),
+      ],
+    }),
+  ];
+}
+
+function buildQuestionStemParagraph(prefix: string, content: string): Paragraph {
+  const lines = String(content ?? '').split('\n').filter((l) => l.trim().length > 0);
+  const children: ParagraphChild[] = [
+    new TextRun({
+      text: prefix,
+      font: EXAM_FONT,
+      size: EXAM_SIZE,
+      bold: true,
+    }),
+  ];
+
+  if (lines.length <= 1) {
+    children.push(...textWithMathRuns(content, { size: EXAM_SIZE }));
+  } else {
+    lines.forEach((line, idx) => {
+      children.push(...textWithMathRuns(line, { size: EXAM_SIZE }));
+      if (idx < lines.length - 1) {
+        children.push(new TextRun({ text: '', break: 1 }));
+      }
+    });
+  }
+
+  return new Paragraph({
+    keepNext: true,
+    spacing: {
+      before: 60,
+      after: 60,
+      line: EXAM_LINE_SPACING,
+      lineRule: LineRuleType.AUTO,
+    },
+    children,
+  });
+}
+
+function buildMcqOptionCell(label: string, rawOption: string, widthPct: number): TableCell {
+  const cleanOpt = stripLeadingOptionPrefix(rawOption);
+  return new TableCell({
+    width: { size: widthPct, type: WidthType.PERCENTAGE },
+    borders: {
+      top: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+      bottom: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+      left: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+      right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+    },
+    margins: { top: 20, bottom: 20, left: 40, right: 60 },
+    children: [
+      new Paragraph({
+        spacing: {
+          before: 0,
+          after: 20,
+          line: EXAM_LINE_SPACING,
+          lineRule: LineRuleType.AUTO,
+        },
+        children: [
+          new TextRun({
+            text: `${label}. `,
+            font: EXAM_FONT,
+            size: EXAM_SIZE,
+            bold: true,
+          }),
+          ...textWithMathRuns(cleanOpt, { size: EXAM_SIZE }),
+        ],
+      }),
+    ],
+  });
+}
+
+/**
+ * Renders MCQ options A, B, C, D adaptively:
+ * - 4 columns (A B C D on 1 row) when all options are short
+ * - 2 columns (A B on row 1; C D on row 2) when 1 row is too tight
+ * - 1 column (each option on its own row) when options are long or multi-line
+ */
+function buildMcqOptionsBlock(rawOptions: string[]): (Paragraph | Table)[] {
+  const labels = ['A', 'B', 'C', 'D'];
+  const opts = [0, 1, 2, 3].map((i) => String(rawOptions?.[i] ?? ''));
+  const cols = computeMcqOptionColumns(opts);
+
+  if (cols === 4) {
+    return [
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: NO_TABLE_BORDERS,
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            children: opts.map((opt, idx) => buildMcqOptionCell(labels[idx], opt, 25)),
+          }),
+        ],
+      }),
+    ];
+  }
+
+  if (cols === 2) {
+    return [
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: NO_TABLE_BORDERS,
+        rows: [
+          new TableRow({
+            cantSplit: true,
+            children: [
+              buildMcqOptionCell('A', opts[0], 50),
+              buildMcqOptionCell('B', opts[1], 50),
+            ],
+          }),
+          new TableRow({
+            cantSplit: true,
+            children: [
+              buildMcqOptionCell('C', opts[2], 50),
+              buildMcqOptionCell('D', opts[3], 50),
+            ],
+          }),
+        ],
+      }),
+    ];
+  }
+
+  // 1 column: each option on its own line
+  return opts.map((opt, optIdx) => {
+    const cleanOpt = stripLeadingOptionPrefix(opt);
+    return new Paragraph({
+      spacing: {
+        before: 0,
+        after: 40,
+        line: EXAM_LINE_SPACING,
+        lineRule: LineRuleType.AUTO,
+      },
+      indent: { left: 240 },
+      children: [
+        new TextRun({
+          text: `${labels[optIdx]}. `,
+          font: EXAM_FONT,
+          size: EXAM_SIZE,
+          bold: true,
+        }),
+        ...textWithMathRuns(cleanOpt, { size: EXAM_SIZE }),
+      ],
+    });
+  });
+}
+
 export function buildFourPartExamParagraphs(
   questions: Question[],
   options?: { showDifficultyTag?: boolean }
-): Paragraph[] {
-  const out: Paragraph[] = [];
+): (Paragraph | Table)[] {
+  const out: (Paragraph | Table)[] = [];
   const mcq = questions.filter((q) => (q.questionType || 'mcq') === 'mcq');
   const tf = questions.filter((q) => q.questionType === 'true_false');
   const sa = questions.filter((q) => q.questionType === 'short_answer');
   const essay = questions.filter((q) => q.questionType === 'essay');
-  const hasMultipleParts = [mcq.length, tf.length, sa.length, essay.length].filter((n) => n > 0).length > 1;
   const showDiff = options?.showDifficultyTag ?? false;
   const sumPts = (arr: Question[]) => arr.reduce((acc, q) => acc + getQuestionPoints(q), 0);
-
-  const labels = ['A', 'B', 'C', 'D'];
   const tfLabels = ['a', 'b', 'c', 'd'];
+  let sectionCount = 0;
 
   if (mcq.length > 0) {
-    if (hasMultipleParts || tf.length === 0) {
-      out.push(
-        makeParagraph(
-          `PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn (${fmtVnPoints(sumPts(mcq))} điểm). Thí sinh trả lời từ câu 1 đến câu ${mcq.length}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.`,
-          { bold: true, size: 24, color: '1E3A8A', spacingAfter: 100 }
-        )
-      );
-    }
+    out.push(
+      ...buildExamSectionHeader(
+        `PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn (${fmtVnPoints(sumPts(mcq))} điểm).`,
+        `Thí sinh trả lời từ câu 1 đến câu ${mcq.length}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.`,
+        sectionCount === 0
+      )
+    );
+    sectionCount += 1;
+
     mcq.forEach((q, idx) => {
       const diffSuffix = showDiff ? ` (${q.difficulty})` : '';
+      out.push(buildQuestionStemParagraph(`Câu ${idx + 1}${diffSuffix}. `, q.content));
+      out.push(...buildQuestionStemDiagramParagraphs(q));
+      out.push(...buildMcqOptionsBlock(q.options));
+      // Clear line break after each question
       out.push(
         new Paragraph({
-          spacing: { after: 60, line: 276 },
-          children: [
-            new TextRun({
-              text: `Câu ${idx + 1}${diffSuffix}. `,
-              font: 'Times New Roman',
-              size: 24,
-              bold: true,
-            }),
-            ...textWithMathRuns(q.content, { size: 24 }),
-          ],
+          text: '',
+          spacing: { before: 0, after: 80, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
         })
       );
-      out.push(...buildQuestionStemDiagramParagraphs(q));
-      q.options.forEach((opt, optIdx) => {
-        out.push(
-          new Paragraph({
-            spacing: { after: 40, line: 260 },
-            indent: { left: 360 },
-            children: [
-              new TextRun({
-                text: `${labels[optIdx]}. `,
-                font: 'Times New Roman',
-                size: 24,
-                bold: true,
-              }),
-              ...textWithMathRuns(opt, { size: 24 }),
-            ],
-          })
-        );
-      });
-      out.push(new Paragraph({ text: '', spacing: { after: 70 } }));
     });
   }
 
   if (tf.length > 0) {
     out.push(
-      makeParagraph(
-        `PHẦN II. Câu trắc nghiệm đúng sai (${fmtVnPoints(sumPts(tf))} điểm). Thí sinh trả lời từ câu 1 đến câu ${tf.length}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.`,
-        { bold: true, size: 24, color: '1E3A8A', spacingAfter: 100 }
+      ...buildExamSectionHeader(
+        `PHẦN II. Câu trắc nghiệm đúng sai (${fmtVnPoints(sumPts(tf))} điểm).`,
+        `Thí sinh trả lời từ câu 1 đến câu ${tf.length}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.`,
+        sectionCount === 0
       )
     );
+    sectionCount += 1;
+
     tf.forEach((q, idx) => {
       const diffSuffix = showDiff ? ` (${q.difficulty})` : '';
-      out.push(
-        new Paragraph({
-          spacing: { after: 60, line: 276 },
-          children: [
-            new TextRun({
-              text: `Câu ${idx + 1}${diffSuffix}. `,
-              font: 'Times New Roman',
-              size: 24,
-              bold: true,
-            }),
-            ...textWithMathRuns(q.content, { size: 24 }),
-          ],
-        })
-      );
+      out.push(buildQuestionStemParagraph(`Câu ${idx + 1}${diffSuffix}. `, q.content));
       out.push(...buildQuestionStemDiagramParagraphs(q));
       const items =
         Array.isArray(q.trueFalseItems) && q.trueFalseItems.length === 4
@@ -549,57 +728,62 @@ export function buildFourPartExamParagraphs(
       items.forEach((stmt, sIdx) => {
         out.push(
           new Paragraph({
-            spacing: { after: 40, line: 260 },
-            indent: { left: 360 },
+            spacing: {
+              before: 0,
+              after: 40,
+              line: EXAM_LINE_SPACING,
+              lineRule: LineRuleType.AUTO,
+            },
+            indent: { left: 280 },
             children: [
               new TextRun({
                 text: `${tfLabels[sIdx]}) `,
-                font: 'Times New Roman',
-                size: 24,
+                font: EXAM_FONT,
+                size: EXAM_SIZE,
                 bold: true,
               }),
-              ...textWithMathRuns(stmt.text, { size: 24 }),
+              ...textWithMathRuns(stmt.text, { size: EXAM_SIZE }),
             ],
           })
         );
       });
-      out.push(new Paragraph({ text: '', spacing: { after: 70 } }));
+      out.push(
+        new Paragraph({
+          text: '',
+          spacing: { before: 0, after: 80, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+        })
+      );
     });
   }
 
   if (sa.length > 0) {
     out.push(
-      makeParagraph(
-        `PHẦN III. Câu trắc nghiệm trả lời ngắn (${fmtVnPoints(sumPts(sa))} điểm). Thí sinh trả lời từ câu 1 đến câu ${sa.length}.`,
-        { bold: true, size: 24, color: '1E3A8A', spacingAfter: 100 }
+      ...buildExamSectionHeader(
+        `PHẦN III. Câu trắc nghiệm trả lời ngắn (${fmtVnPoints(sumPts(sa))} điểm).`,
+        `Thí sinh trả lời từ câu 1 đến câu ${sa.length}.`,
+        sectionCount === 0
       )
     );
+    sectionCount += 1;
+
     sa.forEach((q, idx) => {
       const diffSuffix = showDiff ? ` (${q.difficulty})` : '';
-      out.push(
-        new Paragraph({
-          spacing: { after: 50, line: 276 },
-          children: [
-            new TextRun({
-              text: `Câu ${idx + 1}${diffSuffix}. `,
-              font: 'Times New Roman',
-              size: 24,
-              bold: true,
-            }),
-            ...textWithMathRuns(q.content, { size: 24 }),
-          ],
-        })
-      );
+      out.push(buildQuestionStemParagraph(`Câu ${idx + 1}${diffSuffix}. `, q.content));
       out.push(...buildQuestionStemDiagramParagraphs(q));
       out.push(
         new Paragraph({
-          spacing: { after: 90 },
-          indent: { left: 360 },
+          spacing: {
+            before: 20,
+            after: 100,
+            line: EXAM_LINE_SPACING,
+            lineRule: LineRuleType.AUTO,
+          },
+          indent: { left: 280 },
           children: [
             new TextRun({
               text: 'Đáp số: ..............................',
-              font: 'Times New Roman',
-              size: 23,
+              font: EXAM_FONT,
+              size: EXAM_SIZE,
               italics: true,
             }),
           ],
@@ -610,29 +794,27 @@ export function buildFourPartExamParagraphs(
 
   if (essay.length > 0) {
     out.push(
-      makeParagraph(
-        `PHẦN IV. Tự luận (${fmtVnPoints(sumPts(essay))} điểm). Thí sinh trình bày lời giải chi tiết vào giấy làm bài.`,
-        { bold: true, size: 24, color: '1E3A8A', spacingAfter: 100 }
+      ...buildExamSectionHeader(
+        `PHẦN IV. Tự luận (${fmtVnPoints(sumPts(essay))} điểm).`,
+        'Thí sinh trình bày lời giải chi tiết vào giấy làm bài.',
+        sectionCount === 0
       )
     );
+    sectionCount += 1;
+
     essay.forEach((q, idx) => {
       const ptsStr = fmtVnPoints(getQuestionPoints(q));
       const diffSuffix = showDiff ? ` — ${q.difficulty}` : '';
       out.push(
-        new Paragraph({
-          spacing: { after: 100, line: 276 },
-          children: [
-            new TextRun({
-              text: `Câu ${idx + 1} (${ptsStr} điểm${diffSuffix}). `,
-              font: 'Times New Roman',
-              size: 24,
-              bold: true,
-            }),
-            ...textWithMathRuns(q.content, { size: 24 }),
-          ],
-        })
+        buildQuestionStemParagraph(`Câu ${idx + 1} (${ptsStr} điểm${diffSuffix}). `, q.content)
       );
       out.push(...buildQuestionStemDiagramParagraphs(q));
+      out.push(
+        new Paragraph({
+          text: '',
+          spacing: { before: 0, after: 80, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+        })
+      );
     });
   }
 
@@ -643,63 +825,136 @@ export async function exportExamToDocx(
   exam: Exam,
   questions: Question[]
 ): Promise<Buffer> {
-  const children: Paragraph[] = [];
+  const children: (Paragraph | Table)[] = [];
 
+  // Standard Vietnamese THPT 2-column Exam Header
   children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 60 },
-      children: [
-        new TextRun({
-          text: 'TRƯỜNG THPT BÌNH LONG — TỔ TOÁN',
-          font: 'Times New Roman',
-          size: 24,
-          bold: true,
+    new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: NO_TABLE_BORDERS,
+      rows: [
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: 44, type: WidthType.PERCENTAGE },
+              borders: NO_TABLE_BORDERS,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 20, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: 'TRƯỜNG THPT BÌNH LONG',
+                      font: EXAM_FONT,
+                      size: EXAM_SIZE,
+                      bold: true,
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 20, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: 'TỔ TOÁN',
+                      font: EXAM_FONT,
+                      size: EXAM_SIZE,
+                      bold: true,
+                      underline: {},
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 40, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: 'ĐỀ CHÍNH THỨC',
+                      font: EXAM_FONT,
+                      size: 24,
+                      italics: true,
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            new TableCell({
+              width: { size: 56, type: WidthType.PERCENTAGE },
+              borders: NO_TABLE_BORDERS,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 20, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: exam.title.toUpperCase(),
+                      font: EXAM_FONT,
+                      size: EXAM_SIZE,
+                      bold: true,
+                      color: '1E3A8A',
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 20, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: `Môn: TOÁN ${exam.grade}`,
+                      font: EXAM_FONT,
+                      size: EXAM_SIZE,
+                      bold: true,
+                    }),
+                  ],
+                }),
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 40, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+                  children: [
+                    new TextRun({
+                      text: `Thời gian làm bài: ${exam.durationMinutes} phút (không kể thời gian phát đề)`,
+                      font: EXAM_FONT,
+                      size: 24,
+                      italics: true,
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          ],
         }),
       ],
     })
   );
+
+  // Student info line with bottom divider
   children.push(
     new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 60 },
+      spacing: { before: 80, after: 160, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
+      border: {
+        bottom: { style: BorderStyle.SINGLE, size: 6, color: '1E3A8A' },
+      },
       children: [
         new TextRun({
-          text: exam.title.toUpperCase(),
-          font: 'Times New Roman',
-          size: 28,
-          bold: true,
-          color: '1E3A8A',
-        }),
-      ],
-    })
-  );
-  children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 200 },
-      children: [
-        new TextRun({
-          text: `Môn: Toán ${exam.grade}  ·  Thời gian làm bài: ${exam.durationMinutes} phút`,
-          font: 'Times New Roman',
-          size: 24,
-          italics: true,
+          text: 'Họ, tên thí sinh: ...................................................................   Lớp: ...............   SBD: .................',
+          font: EXAM_FONT,
+          size: EXAM_SIZE,
         }),
       ],
     })
   );
 
-  children.push(...buildFourPartExamParagraphs(questions, { showDifficultyTag: true }));
+  children.push(...buildFourPartExamParagraphs(questions, { showDifficultyTag: false }));
 
   children.push(
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 120, after: 180 },
+      spacing: { before: 120, after: 180, line: EXAM_LINE_SPACING, lineRule: LineRuleType.AUTO },
       children: [
         new TextRun({
           text: '------------- HẾT -------------',
-          font: 'Times New Roman',
-          size: 23,
+          font: EXAM_FONT,
+          size: EXAM_SIZE,
           bold: true,
           italics: true,
         }),
@@ -710,9 +965,11 @@ export async function exportExamToDocx(
   children.push(
     makeParagraph('ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM CHI TIẾT', {
       bold: true,
-      size: 26,
+      size: 28,
       color: '1E3A8A',
-      spacingAfter: 120,
+      alignment: AlignmentType.CENTER,
+      spacingAfter: 140,
+      pageBreakBefore: true,
     })
   );
 
@@ -725,17 +982,20 @@ export async function exportExamToDocx(
 
   if (mcq.length > 0) {
     children.push(
-      makeParagraph('PHẦN I. Trắc nghiệm nhiều lựa chọn', {
+      makeParagraph('PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn', {
         bold: true,
-        size: 24,
+        size: EXAM_SIZE,
         color: '1E3A8A',
+        spacingBefore: 60,
         spacingAfter: 80,
+        keepNext: true,
       })
     );
     mcq.forEach((q, idx) => {
       children.push(
         makeParagraph(`Câu ${idx + 1}: Chọn ${labels[q.correctIndex] ?? 'A'}. ${q.explanation}`, {
-          spacingAfter: 70,
+          size: EXAM_SIZE,
+          spacingAfter: 80,
         })
       );
       children.push(...buildQuestionDiagramParagraphs(q));
@@ -744,11 +1004,13 @@ export async function exportExamToDocx(
 
   if (tf.length > 0) {
     children.push(
-      makeParagraph('PHẦN II. Trắc nghiệm Đúng / Sai', {
+      makeParagraph('PHẦN II. Câu trắc nghiệm đúng sai', {
         bold: true,
-        size: 24,
+        size: EXAM_SIZE,
         color: '1E3A8A',
+        spacingBefore: 120,
         spacingAfter: 80,
+        keepNext: true,
       })
     );
     tf.forEach((q, idx) => {
@@ -757,6 +1019,7 @@ export async function exportExamToDocx(
         .join(' ; ');
       children.push(
         makeParagraph(`Câu ${idx + 1}: ${keyStr}. ${q.explanation}`, {
+          size: EXAM_SIZE,
           spacingAfter: 80,
         })
       );
@@ -766,16 +1029,19 @@ export async function exportExamToDocx(
 
   if (sa.length > 0) {
     children.push(
-      makeParagraph('PHẦN III. Trắc nghiệm Trả lời ngắn', {
+      makeParagraph('PHẦN III. Câu trắc nghiệm trả lời ngắn', {
         bold: true,
-        size: 24,
+        size: EXAM_SIZE,
         color: '1E3A8A',
+        spacingBefore: 120,
         spacingAfter: 80,
+        keepNext: true,
       })
     );
     sa.forEach((q, idx) => {
       children.push(
         makeParagraph(`Câu ${idx + 1}: Đáp số ${q.shortAnswer || '—'}. ${q.explanation}`, {
+          size: EXAM_SIZE,
           spacingAfter: 80,
         })
       );
@@ -787,16 +1053,18 @@ export async function exportExamToDocx(
     children.push(
       makeParagraph('PHẦN IV. Tự luận (Hướng dẫn chấm & Biểu điểm)', {
         bold: true,
-        size: 24,
+        size: EXAM_SIZE,
         color: '1E3A8A',
+        spacingBefore: 120,
         spacingAfter: 80,
+        keepNext: true,
       })
     );
     essay.forEach((q, idx) => {
       children.push(
         makeParagraph(
           `Câu ${idx + 1} (${fmtVnPoints(getQuestionPoints(q))} điểm): ${q.explanation}`,
-          { spacingAfter: 80 }
+          { size: EXAM_SIZE, spacingAfter: 80 }
         )
       );
       children.push(...buildQuestionDiagramParagraphs(q));
@@ -804,6 +1072,22 @@ export async function exportExamToDocx(
   }
 
   const doc = new Document({
+    styles: {
+      default: {
+        document: {
+          run: {
+            font: EXAM_FONT,
+            size: EXAM_SIZE,
+          },
+          paragraph: {
+            spacing: {
+              line: EXAM_LINE_SPACING,
+              lineRule: LineRuleType.AUTO,
+            },
+          },
+        },
+      },
+    },
     sections: [
       {
         properties: {

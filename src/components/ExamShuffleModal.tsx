@@ -13,6 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
+import { computeMcqOptionColumns, stripLeadingOptionPrefix } from '../lib/examLayout.ts';
 import { prepareQuestionsWithDiagramPngs } from '../lib/mathDiagramSvg.ts';
 import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPreview.tsx';
 import { MathText } from './MathText.tsx';
@@ -756,28 +757,40 @@ export const ExamShuffleModal: React.FC<ExamShuffleModalProps> = ({
                                 compact
                               />
 
-                              {qType === 'mcq' && (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
-                                  {q.options.map((opt, oIdx) => {
-                                    const isCorrect = oIdx === q.correctIndex;
-                                    return (
-                                      <div
-                                        key={oIdx}
-                                        className={`rounded-lg border px-2.5 py-1.5 text-xs flex items-start gap-1.5 ${
-                                          isCorrect
-                                            ? 'border-emerald-300 bg-emerald-50 text-emerald-950 font-semibold'
-                                            : 'border-slate-200 bg-white text-slate-700'
-                                        }`}
-                                      >
-                                        <span className="font-bold shrink-0">
-                                          {OPTION_LABELS[oIdx]}.
-                                        </span>
-                                        <MathText text={opt} className="inline" />
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
+                              {qType === 'mcq' && (() => {
+                                const cols = computeMcqOptionColumns(q.options);
+                                const gridCls =
+                                  cols === 4
+                                    ? 'grid-cols-2 sm:grid-cols-4'
+                                    : cols === 2
+                                      ? 'grid-cols-1 sm:grid-cols-2'
+                                      : 'grid-cols-1';
+                                return (
+                                  <div className={`grid ${gridCls} gap-1.5 pt-1`}>
+                                    {q.options.map((opt, oIdx) => {
+                                      const isCorrect = oIdx === q.correctIndex;
+                                      return (
+                                        <div
+                                          key={oIdx}
+                                          className={`rounded-lg border px-2.5 py-1.5 text-xs flex items-start gap-1.5 ${
+                                            isCorrect
+                                              ? 'border-emerald-300 bg-emerald-50 text-emerald-950 font-semibold'
+                                              : 'border-slate-200 bg-white text-slate-700'
+                                          }`}
+                                        >
+                                          <span className="font-bold shrink-0">
+                                            {OPTION_LABELS[oIdx]}.
+                                          </span>
+                                          <MathText
+                                            text={stripLeadingOptionPrefix(opt)}
+                                            className="inline"
+                                          />
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              })()}
 
                               {qType === 'true_false' && Array.isArray(q.trueFalseItems) && (
                                 <div className="space-y-1.5 pt-1">

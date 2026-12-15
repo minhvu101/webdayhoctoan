@@ -49,6 +49,8 @@ import {
   parsePastedSingleQuestion,
 } from '../lib/smartQuestionParser.ts';
 import { isShortAnswerMatch } from '../lib/examGrading.ts';
+import { computeMcqOptionColumns, stripLeadingOptionPrefix } from '../lib/examLayout.ts';
+import { ExamPaperPreviewModal } from './ExamPaperPreviewModal.tsx';
 import { ExamShuffleModal } from './ExamShuffleModal.tsx';
 import { EssayAttachmentGallery, EssayWorkUploader } from './EssayWorkUploader.tsx';
 import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPreview.tsx';
@@ -597,6 +599,10 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
   const [cleanupDefaultScope, setCleanupDefaultScope] = useState<CleanupScope>('questions');
   const [confirmDeleteExamId, setConfirmDeleteExamId] = useState<string | null>(null);
   const [shuffleTarget, setShuffleTarget] = useState<{
+    exam: Exam;
+    questions: Question[];
+  } | null>(null);
+  const [previewPaperTarget, setPreviewPaperTarget] = useState<{
     exam: Exam;
     questions: Question[];
   } | null>(null);
@@ -1897,6 +1903,8 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       setTab('practice');
       if (autoOpenShuffleAfterMatrix && allExamQuestions.length > 0) {
         setShuffleTarget({ exam: savedExam, questions: allExamQuestions });
+      } else if (allExamQuestions.length > 0) {
+        setPreviewPaperTarget({ exam: savedExam, questions: allExamQuestions });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lỗi sinh đề từ ma trận.');
@@ -1907,14 +1915,45 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     }
   };
 
+  const resolveExamQuestions = (ex: Exam & { questions?: Question[] }): Question[] =>
+    ex.questions && ex.questions.length > 0
+      ? ex.questions
+      : ex.questionIds
+          .map((id) => allQuestionsPool.find((q) => q.id === id))
+          .filter((q): q is Question => Boolean(q));
+
   const openShuffleForExam = (ex: Exam & { questions?: Question[] }) => {
-    const resolvedQuestions =
-      ex.questions && ex.questions.length > 0
-        ? ex.questions
-        : ex.questionIds
-            .map((id) => allQuestionsPool.find((q) => q.id === id))
-            .filter((q): q is Question => Boolean(q));
-    setShuffleTarget({ exam: ex, questions: resolvedQuestions });
+    setShuffleTarget({ exam: ex, questions: resolveExamQuestions(ex) });
+  };
+
+  const openPaperPreviewForExam = (
+    ex: Exam & { questions?: Question[] },
+    explicitQuestions?: Question[]
+  ) => {
+    const resolved =
+      explicitQuestions && explicitQuestions.length > 0
+        ? explicitQuestions
+        : resolveExamQuestions(ex);
+    setPreviewPaperTarget({ exam: ex, questions: resolved });
+  };
+
+  const handleDownloadExamDocx = async (
+    ex: Exam & { questions?: Question[] },
+    explicitQuestions?: Question[]
+  ) => {
+    const resolvedQs =
+      explicitQuestions && explicitQuestions.length > 0
+        ? explicitQuestions
+        : resolveExamQuestions(ex);
+    if (resolvedQs.length > 0) {
+      const withPngs = await prepareQuestionsWithDiagramPngs(resolvedQs);
+      await downloadBinaryFile('/api/export/exam-docx', `DeThi-${ex.id}.docx`, {
+        method: 'POST',
+        body: JSON.stringify({ exam: ex, questions: withPngs }),
+      });
+    } else {
+      await downloadBinaryFile(`/api/exams/${ex.id}/export-docx`, `DeThi-${ex.id}.docx`);
+    }
   };
 
   const applyVisualPatchToLocalState = (
@@ -4531,7 +4570,33 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                   Bấm nút bên cạnh để trộn ngay thành 4, 6, 8… mã đề (giữ chuẩn 4 phần) kèm bảng đáp án tổng hợp Word &amp; Excel.
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    openPaperPreviewForExam(
+                      lastCreatedExamBundle.exam,
+                      lastCreatedExamBundle.questions
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-blue-300 bg-white px-3.5 py-2 text-xs font-extrabold text-blue-800 shadow-xs hover:bg-blue-50 transition-all"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Xem đề chuẩn in (TNR 13)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleDownloadExamDocx(
+                      lastCreatedExamBundle.exam,
+                      lastCreatedExamBundle.questions
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-emerald-700 transition-all"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Tải Word (.docx)
+                </button>
                 <button
                   type="button"
                   onClick={() => setShuffleTarget(lastCreatedExamBundle)}
@@ -4592,26 +4657,17 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={async () => {
-                          const resolvedQs =
-                            ex.questions && ex.questions.length > 0
-                              ? ex.questions
-                              : ex.questionIds
-                                  .map((id) => allQuestionsPool.find((q) => q.id === id))
-                                  .filter((q): q is Question => Boolean(q));
-                          if (resolvedQs.length > 0) {
-                            const withPngs = await prepareQuestionsWithDiagramPngs(resolvedQs);
-                            await downloadBinaryFile('/api/export/exam-docx', `DeThi-${ex.id}.docx`, {
-                              method: 'POST',
-                              body: JSON.stringify({ exam: ex, questions: withPngs }),
-                            });
-                          } else {
-                            await downloadBinaryFile(
-                              `/api/exams/${ex.id}/export-docx`,
-                              `DeThi-${ex.id}.docx`
-                            );
-                          }
-                        }}
+                        onClick={() => openPaperPreviewForExam(ex)}
+                        className="flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100 transition-colors"
+                        title="Xem bản in đề thi chuẩn Times New Roman 13pt, giãn dòng 1.15"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        Xem đề chuẩn in
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadExamDocx(ex)}
                         className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-blue-500 hover:text-blue-700"
                       >
                         <Download className="h-3.5 w-3.5" />
@@ -4761,31 +4817,42 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                         hideWhenEmpty
                         compact
                       />
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                        {q.options.map((opt, oIdx) => {
-                          const isPicked = picked === oIdx;
-                          const isCorrect = q.correctIndex === oIdx;
-                          let cls = 'border-slate-200 bg-white text-slate-700 hover:border-blue-400';
-                          if (submittedResult) {
-                            if (isCorrect) cls = 'border-emerald-400 bg-emerald-50 text-emerald-900 font-semibold';
-                            else if (isPicked) cls = 'border-rose-400 bg-rose-50 text-rose-900';
-                          } else if (isPicked) {
-                            cls = 'border-blue-600 bg-blue-50 text-blue-900 font-semibold';
-                          }
-                          return (
-                            <button
-                              key={oIdx}
-                              type="button"
-                              disabled={Boolean(submittedResult)}
-                              onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: oIdx }))}
-                              className={`text-left rounded-xl border px-3.5 py-2.5 transition-colors ${cls}`}
-                            >
-                              <span className="font-bold mr-1.5">{['A', 'B', 'C', 'D'][oIdx]}.</span>
-                              <MathText text={opt} className="inline" />
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {(() => {
+                        const cols = computeMcqOptionColumns(q.options);
+                        const gridCls =
+                          cols === 4
+                            ? 'grid-cols-2 sm:grid-cols-4'
+                            : cols === 2
+                              ? 'grid-cols-1 sm:grid-cols-2'
+                              : 'grid-cols-1';
+                        return (
+                          <div className={`grid ${gridCls} gap-2.5 text-xs`}>
+                            {q.options.map((opt, oIdx) => {
+                              const isPicked = picked === oIdx;
+                              const isCorrect = q.correctIndex === oIdx;
+                              let cls = 'border-slate-200 bg-white text-slate-700 hover:border-blue-400';
+                              if (submittedResult) {
+                                if (isCorrect) cls = 'border-emerald-400 bg-emerald-50 text-emerald-900 font-semibold';
+                                else if (isPicked) cls = 'border-rose-400 bg-rose-50 text-rose-900';
+                              } else if (isPicked) {
+                                cls = 'border-blue-600 bg-blue-50 text-blue-900 font-semibold';
+                              }
+                              return (
+                                <button
+                                  key={oIdx}
+                                  type="button"
+                                  disabled={Boolean(submittedResult)}
+                                  onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: oIdx }))}
+                                  className={`text-left rounded-xl border px-3.5 py-2.5 transition-colors ${cls}`}
+                                >
+                                  <span className="font-bold mr-1.5">{['A', 'B', 'C', 'D'][oIdx]}.</span>
+                                  <MathText text={stripLeadingOptionPrefix(opt)} className="inline" />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                       {submittedResult && (
                         <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 space-y-2">
                           <div>
@@ -5454,6 +5521,17 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
           onUploadVisual={handleUploadVisualForQuestion}
           onRemoveVisual={handleRemoveVisualForQuestion}
           onClose={() => setShuffleTarget(null)}
+        />
+      )}
+
+      {previewPaperTarget && (
+        <ExamPaperPreviewModal
+          exam={previewPaperTarget.exam}
+          questions={previewPaperTarget.questions}
+          onClose={() => setPreviewPaperTarget(null)}
+          onDownloadWord={() =>
+            handleDownloadExamDocx(previewPaperTarget.exam, previewPaperTarget.questions)
+          }
         />
       )}
     </div>
