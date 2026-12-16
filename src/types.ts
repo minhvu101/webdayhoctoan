@@ -247,6 +247,7 @@ export interface SlideVisualPoint {
   label: string;
   x: number;
   y: number;
+  z?: number;
 }
 
 export interface SlideVisualSegment {
@@ -276,6 +277,13 @@ export interface SlideVisualPolygon {
   points: string[];
   fill?: string;
   stroke?: string;
+  opacity?: number;
+  label?: string;
+}
+
+export interface SlideVisualFace {
+  points: string[];
+  fill?: string;
   opacity?: number;
   label?: string;
 }
@@ -310,9 +318,15 @@ export interface SlideVisualEllipse {
 export interface SlideVisualAnnotation {
   x: number;
   y: number;
+  z?: number;
   text: string;
   color?: string;
   align?: 'left' | 'center' | 'right';
+}
+
+export interface SlideVisualViewAngle {
+  azimuthDeg?: number;
+  elevationDeg?: number;
 }
 
 export interface SlideVisualSpec {
@@ -331,12 +345,14 @@ export interface SlideVisualSpec {
   curves?: SlideVisualCurve[];
   points?: SlideVisualPoint[];
   segments?: SlideVisualSegment[];
+  faces?: SlideVisualFace[];
   circles?: SlideVisualCircle[];
   ellipses?: SlideVisualEllipse[];
   polygons?: SlideVisualPolygon[];
   rightAngles?: SlideVisualRightAngle[];
   angles?: SlideVisualAngle[];
   annotations?: SlideVisualAnnotation[];
+  viewAngle?: SlideVisualViewAngle;
   marks?: string[];
   signs?: string[];
   steps?: string[];

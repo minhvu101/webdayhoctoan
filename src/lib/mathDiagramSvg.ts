@@ -1,4 +1,12 @@
-import type { Question, SlideDeckData, SlideVisualSpec } from '../types.ts';
+import type { Question, SlideDeckData, SlideVisualSpec, SlideVisualViewAngle } from '../types.ts';
+import {
+  hasTrue3DCoordinates,
+  repairLegacy2DGeometry3DVisibility,
+  sanitizeLegacy3DPolygons,
+  solve3DGeometryScene,
+} from './geometry3dEngine.ts';
+
+export { hasTrue3DCoordinates };
 
 function escapeXml(str: string): string {
   return str
@@ -611,6 +619,260 @@ function renderCoordinateGraph(spec: SlideVisualSpec): string {
   `);
 }
 
+function renderGeometry3DDiagram(
+  spec: SlideVisualSpec,
+  overrideView?: SlideVisualViewAngle
+): string {
+  const solved = solve3DGeometryScene(spec, overrideView);
+  if (!solved) return renderGeometryDiagram(spec);
+
+  const W = 640;
+  const H = 420;
+  const padX = 72;
+  const padT = 42;
+  const padB = 58;
+  const drawW = W - padX * 2;
+  const drawH = H - padT - padB;
+
+  const { minU, maxU, minV, maxV } = solved.bounds;
+  const spanU = Math.max(maxU - minU, 1.5);
+  const spanV = Math.max(maxV - minV, 1.5);
+  const scale = Math.min(drawW / spanU, drawH / spanV) * 0.86;
+  const midU = (minU + maxU) / 2;
+  const midV = (minV + maxV) / 2;
+  const centerX = W / 2;
+  const centerY = padT + drawH / 2;
+
+  const toX = (u: number) => centerX + (u - midU) * scale;
+  const toY = (v: number) => centerY - (v - midV) * scale;
+
+  const elements: string[] = [];
+
+  // Subtle precision dot grid
+  for (let gx = 40; gx < W - 20; gx += 32) {
+    for (let gy = 36; gy < H - 46; gy += 32) {
+      elements.push(`<circle cx="${gx}" cy="${gy}" r="1" fill="#CBD5E1"/>`);
+    }
+  }
+
+  // Screen-projected point lookup
+  const ptScreen = new Map<string, { x: number; y: number; depth: number; label: string }>();
+  let sumX = 0;
+  let sumY = 0;
+  solved.points.forEach((p, key) => {
+    const sx = toX(p.u);
+    const sy = toY(p.v);
+    ptScreen.set(key, { x: sx, y: sy, depth: p.depth, label: p.label });
+    sumX += sx;
+    sumY += sy;
+  });
+  const figCenterX = ptScreen.size > 0 ? sumX / ptScreen.size : centerX;
+  const figCenterY = ptScreen.size > 0 ? sumY / ptScreen.size : centerY;
+
+  const renderPolyLayer = (targetLayer: 'back' | 'cross_section' | 'front') => {
+    solved.polygons
+      .filter((poly) => poly.layer === targetLayer)
+      .forEach((poly, idx) => {
+        const coords = poly.points
+          .map((lbl) => ptScreen.get(lbl))
+          .filter((p): p is { x: number; y: number; depth: number; label: string } => Boolean(p));
+        if (coords.length < 3) return;
+        const fill = poly.fill ? resolveSafeColor(poly.fill, idx) : '#DBEAFE';
+        const ptsAttr = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+        elements.push(
+          `<polygon points="${ptsAttr}" fill="${fill}" fill-opacity="${poly.opacity.toFixed(2)}" stroke="none"/>`
+        );
+      });
+  };
+
+  // Layer 1: Base / back-facing subtle fills
+  renderPolyLayer('back');
+
+  // Layer 2: Hidden (DASHED) edges — rendered cleanly underneath front faces & solid edges
+  const dashedSegs = solved.segments.filter((s) => s.dashed);
+  const solidSegs = solved.segments.filter((s) => !s.dashed);
+
+  const renderSeg = (seg: (typeof solved.segments)[number]) => {
+    const a = ptScreen.get(seg.from);
+    const b = ptScreen.get(seg.to);
+    if (!a || !b) return;
+    const isDashed = seg.dashed;
+    const isArrow = seg.arrow;
+    const color = seg.isHighlighted && seg.color
+      ? resolveSafeColor(seg.color)
+      : isArrow
+        ? '#D97706'
+        : isDashed
+          ? '#64748B'
+          : '#0F172A';
+    const width = isArrow ? '2.6' : isDashed ? (seg.isHighlighted ? '2.1' : '1.85') : seg.isHighlighted ? '2.6' : '2.4';
+
+    elements.push(
+      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="${width}" stroke-linecap="round" ${
+        isDashed ? 'stroke-dasharray="7 5"' : ''
+      } ${isArrow ? 'marker-end="url(#vecArrow)"' : ''}/>`
+    );
+
+    if (seg.label) {
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy) || 1;
+      // Offset label slightly outward perpendicular to segment
+      let nx = -dy / d;
+      let ny = dx / d;
+      if ((mx + nx * 12 - figCenterX) ** 2 + (my + ny * 12 - figCenterY) ** 2 < (mx - figCenterX) ** 2 + (my - figCenterY) ** 2) {
+        nx = -nx;
+        ny = -ny;
+      }
+      elements.push(
+        `<text x="${(mx + nx * 12).toFixed(1)}" y="${(my + ny * 12 + 4).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.6" paint-order="stroke">${escapeXml(seg.label)}</text>`
+      );
+    }
+  };
+
+  dashedSegs.forEach(renderSeg);
+
+  // Layer 3: Cross-section & subtle front fills
+  renderPolyLayer('cross_section');
+  renderPolyLayer('front');
+
+  // Layer 4: Visible (SOLID) edges on top
+  solidSegs.forEach(renderSeg);
+
+  // Layer 5: True 3D perspective parallelogram right-angle symbols
+  solved.rightAngles.forEach((ra) => {
+    const color = ra.color ? resolveSafeColor(ra.color) : '#DC2626';
+    const x1 = toX(ra.p1.u);
+    const y1 = toY(ra.p1.v);
+    const x2 = toX(ra.p2.u);
+    const y2 = toY(ra.p2.v);
+    const x3 = toX(ra.p3.u);
+    const y3 = toY(ra.p3.v);
+    elements.push(
+      `<polyline points="${x1.toFixed(1)},${y1.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)} ${x3.toFixed(1)},${y3.toFixed(1)}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/>`
+    );
+  });
+
+  // Layer 6: Angle arcs, polygon labels, and 3D annotations
+  const angles = Array.isArray(spec.angles) ? spec.angles : [];
+  angles.forEach((ang) => {
+    const v = ptScreen.get(String(ang?.vertex || '').trim());
+    const a = ptScreen.get(String(ang?.from || '').trim());
+    const b = ptScreen.get(String(ang?.to || '').trim());
+    if (!v || !a || !b) return;
+    const da = Math.hypot(a.x - v.x, a.y - v.y);
+    const db = Math.hypot(b.x - v.x, b.y - v.y);
+    if (da < 10 || db < 10) return;
+    const angA = Math.atan2(a.y - v.y, a.x - v.x);
+    const angB = Math.atan2(b.y - v.y, b.x - v.x);
+    let diff = angB - angA;
+    while (diff <= -Math.PI) diff += Math.PI * 2;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    const r = Math.min(25, da * 0.32, db * 0.32);
+    const sx = v.x + Math.cos(angA) * r;
+    const sy = v.y + Math.sin(angA) * r;
+    const ex = v.x + Math.cos(angB) * r;
+    const ey = v.y + Math.sin(angB) * r;
+    const sweepFlag = diff >= 0 ? 1 : 0;
+    const color = ang.color ? resolveSafeColor(ang.color) : '#D97706';
+    elements.push(
+      `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 0 ${sweepFlag} ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2"/>`
+    );
+    if (ang.label) {
+      const midAng = angA + diff / 2;
+      const lr = r + 15;
+      elements.push(
+        `<text x="${(v.x + Math.cos(midAng) * lr).toFixed(1)}" y="${(v.y + Math.sin(midAng) * lr + 4).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.4" paint-order="stroke">${escapeXml(ang.label)}</text>`
+      );
+    }
+  });
+
+  solved.polygons.forEach((poly, idx) => {
+    if (!poly.label) return;
+    const coords = poly.points
+      .map((lbl) => ptScreen.get(lbl))
+      .filter((p): p is { x: number; y: number; depth: number; label: string } => Boolean(p));
+    if (coords.length < 3) return;
+    const cx = coords.reduce((s, c) => s + c.x, 0) / coords.length;
+    const cy = coords.reduce((s, c) => s + c.y, 0) / coords.length;
+    const fill = poly.fill ? resolveSafeColor(poly.fill, idx) : '#0F766E';
+    elements.push(
+      `<text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${fill}" stroke="#FFFFFF" stroke-width="3.4" paint-order="stroke">${escapeXml(poly.label)}</text>`
+    );
+  });
+
+  const annotations = Array.isArray(spec.annotations) ? spec.annotations : [];
+  annotations.forEach((ann) => {
+    if (!ann?.text || !Number.isFinite(ann.x) || !Number.isFinite(ann.y)) return;
+    const pr = solved.projectVec3({
+      x: ann.x,
+      y: ann.y,
+      z: typeof ann.z === 'number' && Number.isFinite(ann.z) ? ann.z : 0,
+    });
+    const ax = Math.min(Math.max(toX(pr.u), 28), W - 28);
+    const ay = Math.min(Math.max(toY(pr.v), 26), H - 52);
+    const color = ann.color ? resolveSafeColor(ann.color) : '#334155';
+    const anchor = ann.align === 'left' ? 'start' : ann.align === 'right' ? 'end' : 'middle';
+    elements.push(
+      `<text x="${ax.toFixed(1)}" y="${ay.toFixed(1)}" text-anchor="${anchor}" font-size="11.5" font-weight="700" fill="${color}" stroke="#FFFFFF" stroke-width="3.4" paint-order="stroke">${escapeXml(ann.text.slice(0, 48))}</text>`
+    );
+  });
+
+  // Layer 7: Vertices & collision-free outward labels (avoiding incident edge directions)
+  const incidentAngles = new Map<string, number[]>();
+  solved.segments.forEach((seg) => {
+    const a = ptScreen.get(seg.from);
+    const b = ptScreen.get(seg.to);
+    if (!a || !b) return;
+    const angAB = Math.atan2(b.y - a.y, b.x - a.x);
+    const angBA = Math.atan2(a.y - b.y, a.x - b.x);
+    if (!incidentAngles.has(seg.from)) incidentAngles.set(seg.from, []);
+    if (!incidentAngles.has(seg.to)) incidentAngles.set(seg.to, []);
+    incidentAngles.get(seg.from)!.push(angAB);
+    incidentAngles.get(seg.to)!.push(angBA);
+  });
+
+  ptScreen.forEach((pt) => {
+    const outwardAng = Math.atan2(pt.y - figCenterY, pt.x - figCenterX);
+    const blocked = incidentAngles.get(pt.label) || [];
+    let bestAng = outwardAng;
+    let bestClearance = -Infinity;
+
+    // Sample 12 candidate label directions and choose the one farthest from all incident edges
+    // while preferring outward direction away from figure centroid
+    for (let k = 0; k < 12; k += 1) {
+      const cand = outwardAng + (k * Math.PI * 2) / 12;
+      let minAngDiff = Math.PI;
+      for (const bAng of blocked) {
+        let diff = Math.abs(cand - bAng) % (Math.PI * 2);
+        if (diff > Math.PI) diff = Math.PI * 2 - diff;
+        if (diff < minAngDiff) minAngDiff = diff;
+      }
+      const outwardBonus = Math.cos(cand - outwardAng) * 0.35;
+      const score = minAngDiff + outwardBonus;
+      if (score > bestClearance) {
+        bestClearance = score;
+        bestAng = cand;
+      }
+    }
+
+    const labelDist = 17;
+    const lx = Math.min(Math.max(pt.x + Math.cos(bestAng) * labelDist, 22), W - 22);
+    const ly = Math.min(Math.max(pt.y + Math.sin(bestAng) * labelDist + 4, 24), H - 50);
+
+    elements.push(
+      `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.8" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.8"/>`
+    );
+    elements.push(
+      `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0F172A" stroke="#FFFFFF" stroke-width="4.2" paint-order="stroke">${escapeXml(pt.label)}</text>`
+    );
+  });
+
+  return wrapSvgFrame(W, H, spec.caption, elements.join(''));
+}
+
 function renderGeometryDiagram(spec: SlideVisualSpec): string {
   const W = 640;
   const H = 420;
@@ -620,6 +882,7 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
   const drawW = W - padX * 2;
   const drawH = H - padT - padB;
   const isRealWorld = spec.kind === 'real_world_model';
+  const isLegacy3D = spec.kind === 'geometry_3d';
 
   const points = Array.isArray(spec.points)
     ? spec.points.filter((p) => p?.label && Number.isFinite(p.x) && Number.isFinite(p.y))
@@ -745,7 +1008,10 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
     });
   });
 
-  const overlays = renderGeometryOverlays(spec, ptMap, toX, toY, scale, scale);
+  const effectiveSpec = isLegacy3D
+    ? { ...spec, polygons: sanitizeLegacy3DPolygons(spec.polygons) }
+    : spec;
+  const overlays = renderGeometryOverlays(effectiveSpec, ptMap, toX, toY, scale, scale);
   elements.push(...overlays.underLines);
 
   // Curves (e.g., parabolic arch bridge, projectile trajectory, suspension cable)
@@ -794,9 +1060,18 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
     }
   });
 
-  // Segments / edges / vectors
-  const segments = Array.isArray(spec.segments) ? spec.segments : [];
-  segments.forEach((seg) => {
+  // Segments / edges / vectors (with automatic 2D visibility repair for legacy geometry_3d specs,
+  // and always painting dashed hidden lines underneath solid visible lines!)
+  const rawSegments = Array.isArray(spec.segments) ? spec.segments : [];
+  const repairedSegments = isLegacy3D
+    ? repairLegacy2DGeometry3DVisibility(points, rawSegments, ellipses.length)
+    : rawSegments;
+  const orderedSegments = [
+    ...repairedSegments.filter((s) => Boolean(s?.dashed)),
+    ...repairedSegments.filter((s) => !s?.dashed),
+  ];
+
+  orderedSegments.forEach((seg) => {
     const a = ptMap.get((seg.from || '').trim());
     const b = ptMap.get((seg.to || '').trim());
     if (!a || !b) return;
@@ -808,10 +1083,12 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
         ? '#D97706'
         : isDashed
           ? '#64748B'
-          : '#1D4ED8';
+          : isLegacy3D
+            ? '#0F172A'
+            : '#1D4ED8';
 
     elements.push(
-      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="${isArrow ? '2.8' : isDashed ? '2' : '2.5'}" stroke-linecap="round" ${isDashed ? 'stroke-dasharray="7 5"' : ''} ${isArrow ? 'marker-end="url(#vecArrow)"' : ''}/>`
+      `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="${isArrow ? '2.8' : isDashed ? '1.9' : '2.45'}" stroke-linecap="round" ${isDashed ? 'stroke-dasharray="7 5"' : ''} ${isArrow ? 'marker-end="url(#vecArrow)"' : ''}/>`
     );
 
     if (seg.label) {
@@ -1186,13 +1463,19 @@ function wrapSvgFrame(
 </svg>`;
 }
 
-export function renderSlideVisualSvg(spec: SlideVisualSpec | undefined): string | null {
+export function renderSlideVisualSvg(
+  spec: SlideVisualSpec | undefined,
+  overrideView?: SlideVisualViewAngle
+): string | null {
   if (!spec || !spec.kind) return null;
   switch (spec.kind) {
     case 'coordinate_graph':
       return renderCoordinateGraph(spec);
-    case 'geometry_2d':
     case 'geometry_3d':
+      return hasTrue3DCoordinates(spec)
+        ? renderGeometry3DDiagram(spec, overrideView)
+        : renderGeometryDiagram(spec);
+    case 'geometry_2d':
     case 'real_world_model':
       return renderGeometryDiagram(spec);
     case 'number_line':

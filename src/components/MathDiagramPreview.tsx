@@ -4,13 +4,19 @@ import {
   ImagePlus,
   Loader2,
   RefreshCw,
+  RotateCcw,
+  RotateCw,
   SlidersHorizontal,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { compressImageFileToDataUrl } from '../lib/imageUploadHelper.ts';
-import { renderSlideVisualSvg, svgStringToPngDataUrl } from '../lib/mathDiagramSvg.ts';
-import type { SlideVisualSpec } from '../types.ts';
+import {
+  hasTrue3DCoordinates,
+  renderSlideVisualSvg,
+  svgStringToPngDataUrl,
+} from '../lib/mathDiagramSvg.ts';
+import type { SlideVisualSpec, SlideVisualViewAngle } from '../types.ts';
 
 export type VisualStyleCategory =
   | 'auto'
@@ -71,15 +77,30 @@ export const MathDiagramPreview: React.FC<MathDiagramPreviewProps> = ({
   const [downloadingPng, setDownloadingPng] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
+  const [azimuthShift, setAzimuthShift] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isQuestionRole = role === 'question';
   const defaultTitle =
     title || (isQuestionRole ? 'Hình minh họa đề bài' : 'Hình vẽ minh họa lời giải');
 
-  const svgMarkup = useMemo(
-    () => (imageDataUrl ? null : renderSlideVisualSvg(spec)),
+  const isInteractive3D = useMemo(
+    () => !imageDataUrl && hasTrue3DCoordinates(spec),
     [spec, imageDataUrl]
+  );
+
+  const overrideView = useMemo<SlideVisualViewAngle | undefined>(() => {
+    if (!isInteractive3D || azimuthShift === null) return undefined;
+    const baseAz = spec?.viewAngle?.azimuthDeg ?? -28;
+    return {
+      azimuthDeg: baseAz + azimuthShift,
+      elevationDeg: spec?.viewAngle?.elevationDeg ?? 22,
+    };
+  }, [isInteractive3D, azimuthShift, spec]);
+
+  const svgMarkup = useMemo(
+    () => (imageDataUrl ? null : renderSlideVisualSvg(spec, overrideView)),
+    [spec, imageDataUrl, overrideView]
   );
   const svgDataUri = useMemo(() => {
     if (!svgMarkup) return null;
@@ -274,6 +295,37 @@ export const MathDiagramPreview: React.FC<MathDiagramPreviewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {isInteractive3D && (
+            <div className="inline-flex items-center rounded-lg border border-blue-200 bg-blue-50/70 p-0.5">
+              <button
+                type="button"
+                onClick={() => setAzimuthShift((v) => (v ?? 0) - 18)}
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 hover:bg-white transition-colors"
+                title="Xoay góc nhìn 3D sang trái (tự tính lại nét liền/nét đứt)"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Xoay 3D
+              </button>
+              <button
+                type="button"
+                onClick={() => setAzimuthShift((v) => (v ?? 0) + 18)}
+                className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 hover:bg-white transition-colors"
+                title="Xoay góc nhìn 3D sang phải (tự tính lại nét liền/nét đứt)"
+              >
+                <RotateCw className="h-3 w-3" />
+              </button>
+              {azimuthShift !== null && azimuthShift !== 0 && (
+                <button
+                  type="button"
+                  onClick={() => setAzimuthShift(null)}
+                  className="rounded-md px-1.5 py-0.5 text-[10px] font-bold text-slate-600 hover:bg-white hover:text-blue-700 transition-colors"
+                  title="Quay lại góc nhìn chuẩn sách giáo khoa"
+                >
+                  Chuẩn
+                </button>
+              )}
+            </div>
+          )}
           <button
             type="button"
             disabled={downloadingPng}

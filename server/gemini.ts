@@ -1249,18 +1249,19 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
   const points = Array.isArray(v.points)
     ? v.points
         .filter((p) => p && typeof p.label === 'string' && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
-        .slice(0, 12)
+        .slice(0, 16)
         .map((p) => ({
           label: sanitizeSlideText(p.label, 14),
           x: Number(p.x),
           y: Number(p.y),
+          ...(p.z !== undefined && p.z !== null && Number.isFinite(Number(p.z)) ? { z: Number(p.z) } : {}),
         }))
     : undefined;
 
   const segments = Array.isArray(v.segments)
     ? v.segments
         .filter((s) => s && typeof s.from === 'string' && typeof s.to === 'string')
-        .slice(0, 18)
+        .slice(0, 24)
         .map((s) => ({
           from: sanitizeSlideText(s.from, 14),
           to: sanitizeSlideText(s.to, 14),
@@ -1269,6 +1270,21 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
           color: s.color ? sanitizeSlideText(s.color, 20) : undefined,
           label: s.label ? sanitizeSlideText(s.label, 20) : undefined,
         }))
+    : undefined;
+
+  const faces = Array.isArray(v.faces)
+    ? v.faces
+        .filter((f) => f && Array.isArray(f.points) && f.points.length >= 3)
+        .slice(0, 10)
+        .map((f) => ({
+          points: f.points.map((pt) => sanitizeSlideText(String(pt), 14)).filter(Boolean).slice(0, 8),
+          fill: f.fill ? sanitizeSlideText(f.fill, 20) : undefined,
+          opacity: Number.isFinite(Number(f.opacity))
+            ? Math.min(0.4, Math.max(0.05, Number(f.opacity)))
+            : undefined,
+          label: f.label ? sanitizeSlideText(f.label, 24) : undefined,
+        }))
+        .filter((f) => f.points.length >= 3)
     : undefined;
 
   const circles = Array.isArray(v.circles)
@@ -1423,6 +1439,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
         .map((a) => ({
           x: Number(a.x),
           y: Number(a.y),
+          ...(a.z !== undefined && a.z !== null && Number.isFinite(Number(a.z)) ? { z: Number(a.z) } : {}),
           text: sanitizeSlideText(a.text, 48),
           color: a.color ? sanitizeSlideText(a.color, 20) : undefined,
           align:
@@ -1431,6 +1448,20 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
               : undefined,
         }))
     : undefined;
+
+  const viewAngle =
+    v.viewAngle &&
+    typeof v.viewAngle === 'object' &&
+    (Number.isFinite(Number(v.viewAngle.azimuthDeg)) || Number.isFinite(Number(v.viewAngle.elevationDeg)))
+      ? {
+          ...(Number.isFinite(Number(v.viewAngle.azimuthDeg))
+            ? { azimuthDeg: Number(v.viewAngle.azimuthDeg) }
+            : {}),
+          ...(Number.isFinite(Number(v.viewAngle.elevationDeg))
+            ? { elevationDeg: Number(v.viewAngle.elevationDeg) }
+            : {}),
+        }
+      : undefined;
 
   // Reject empty visual specs that have no drawable payload
   const hasPayload = Boolean(
@@ -1451,12 +1482,14 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
     ...(curves && curves.length > 0 ? { curves } : {}),
     ...(points && points.length > 0 ? { points } : {}),
     ...(segments && segments.length > 0 ? { segments } : {}),
+    ...(faces && faces.length > 0 ? { faces } : {}),
     ...(circles && circles.length > 0 ? { circles } : {}),
     ...(ellipses && ellipses.length > 0 ? { ellipses } : {}),
     ...(polygons && polygons.length > 0 ? { polygons } : {}),
     ...(rightAngles && rightAngles.length > 0 ? { rightAngles } : {}),
     ...(angles && angles.length > 0 ? { angles } : {}),
     ...(annotations && annotations.length > 0 ? { annotations } : {}),
+    ...(viewAngle ? { viewAngle } : {}),
     ...(marks && marks.length > 0 ? { marks } : {}),
     ...(signs && signs.length > 0 ? { signs } : {}),
     ...(steps && steps.length > 0 ? { steps } : {}),
@@ -1588,6 +1621,7 @@ const SLIDE_VISUAL_SPEC_SCHEMA = {
           label: { type: Type.STRING },
           x: { type: Type.NUMBER },
           y: { type: Type.NUMBER },
+          z: { type: Type.NUMBER },
         },
         required: ['label', 'x', 'y'],
       },
@@ -1605,6 +1639,19 @@ const SLIDE_VISUAL_SPEC_SCHEMA = {
           label: { type: Type.STRING },
         },
         required: ['from', 'to'],
+      },
+    },
+    faces: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          points: { type: Type.ARRAY, items: { type: Type.STRING } },
+          fill: { type: Type.STRING },
+          opacity: { type: Type.NUMBER },
+          label: { type: Type.STRING },
+        },
+        required: ['points'],
       },
     },
     circles: {
@@ -1687,6 +1734,7 @@ const SLIDE_VISUAL_SPEC_SCHEMA = {
         properties: {
           x: { type: Type.NUMBER },
           y: { type: Type.NUMBER },
+          z: { type: Type.NUMBER },
           text: { type: Type.STRING },
           color: { type: Type.STRING },
           align: { type: Type.STRING },
@@ -1759,7 +1807,7 @@ const SLIDE_JSON_CONCISENESS_RULES = `QUY TẮC THIẾT KẾ SLIDE SINH ĐỘNG,
   + Với các slide "concept", "example", "summary" CHƯA có sourceImageId, tạo "visualSpec" gọn nhẹ:
     * Đồ thị / tọa độ Oxy: kind="coordinate_graph", xRange:[-4,4], yRange:[-3,5], curves:[{expr:"x^2-2*x-1", label:"y = x^2 - 2x - 1"}], points:[{label:"I(1;-2)",x:1,y:-2}].
     * Hình học phẳng / Vector / Phép biến hình: kind="geometry_2d", points:[...], segments:[...], circles:[...].
-    * Hình học không gian: kind="geometry_3d", points:[...], segments:[...].
+    * Hình học không gian: kind="geometry_3d", BẮT BUỘC dùng tọa độ 3D thật (x, y, z) cho mọi điểm (đáy z=0, chiều cao +z) và khai báo "faces" để hệ thống tự chiếu phối cảnh và tính nét liền/nét đứt chính xác 100%.
     * Xét dấu / Bất phương trình: kind="number_line", marks:["-1","2"], signs:["+","-","+"].
     * Sơ đồ hành trình / Kịch bản trò chơi / Lộ trình bài học: kind="roadmap_stages", steps:["Cửa ải 1: ...","Cửa ải 2: ...","Cửa ải 3: ...","Cửa ải 4: ..."].
     * Sơ đồ tư duy hệ thống kiến thức: kind="mind_map", steps:["Nhánh 1","Nhánh 2","Nhánh 3","Nhánh 4"].
@@ -2564,20 +2612,20 @@ export async function generateQuestionsAI(params: {
 - "visualSpec" (HÌNH MINH HỌA ĐỀ BÀI — sạch, đúng giả thiết, KHÔNG lộ lời giải/nét phụ):
   + BẮT BUỘC tạo "visualSpec" chuẩn SGK khi bài toán thuộc Hình học không gian (hình chóp S.ABCD, S.ABC, lăng trụ, hình nón, hình trụ, mặt cầu), Hình học phẳng / Oxy / Oxyz (tam giác, đường tròn, vectơ, conic), Đồ thị hàm số / Tích phân, hoặc Bài toán thực tế (cầu parabol, tháp đo góc nâng, thang tựa tường, bể chứa trụ/nón/hộp, bánh xe, khoảng cách qua sông...).
   + Chọn "kind":
-    * "geometry_3d": chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), nét khuất dashed:true, đáy/mặt dùng "polygons", đáy tròn nón/trụ/cầu dùng "ellipses" với dashedTop:true, góc vuông dùng "rightAngles".
+    * "geometry_3d": ĐỐI VỚI ĐA DIỆN (chóp, lăng trụ, hộp, lập phương, Oxyz) BẮT BUỘC ghi TỌA ĐỘ 3D THẬT (x, y, z) (đáy nằm trong z=0, trục +x hướng ra trước, +y hướng sang phải, +z hướng lên trên; VD chóp S.ABCD có SA⊥(ABCD): A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0), S(0,0,4)) kèm danh sách mặt ngoài "faces" — KHÔNG tự đoán hình chiếu 2D vì hệ thống chiếu 3D của ứng dụng sẽ TỰ TÍNH CHÍNH XÁC 100% nét liền/nét đứt và ký hiệu góc vuông 3D! Riêng hình nón/trụ/cầu dùng "ellipses" với dashedTop:true. Chỉ tô nhẹ đáy hoặc thiết diện, KHÔNG tô đục các mặt bên gây rối mắt.
     * "geometry_2d": tọa độ Oxy cân đối kèm "points", "segments", "circles", "polygons", "rightAngles", "angles".
     * "coordinate_graph": xRange, yRange hợp lý, "curves" biểu thức đại số thuần, "points" cho điểm đặc biệt.
     * "real_world_model": mô hình hóa bài toán thực tế chuẩn SGK dùng kết hợp "polygons" (mặt đất/tòa nhà/bể), "curves" (vòm cầu parabol/quỹ đạo), "ellipses" (bể trụ/bánh xe), "segments" (kích thước kèm label như "40 m", "h"), "rightAngles", "angles" ("30°", "45°"), và "annotations" (nhãn bối cảnh thực tế).
 - "solutionVisualSpec" (HÌNH MINH HỌA ĐÁP ÁN / HƯỚNG DẪN CHẤM):
-  + BẮT BUỘC tạo "solutionVisualSpec" đồng bộ với "visualSpec" (giữ nguyên tên đỉnh & tọa độ), VẼ THÊM các nét phụ giải toán (đường cao SH, hình chiếu vuông góc HK, mặt cắt/thiết diện tô màu qua "polygons", góc cần tính qua "angles", ký hiệu vuông góc qua "rightAngles") bằng màu nổi bật "#DC2626" hoặc "#0D9488", hoặc vẽ trục xét dấu ("number_line") / sơ đồ bước giải ("flow_diagram") nếu phù hợp.`
+  + BẮT BUỘC tạo "solutionVisualSpec" đồng bộ với "visualSpec" (giữ nguyên tên đỉnh & tọa độ (x, y, z) và "faces"), VẼ THÊM các nét phụ giải toán (đường cao SH, hình chiếu vuông góc HK, mặt cắt/thiết diện tô màu qua "polygons", góc cần tính qua "angles", ký hiệu vuông góc qua "rightAngles") bằng màu nổi bật "#DC2626" hoặc "#0D9488", hoặc vẽ trục xét dấu ("number_line") / sơ đồ bước giải ("flow_diagram") nếu phù hợp.`
     : '';
 
   const visualGuidelineForObjective =
     includeVisuals && topicLikelyNeedsVisual
       ? `
 - HÌNH MINH HỌA KÉP (tạo cho các câu thuộc Hình học phẳng, Hình học không gian 3D, Đồ thị hàm số hoặc Bài toán thực tế):
-  + "visualSpec": hình minh họa ĐỀ BÀI sạch, thể hiện đúng giả thiết (chọn kind: "geometry_2d" | "geometry_3d" | "coordinate_graph" | "real_world_model", dùng dashed:true cho cạnh khuất, ellipses với dashedTop:true cho nón/trụ/cầu, rightAngles cho góc vuông, angles cho cung góc, annotations cho kích thước thực tế; KHÔNG lộ đáp án).
-  + "solutionVisualSpec": hình minh họa ĐÁP ÁN giữ nguyên hệ tọa độ & đỉnh của đề, bổ sung nét phụ/đường cao/góc/thiết diện/cực trị màu đỏ "#DC2626" hoặc xanh "#0D9488" giúp học sinh hiểu ngay lời giải.`
+  + "visualSpec": hình minh họa ĐỀ BÀI sạch, đúng giả thiết (chọn kind: "geometry_2d" | "geometry_3d" | "coordinate_graph" | "real_world_model"; riêng đa diện 3D BẮT BUỘC dùng tọa độ 3D thật (x, y, z) + "faces" để hệ thống tự tính 100% nét liền/nét đứt, KHÔNG tự tô đục mặt bên; nón/trụ/cầu dùng ellipses với dashedTop:true; dùng rightAngles, angles, annotations; KHÔNG lộ đáp án).
+  + "solutionVisualSpec": hình minh họa ĐÁP ÁN giữ nguyên hệ tọa độ (x, y, z), "faces" & đỉnh của đề, bổ sung nét phụ/đường cao/góc/thiết diện màu đỏ "#DC2626" hoặc xanh "#0D9488" giúp học sinh hiểu ngay lời giải.`
       : '';
 
   type GeneratedItem = {
@@ -3378,14 +3426,20 @@ export type VisualStyleCategory =
   | 'coordinate_graph'
   | 'real_world_model';
 
-const VISUAL_DESIGN_RULES_BLOCK = `QUY TẮC THIẾT KẾ HÌNH VẼ CHUẨN SÁCH GIÁO KHOA TOÁN THPT (GeoGebra / TikZ):
+const VISUAL_DESIGN_RULES_BLOCK = `QUY TẮC THIẾT KẾ HÌNH VẼ CHUẨN SÁCH GIÁO KHOA TOÁN THPT (GeoGebra 3D / TikZ):
 1. Chọn "kind" phù hợp nhất với bản chất bài toán:
-   - "geometry_3d": Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, hình hộp, hình nón, hình trụ, mặt cầu, góc và khoảng cách).
-     + Dùng tọa độ chiếu phối cảnh 2D đẹp (x trong [0..10], y trong [0..8]), đỉnh S ở phía trên, đáy nghiêng nhìn rõ không gian 3D.
-     + BẮT BUỘC đặt dashed:true cho các cạnh khuất.
-     + Với hình nón, hình trụ, mặt cầu: dùng "ellipses" với dashedTop:true cho mặt đáy tròn / đường xích đạo (nửa sau tự động vẽ nét đứt, nửa trước nét liền!).
-     + Dùng "polygons" để tô bóng mờ đáy (opacity: 0.12) hoặc thiết diện cần tìm (fill:"#0D9488", opacity: 0.2).
-     + Dùng "rightAngles" để ký hiệu góc vuông ⊥ (VD: SA ⊥ AB, SH ⊥ BC) và "angles" để vẽ cung góc (VD: ∠SCA = 60°).
+   - "geometry_3d": Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, hình hộp, hình nón, hình trụ, mặt cầu, Oxyz, góc và khoảng cách).
+     + QUY TẮC VÀNG CHO KHỐI ĐA DIỆN (chóp, tứ diện, lăng trụ, hộp, lập phương, Oxyz): BẮT BUỘC dùng TỌA ĐỘ ĐỀ-CÁC 3D THẬT (x, y, z) cho mọi điểm (mặt đáy nằm trên z = 0, trục +x hướng ra trước, +y hướng sang phải, +z hướng thẳng lên trên) VÀ liệt kê đầy đủ các mặt ngoài trong "faces"! Bộ máy chiếu 3D toán học của ứng dụng sẽ TỰ ĐỘNG chiếu phối cảnh chuẩn SGK, chọn góc nhìn không bị trùng cạnh và TÍNH CHÍNH XÁC 100% nét liền / nét đứt (không cần tự đoán hình chiếu 2D!).
+     + MẪU TỌA ĐỘ 3D CHUẨN:
+       * Chóp S.ABCD có SA ⊥ (ABCD): A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0), S(0,0,4); faces: [[A,B,C,D],[S,A,B],[S,B,C],[S,C,D],[S,D,A]].
+       * Chóp đều S.ABCD tâm O: A(0,0,0), B(0,4,0), C(4,4,0), D(4,0,0), O(2,2,0), S(2,2,4.5).
+       * Chóp tam giác S.ABC: A(0,0,0), B(3.5,1.5,0), C(0,4.5,0), S(0,0,4) (hoặc S ở trên hình chiếu H); faces: [[A,B,C],[S,A,B],[S,B,C],[S,C,A]].
+       * Lăng trụ đứng ABC.A'B'C': đáy A(0,0,0), B(3.5,1.5,0), C(0,4.5,0); đỉnh trên A'(0,0,4), B'(3.5,1.5,4), C'(0,4.5,4).
+       * Hình hộp / lập phương ABCD.A'B'C'D': đáy A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0); đỉnh trên A'(0,0,3.5), B'(0,4,3.5), C'(3,4,3.5), D'(3,0,3.5).
+       * Trung điểm M của AB tính đúng bằng trung bình cộng tọa độ 3D: ((xA+xB)/2, (yA+yB)/2, (zA+zB)/2)!
+     + TUYỆT ĐỐI KHÔNG tô màu nhiều mặt bên (SAB, SBC...) làm che khuất nét đứt! Chỉ dùng "polygons" để tô đáy thật nhạt (opacity: 0.12) hoặc tô thiết diện giải bài (VD: (MNP), (SAC) với fill:"#0D9488", opacity: 0.18).
+     + Với khối tròn xoay (hình nón, hình trụ, mặt cầu): dùng "ellipses" với dashedTop:true cho mặt đáy tròn / đường xích đạo (nửa sau tự động vẽ nét đứt, nửa trước nét liền) ở hệ tọa độ 2D (không ghi z).
+     + Dùng "rightAngles" để ký hiệu góc vuông ⊥ (hệ thống tự dựng ký hiệu hình bình hành phối cảnh 3D chuẩn SGK!) và "angles" để vẽ cung góc (VD: ∠SCA = 60°).
    - "geometry_2d": Hình học phẳng, tọa độ Oxy, tam giác, tứ giác, đường tròn, tiếp tuyến, vectơ (arrow:true), elip/parabol hình học.
      + Đặt tọa độ (x, y) đúng tỷ lệ hình học, không để nhãn điểm đè lên nhau. Dùng "rightAngles", "angles", "circles", "polygons" khi thích hợp.
    - "coordinate_graph": Khảo sát hàm số, đồ thị parabol/bậc 3/phân thức/mũ-logarit/lượng giác, tương giao, diện tích hình phẳng tích phân.
@@ -3460,9 +3514,9 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
         contents: prompt,
         config: {
           systemInstruction: buildMasterSystemInstruction(
-            `Chuyên gia vẽ hình học 2D/3D, đồ thị hàm số và mô hình hóa bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
-- Đảm bảo 100% khớp tên đỉnh, tọa độ, nét liền/nét đứt (dashed), đáy tròn 3D (ellipses dashedTop:true), góc vuông (rightAngles), cung góc (angles), và kích thước thực tế.
-- Hình đề bài ("visualSpec") sạch, không lộ đáp án; Hình đáp án ("solutionVisualSpec") kế thừa cùng hệ tọa độ và bổ sung nét phụ màu nổi bật.
+            `Chuyên gia vẽ hình học 2D/3D, đồ thị hàm số và mô hình hóa bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra 3D / TikZ style).
+- Với đa diện không gian 3D ("geometry_3d"), BẮT BUỘC khai báo tọa độ Đề-các 3D thật (x, y, z) chính xác theo giả thiết hình học (đáy z=0, chiều cao +z) và danh sách mặt ngoài "faces" để hệ thống chiếu 3D tự động xác định nét liền/nét đứt chính xác 100%; KHÔNG tô đục các mặt bên gây che nét khuất.
+- Hình đề bài ("visualSpec") sạch, không lộ đáp án; Hình đáp án ("solutionVisualSpec") giữ nguyên hệ tọa độ (x, y, z) & "faces" và bổ sung nét phụ màu nổi bật ("#DC2626", "#0D9488").
 - Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
             'teacher',
             { compactForJson: true }
@@ -3527,9 +3581,9 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
       contents: prompt,
       config: {
         systemInstruction: buildMasterSystemInstruction(
-          `Chuyên gia vẽ hình học 2D/3D, đồ thị và mô hình bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra / TikZ style).
-- Đảm bảo 100% khớp tên đỉnh, tọa độ, phương trình hàm số, nét liền/nét đứt (dashed), đáy tròn 3D (ellipses dashedTop:true), góc vuông (rightAngles), cung góc (angles).
-- Hình vẽ phải cân đối, dễ nhìn khi in lên giấy A4 Word (.docx).
+          `Chuyên gia vẽ hình học 2D/3D, đồ thị và mô hình bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra 3D / TikZ style).
+- Với đa diện không gian 3D ("geometry_3d"), BẮT BUỘC khai báo tọa độ Đề-các 3D thật (x, y, z) chính xác theo giả thiết hình học (đáy z=0, chiều cao +z) và danh sách mặt ngoài "faces" để bộ chiếu 3D tự tính nét liền/nét đứt chính xác 100%.
+- Hình vẽ phải sạch, dễ quan sát, không tô đục mặt bên, rõ nét khi in lên giấy A4 Word (.docx).
 - Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
           'teacher',
           { compactForJson: true }
