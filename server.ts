@@ -13,12 +13,14 @@ import {
 } from './server/db.ts';
 import {
   checkSupabaseStatus,
+  fetchOnlineExamDataFromSupabase,
   flushAutoSyncNow,
   hydrateDbFromSupabaseOnBoot,
   pullDbFromSupabase,
   pushDbToSupabase,
   scheduleAutoSyncToSupabase,
   SUPABASE_SCHEMA_SQL,
+  syncOnlineExamMutationToSupabase,
 } from './server/supabase.ts';
 import {
   attachUser,
@@ -4266,10 +4268,18 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   // ==========================================
   // 7C. ONLINE EXAM ROOMS (PHÒNG THI TRỰC TUYẾN)
   // ==========================================
-  app.get('/api/exam-rooms', (req: AuthedRequest, res) => {
+  app.get('/api/exam-rooms', async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+        saveDbLocalOnly(db);
+      }
+    }
     const uid = req.user?.id;
     const isTeacherUser = req.user?.role === 'teacher';
 
@@ -4292,7 +4302,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ rooms });
   });
 
-  app.post('/api/exam-rooms', requireTeacher, (req: AuthedRequest, res) => {
+  app.post('/api/exam-rooms', requireTeacher, async (req: AuthedRequest, res) => {
     const body = (req.body || {}) as Partial<OnlineExamRoom>;
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
@@ -4370,13 +4380,21 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     } else {
       db.onlineExamRooms.unshift(room);
     }
-    saveDb(db);
+    await syncOnlineExamMutationToSupabase(db, { upsertRoom: room });
+    saveDbLocalOnly(db);
     res.status(201).json({ room });
   });
 
-  app.patch('/api/exam-rooms/:roomId', requireTeacher, (req: AuthedRequest, res) => {
+  app.patch('/api/exam-rooms/:roomId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+      }
+    }
     const room = db.onlineExamRooms.find((r) => r.id === req.params.roomId);
     if (!room) {
       res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
@@ -4407,14 +4425,22 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     if (patch.detectTabSwitch !== undefined) room.detectTabSwitch = Boolean(patch.detectTabSwitch);
     if (patch.instructions !== undefined) room.instructions = String(patch.instructions).trim().slice(0, 1000);
 
-    saveDb(db);
+    await syncOnlineExamMutationToSupabase(db, { upsertRoom: room });
+    saveDbLocalOnly(db);
     res.json({ room });
   });
 
-  app.delete('/api/exam-rooms/:roomId', requireTeacher, (req: AuthedRequest, res) => {
+  app.delete('/api/exam-rooms/:roomId', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+      }
+    }
     const idx = db.onlineExamRooms.findIndex((r) => r.id === req.params.roomId);
     if (idx === -1) {
       res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
@@ -4427,13 +4453,22 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
     const [removed] = db.onlineExamRooms.splice(idx, 1);
     db.onlineExamAttempts = db.onlineExamAttempts.filter((a) => a.roomId !== removed.id);
-    saveDb(db);
+    await syncOnlineExamMutationToSupabase(db, { deleteRoomId: removed.id });
+    saveDbLocalOnly(db);
     res.json({ ok: true });
   });
 
-  app.get('/api/exam-rooms/:roomId/attempts', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/exam-rooms/:roomId/attempts', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+        saveDbLocalOnly(db);
+      }
+    }
     const roomId = req.params.roomId;
     const allForRoom = db.onlineExamAttempts.filter((a) => a.roomId === roomId);
     const filtered =
@@ -4443,10 +4478,17 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ attempts: filtered });
   });
 
-  app.post('/api/exam-rooms/:roomId/attempts', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/exam-rooms/:roomId/attempts', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+      }
+    }
 
     const body = (req.body || {}) as {
       attemptId?: string;
@@ -4594,13 +4636,24 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     };
 
     db.onlineExamAttempts.unshift(attempt);
-    saveDb(db);
+    await syncOnlineExamMutationToSupabase(db, {
+      upsertRoom: room,
+      upsertAttempt: attempt,
+    });
+    saveDbLocalOnly(db);
     res.status(201).json({ attempt });
   });
 
-  app.post('/api/exam-rooms/:roomId/attempts/:attemptId/grade', requireTeacher, (req: AuthedRequest, res) => {
+  app.post('/api/exam-rooms/:roomId/attempts/:attemptId/grade', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+    if (IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+      }
+    }
     const attempt = db.onlineExamAttempts.find(
       (a) => a.roomId === req.params.roomId && a.id === req.params.attemptId
     );
@@ -4628,7 +4681,8 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     );
     attempt.status = 'graded';
     attempt.gradedAt = new Date().toISOString();
-    saveDb(db);
+    await syncOnlineExamMutationToSupabase(db, { upsertAttempt: attempt });
+    saveDbLocalOnly(db);
     res.json({ attempt });
   });
 

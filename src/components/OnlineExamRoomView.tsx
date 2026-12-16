@@ -280,6 +280,21 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
         const uid = auth.currentUser.uid;
         if (!fsFailed) {
+          // Silently mirror Firestore rooms that are not yet backed up in Express/Supabase (teacher only)
+          if (isTeacher && !apiFailed) {
+            const missingInBackup = fsRooms.filter((rm) => !mergedMap.has(rm.id)).slice(0, 10);
+            if (missingInBackup.length > 0) {
+              void Promise.all(
+                missingInBackup.map((rm) =>
+                  apiFetch('/api/exam-rooms', {
+                    method: 'POST',
+                    body: JSON.stringify(rm),
+                  }).catch(() => undefined)
+                )
+              );
+            }
+          }
+
           // Only fetch per-room attempts in lobby for open rooms + 6 most recent rooms
           // to prevent N+1 Firestore read spikes; older rooms load full attempts on-demand in Monitor/Export.
           const recentRoomIds = new Set(fsRooms.slice(0, 6).map((rm) => rm.id));
@@ -499,15 +514,21 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     setCreatingRoom(true);
     setCreateError('');
     try {
-      let created: OnlineExamRoom;
-      if (auth.currentUser) {
-        created = await saveFirestoreExamRoom(roomInput);
-        // Mirror to Express + Supabase backup (non-blocking) so password-logged-in students can also see and submit
-        void apiFetch('/api/exam-rooms', {
-          method: 'POST',
-          body: JSON.stringify(created),
-        }).catch(() => undefined);
-      } else {
+      let created: OnlineExamRoom | null = null;
+      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+        try {
+          created = await saveFirestoreExamRoom(roomInput);
+          // Mirror immediately to Express + Supabase backup so rooms survive Firebase quota & Vercel cold starts
+          await apiFetch('/api/exam-rooms', {
+            method: 'POST',
+            body: JSON.stringify(created),
+          }).catch(() => undefined);
+        } catch {
+          // Firestore unavailable or daily quota exceeded — fall back directly to Express + Supabase
+          created = null;
+        }
+      }
+      if (!created) {
         const res = await apiFetch<{ room: OnlineExamRoom }>('/api/exam-rooms', {
           method: 'POST',
           body: JSON.stringify(roomInput),

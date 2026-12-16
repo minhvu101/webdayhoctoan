@@ -1247,3 +1247,97 @@ export async function hydrateDbFromSupabaseOnBoot(
     }
   }
 }
+
+export async function fetchOnlineExamDataFromSupabase(): Promise<{
+  rooms: OnlineExamRoom[];
+  attempts: OnlineExamAttempt[];
+} | null> {
+  const client = getServerSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('app_settings')
+      .select('key, data')
+      .in('key', ['online_exam_rooms', 'online_exam_attempts']);
+    if (error || !data) return null;
+    const roomsRow = data.find((r) => (r as { key?: string }).key === 'online_exam_rooms') as
+      | { data?: OnlineExamRoom[] }
+      | undefined;
+    const attemptsRow = data.find((r) => (r as { key?: string }).key === 'online_exam_attempts') as
+      | { data?: OnlineExamAttempt[] }
+      | undefined;
+    return {
+      rooms: Array.isArray(roomsRow?.data) ? roomsRow.data : [],
+      attempts: Array.isArray(attemptsRow?.data) ? attemptsRow.data : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function syncOnlineExamMutationToSupabase(
+  localDb: DatabaseSchema,
+  mutation: {
+    upsertRoom?: OnlineExamRoom;
+    deleteRoomId?: string;
+    upsertAttempt?: OnlineExamAttempt;
+  }
+): Promise<void> {
+  const client = getServerSupabaseClient();
+  if (!client) return;
+  try {
+    const remote = await fetchOnlineExamDataFromSupabase();
+    const roomsMap = new Map<string, OnlineExamRoom>();
+    for (const r of remote?.rooms ?? []) roomsMap.set(r.id, r);
+    for (const r of localDb.onlineExamRooms ?? []) {
+      if (!roomsMap.has(r.id)) roomsMap.set(r.id, r);
+    }
+    if (mutation.upsertRoom) {
+      roomsMap.set(mutation.upsertRoom.id, mutation.upsertRoom);
+    }
+    if (mutation.deleteRoomId) {
+      roomsMap.delete(mutation.deleteRoomId);
+    }
+
+    const attemptsMap = new Map<string, OnlineExamAttempt>();
+    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, a);
+    for (const a of localDb.onlineExamAttempts ?? []) {
+      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, a);
+    }
+    if (mutation.upsertAttempt) {
+      attemptsMap.set(mutation.upsertAttempt.id, mutation.upsertAttempt);
+    }
+    if (mutation.deleteRoomId) {
+      for (const [aid, att] of Array.from(attemptsMap.entries())) {
+        if (att.roomId === mutation.deleteRoomId) attemptsMap.delete(aid);
+      }
+    }
+
+    const mergedRooms = Array.from(roomsMap.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    const mergedAttempts = Array.from(attemptsMap.values()).sort((a, b) =>
+      b.submittedAt.localeCompare(a.submittedAt)
+    );
+
+    localDb.onlineExamRooms = mergedRooms;
+    localDb.onlineExamAttempts = mergedAttempts;
+
+    const nowIso = new Date().toISOString();
+    const { error } = await client.from('app_settings').upsert(
+      [
+        { key: 'online_exam_rooms', data: mergedRooms, updated_at: nowIso },
+        { key: 'online_exam_attempts', data: mergedAttempts, updated_at: nowIso },
+      ],
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.warn('Supabase online-exam sync warning:', error.message);
+    }
+  } catch (err) {
+    console.warn(
+      'Supabase online-exam sync error:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
