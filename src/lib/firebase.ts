@@ -12,6 +12,31 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const firebaseProjectId = firebaseConfig.projectId;
+export const firestoreDatabaseId = firebaseConfig.firestoreDatabaseId;
+
+let firestoreQuotaBlockedUntil = 0;
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded')
+  );
+}
+
+export function markFirestoreQuotaExceeded(cooldownMs = 120_000): void {
+  firestoreQuotaBlockedUntil = Date.now() + cooldownMs;
+}
+
+export function isFirestoreQuotaCircuitOpen(): boolean {
+  return Date.now() < firestoreQuotaBlockedUntil;
+}
 
 function createFirestoreInstance(): Firestore {
   if (typeof window !== 'undefined') {
@@ -75,6 +100,9 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExceeded();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {

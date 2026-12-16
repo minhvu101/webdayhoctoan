@@ -26,7 +26,11 @@ import {
 import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { gradeFourPartExam } from '../lib/examGrading.ts';
-import { auth } from '../lib/firebase.ts';
+import {
+  auth,
+  isFirestoreQuotaCircuitOpen,
+  isFirestoreQuotaError,
+} from '../lib/firebase.ts';
 import {
   deleteFirestoreExamRoom,
   gradeFirestoreExamRoomAttempt,
@@ -242,6 +246,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     setLoadWarning('');
     let apiFailed = false;
     let fsFailed = false;
+    let fsQuotaHit = isFirestoreQuotaCircuitOpen();
 
     try {
       const apiRes = await apiFetch<{ rooms: EnrichedExamRoom[] }>('/api/exam-rooms').catch(() => {
@@ -253,43 +258,58 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         mergedMap.set(r.id, r);
       }
 
-      if (auth.currentUser) {
+      if (auth.currentUser && !fsQuotaHit) {
         let fsRooms: OnlineExamRoom[] = [];
         try {
           fsRooms = await listFirestoreExamRooms();
-        } catch {
-          // Automatic single retry on transient Firestore network/offline hiccup
-          await new Promise((resolve) => window.setTimeout(resolve, 1200));
-          try {
-            fsRooms = await listFirestoreExamRooms();
-          } catch {
+        } catch (err) {
+          if (isFirestoreQuotaError(err)) {
+            fsQuotaHit = true;
             fsFailed = true;
+          } else {
+            // Automatic single retry only on transient network/offline hiccup (never on quota)
+            await new Promise((resolve) => window.setTimeout(resolve, 1200));
+            try {
+              fsRooms = await listFirestoreExamRooms();
+            } catch (retryErr) {
+              if (isFirestoreQuotaError(retryErr)) fsQuotaHit = true;
+              fsFailed = true;
+            }
           }
         }
 
         const uid = auth.currentUser.uid;
         if (!fsFailed) {
+          // Only fetch per-room attempts in lobby for open rooms + 6 most recent rooms
+          // to prevent N+1 Firestore read spikes; older rooms load full attempts on-demand in Monitor/Export.
+          const recentRoomIds = new Set(fsRooms.slice(0, 6).map((rm) => rm.id));
           await Promise.all(
             fsRooms.map(async (r) => {
+              const existingApi = mergedMap.get(r.id);
+              const shouldFetchLobbyAttempts =
+                !isFirestoreQuotaCircuitOpen() &&
+                (r.status === 'open' || recentRoomIds.has(r.id));
+
               let fsMyAttempts: OnlineExamAttempt[] = [];
               let fsAllAttempts: OnlineExamAttempt[] | undefined;
 
-              if (isTeacher && (r.createdBy === uid || isAdmin)) {
-                fsAllAttempts = await listFirestoreExamRoomAttemptsForTeacher(
-                  r.id,
-                  r.createdBy,
-                  isAdmin
-                ).catch(() => []);
-                fsMyAttempts = fsAllAttempts.filter(
-                  (a) => a.studentId === uid || a.studentId === user?.id
-                );
-              } else {
-                fsMyAttempts = await listFirestoreExamRoomAttemptsForStudent(r.id, uid).catch(
-                  () => []
-                );
+              if (shouldFetchLobbyAttempts) {
+                if (isTeacher && (r.createdBy === uid || isAdmin)) {
+                  fsAllAttempts = await listFirestoreExamRoomAttemptsForTeacher(
+                    r.id,
+                    r.createdBy,
+                    isAdmin
+                  ).catch(() => []);
+                  fsMyAttempts = fsAllAttempts.filter(
+                    (a) => a.studentId === uid || a.studentId === user?.id
+                  );
+                } else {
+                  fsMyAttempts = await listFirestoreExamRoomAttemptsForStudent(r.id, uid).catch(
+                    () => []
+                  );
+                }
               }
 
-              const existingApi = mergedMap.get(r.id);
               const mergedAllAttempts =
                 fsAllAttempts || existingApi?.attempts
                   ? mergeRoomAttempts(fsAllAttempts || [], existingApi?.attempts || [])
@@ -322,7 +342,21 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         b.createdAt.localeCompare(a.createdAt)
       );
 
-      if (fsFailed) {
+      if (fsQuotaHit) {
+        setLoadWarning(
+          'Hạn mức lượt đọc miễn phí trong ngày của kho đám mây Firebase đã tạm đầy — hệ thống đang tự động hiển thị dữ liệu từ máy chủ dự phòng (bài làm vẫn được lưu an toàn).'
+        );
+        if (sorted.length > 0) {
+          setRooms((prev) => {
+            const keepMap = new Map<string, EnrichedExamRoom>();
+            for (const p of prev) keepMap.set(p.id, p);
+            for (const s of sorted) keepMap.set(s.id, s);
+            return Array.from(keepMap.values()).sort((a, b) =>
+              b.createdAt.localeCompare(a.createdAt)
+            );
+          });
+        }
+      } else if (fsFailed) {
         setLoadWarning(
           'Kết nối tới kho dữ liệu đám mây đang bị gián đoạn tạm thời nên chưa tải đủ phòng thi. Thầy/em bấm "Thử tải lại" nhé.'
         );

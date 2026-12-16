@@ -259,38 +259,60 @@ export default function App() {
                 : null;
 
             const hint = !matchedServerUser ? getRegisteredProfileHint(fbUser.email) : null;
+            const isAdminEmail = fbUser.email?.toLowerCase() === 'minhvu101@gmail.com';
             const resolvedSeed = matchedServerUser
               ? {
                   name: matchedServerUser.name.trim(),
                   role: matchedServerUser.role,
                   className: matchedServerUser.className,
                 }
-              : hint;
+              : hint
+                ? hint
+                : isAdminEmail
+                  ? {
+                      name: fbUser.displayName?.trim() || 'Thầy Nguyễn Minh Vũ',
+                      role: 'teacher' as const,
+                      className: undefined,
+                    }
+                  : null;
 
             if (resolvedSeed) {
-              if (!resolvedProfile) {
-                resolvedProfile = await createFirestoreUserProfile({
-                  uid: fbUser.uid,
-                  name: resolvedSeed.name,
-                  email: fbUser.email || '',
-                  role: resolvedSeed.role,
-                  className: resolvedSeed.className,
-                });
-              } else {
-                const finalClass =
-                  resolvedProfile.role === 'student'
-                    ? resolvedSeed.className || resolvedProfile.className
-                    : undefined;
-                await updateFirestoreUserProfile({
-                  uid: fbUser.uid,
-                  name: resolvedSeed.name,
-                  className: finalClass,
-                });
-                resolvedProfile = {
-                  ...resolvedProfile,
-                  name: resolvedSeed.name,
-                  className: finalClass,
-                };
+              const fallbackProfile: User = {
+                id: fbUser.uid,
+                name: resolvedSeed.name,
+                email: fbUser.email || '',
+                role: resolvedSeed.role,
+                school: 'THPT Bình Long',
+                className: resolvedSeed.role === 'student' ? resolvedSeed.className : undefined,
+                createdAt: new Date().toISOString(),
+              };
+              try {
+                if (!resolvedProfile) {
+                  resolvedProfile = await createFirestoreUserProfile({
+                    uid: fbUser.uid,
+                    name: resolvedSeed.name,
+                    email: fbUser.email || '',
+                    role: resolvedSeed.role,
+                    className: resolvedSeed.className,
+                  });
+                } else {
+                  const finalClass =
+                    resolvedProfile.role === 'student'
+                      ? resolvedSeed.className || resolvedProfile.className
+                      : undefined;
+                  await updateFirestoreUserProfile({
+                    uid: fbUser.uid,
+                    name: resolvedSeed.name,
+                    className: finalClass,
+                  });
+                  resolvedProfile = {
+                    ...resolvedProfile,
+                    name: resolvedSeed.name,
+                    className: finalClass,
+                  };
+                }
+              } catch {
+                resolvedProfile = fallbackProfile;
               }
             } else {
               setAuthToken(null);

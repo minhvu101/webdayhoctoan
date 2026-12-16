@@ -14,7 +14,13 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isFirestoreQuotaCircuitOpen,
+  OperationType,
+} from './firebase.ts';
 import type {
   Assignment,
   DigitalMaterial,
@@ -48,27 +54,75 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const readCache = new Map<string, CacheEntry<unknown>>();
+const inflightReads = new Map<string, Promise<unknown>>();
+
+function cachedRead<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const hit = readCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    return Promise.resolve(hit.value as T);
+  }
+  if (isFirestoreQuotaCircuitOpen()) {
+    if (hit) {
+      return Promise.resolve(hit.value as T);
+    }
+    return Promise.reject(
+      new Error('Quota limit exceeded (circuit breaker active — skipping redundant Firestore read)')
+    );
+  }
+  const pending = inflightReads.get(key);
+  if (pending) {
+    return pending as Promise<T>;
+  }
+  const promise = fetcher()
+    .then((result) => {
+      readCache.set(key, { value: result, expiresAt: Date.now() + ttlMs });
+      return result;
+    })
+    .finally(() => {
+      inflightReads.delete(key);
+    });
+  inflightReads.set(key, promise);
+  return promise;
+}
+
+function invalidateReadCache(prefix: string): void {
+  for (const key of Array.from(readCache.keys())) {
+    if (key.startsWith(prefix)) {
+      readCache.delete(key);
+    }
+  }
+}
+
 // ================================
 // USER PROFILES (PII-isolated)
 // ================================
 export async function getFirestoreUserProfile(uid: string): Promise<User | null> {
   const path = `users/${uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'users', uid));
-    if (!snap.exists()) return null;
-    const d = snap.data();
-    return {
-      id: String(d.id || uid),
-      name: String(d.name || 'Người dùng'),
-      email: auth.currentUser?.email || '',
-      role: (d.role === 'teacher' ? 'teacher' : 'student') as UserRole,
-      school: String(d.school || 'THPT Bình Long'),
-      className: d.className ? String(d.className) : undefined,
-      createdAt: tsToIso(d.createdAt),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+  return cachedRead(`user:${uid}`, 300_000, async () => {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid));
+      if (!snap.exists()) return null;
+      const d = snap.data();
+      return {
+        id: String(d.id || uid),
+        name: String(d.name || 'Người dùng'),
+        email: auth.currentUser?.email || '',
+        role: (d.role === 'teacher' ? 'teacher' : 'student') as UserRole,
+        school: String(d.school || 'THPT Bình Long'),
+        className: d.className ? String(d.className) : undefined,
+        createdAt: tsToIso(d.createdAt),
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  });
 }
 
 export async function createFirestoreUserProfile(params: {
@@ -108,7 +162,7 @@ export async function createFirestoreUserProfile(params: {
     handleFirestoreError(error, OperationType.CREATE, privatePath);
   }
 
-  return {
+  const created: User = {
     id: params.uid,
     name: params.name,
     email: params.email,
@@ -117,6 +171,8 @@ export async function createFirestoreUserProfile(params: {
     className: params.role === 'student' ? params.className : undefined,
     createdAt: new Date().toISOString(),
   };
+  readCache.set(`user:${params.uid}`, { value: created, expiresAt: Date.now() + 300_000 });
+  return created;
 }
 
 export async function updateFirestoreUserProfile(params: {
@@ -134,6 +190,7 @@ export async function updateFirestoreUserProfile(params: {
   }
   try {
     await updateDoc(doc(db, 'users', params.uid), updates);
+    invalidateReadCache(`user:${params.uid}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, userPath);
   }
@@ -144,20 +201,22 @@ export async function updateFirestoreUserProfile(params: {
 // ================================
 export async function listFirestoreQuestions(): Promise<Question[]> {
   const path = 'questions';
-  try {
-    const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<Question, 'createdAt'>),
-        id: d.id,
-        createdAt: tsToIso(data.createdAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead('questions:all', 120_000, async () => {
+    try {
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(150));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<Question, 'createdAt'>),
+          id: d.id,
+          createdAt: tsToIso(data.createdAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function saveFirestoreQuestion(
@@ -218,6 +277,7 @@ export async function saveFirestoreQuestion(
 
   try {
     await setDoc(doc(db, 'questions', id), payload);
+    invalidateReadCache('questions:');
     return {
       ...q,
       id,
@@ -274,6 +334,7 @@ export async function updateFirestoreQuestionVisuals(
   if (Object.keys(updates).length === 0) return;
   try {
     await updateDoc(doc(db, 'questions', id), updates);
+    invalidateReadCache('questions:');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -293,6 +354,7 @@ export async function deleteFirestoreQuestion(id: string): Promise<void> {
   const path = `questions/${id}`;
   try {
     await deleteDoc(doc(db, 'questions', id));
+    invalidateReadCache('questions:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -303,42 +365,48 @@ export async function deleteFirestoreQuestion(id: string): Promise<void> {
 // ================================
 export async function listFirestoreMaterials(uid?: string): Promise<DigitalMaterial[]> {
   const path = 'materials';
-  try {
-    const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']));
-    const snap = await getDocs(q);
-    const list: DigitalMaterial[] = [];
-    for (const d of snap.docs) {
-      const data = d.data();
-      let completedByStudentIds: string[] = [];
-      if (uid) {
-        try {
-          const compSnap = await getDoc(doc(db, 'materials', d.id, 'completions', uid));
-          if (compSnap.exists()) completedByStudentIds = [uid];
-        } catch {
-          // ignore if not completed
-        }
+  return cachedRead(`materials:${uid || 'anon'}`, 120_000, async () => {
+    try {
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(80));
+      const snap = await getDocs(q);
+      const completedSet = new Set<string>();
+      if (uid && !isFirestoreQuotaCircuitOpen()) {
+        // Bound per-user completion lookups to avoid N+1 read spikes on large material libraries
+        const toCheck = snap.docs.slice(0, 15);
+        await Promise.all(
+          toCheck.map(async (d) => {
+            try {
+              const compSnap = await getDoc(doc(db, 'materials', d.id, 'completions', uid));
+              if (compSnap.exists()) completedSet.add(d.id);
+            } catch {
+              // ignore if not completed or quota reached
+            }
+          })
+        );
       }
-      list.push({
-        id: d.id,
-        title: String(data.title),
-        grade: data.grade,
-        chapter: String(data.chapter),
-        category: data.category,
-        description: String(data.description),
-        contentMarkdown: String(data.contentMarkdown),
-        durationMinutes: Number(data.durationMinutes || 30),
-        videoUrl: data.videoUrl ? String(data.videoUrl) : undefined,
-        slides: Array.isArray(data.slides) ? data.slides : undefined,
-        authorId: String(data.authorId),
-        authorName: String(data.authorName),
-        createdAt: tsToIso(data.createdAt),
-        completedByStudentIds,
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          title: String(data.title),
+          grade: data.grade,
+          chapter: String(data.chapter),
+          category: data.category,
+          description: String(data.description),
+          contentMarkdown: String(data.contentMarkdown),
+          durationMinutes: Number(data.durationMinutes || 30),
+          videoUrl: data.videoUrl ? String(data.videoUrl) : undefined,
+          slides: Array.isArray(data.slides) ? data.slides : undefined,
+          authorId: String(data.authorId),
+          authorName: String(data.authorName),
+          createdAt: tsToIso(data.createdAt),
+          completedByStudentIds: uid && completedSet.has(d.id) ? [uid] : [],
+        };
       });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
     }
-    return list;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  });
 }
 
 export async function saveFirestoreMaterial(
@@ -365,6 +433,7 @@ export async function saveFirestoreMaterial(
 
   try {
     await setDoc(doc(db, 'materials', id), payload);
+    invalidateReadCache('materials:');
     return {
       ...mat,
       id,
@@ -390,6 +459,7 @@ export async function markFirestoreMaterialComplete(
       studentName: studentName.slice(0, 120),
       completedAt: serverTimestamp(),
     });
+    invalidateReadCache(`materials:${uid}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -422,6 +492,7 @@ export async function updateFirestoreMaterial(
 
   try {
     await updateDoc(doc(db, 'materials', id), payload);
+    invalidateReadCache('materials:');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -431,6 +502,7 @@ export async function deleteFirestoreMaterial(id: string): Promise<void> {
   const path = `materials/${id}`;
   try {
     await deleteDoc(doc(db, 'materials', id));
+    invalidateReadCache('materials:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -441,20 +513,22 @@ export async function deleteFirestoreMaterial(id: string): Promise<void> {
 // ================================
 export async function listFirestoreExams(): Promise<Exam[]> {
   const path = 'exams';
-  try {
-    const q = query(collection(db, path), where('isPracticePublic', '==', true));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<Exam, 'createdAt'>),
-        id: d.id,
-        createdAt: tsToIso(data.createdAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead('exams:all', 120_000, async () => {
+    try {
+      const q = query(collection(db, path), where('isPracticePublic', '==', true), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<Exam, 'createdAt'>),
+          id: d.id,
+          createdAt: tsToIso(data.createdAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function saveFirestoreExam(
@@ -508,6 +582,7 @@ export async function saveFirestoreExam(
       isPracticePublic: true,
       createdAt: serverTimestamp(),
     });
+    invalidateReadCache('exams:');
     return { ...exam, id, createdBy: uid, createdAt: new Date().toISOString() };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -518,6 +593,7 @@ export async function deleteFirestoreExam(id: string): Promise<void> {
   const path = `exams/${id}`;
   try {
     await deleteDoc(doc(db, 'exams', id));
+    invalidateReadCache('exams:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -543,6 +619,7 @@ export async function saveFirestoreExamAttempt(
       totalQuestions: attempt.totalQuestions,
       completedAt: serverTimestamp(),
     });
+    invalidateReadCache(`examAttempts:${uid}`);
     return { ...attempt, id, studentId: uid, completedAt: new Date().toISOString() };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -551,20 +628,22 @@ export async function saveFirestoreExamAttempt(
 
 export async function listStudentFirestoreExamAttempts(uid: string): Promise<ExamAttempt[]> {
   const path = 'examAttempts';
-  try {
-    const q = query(collection(db, path), where('studentId', '==', uid));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<ExamAttempt, 'completedAt'>),
-        id: d.id,
-        completedAt: tsToIso(data.completedAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`examAttempts:${uid}`, 60_000, async () => {
+    try {
+      const q = query(collection(db, path), where('studentId', '==', uid), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<ExamAttempt, 'completedAt'>),
+          id: d.id,
+          completedAt: tsToIso(data.completedAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 // ================================
@@ -572,20 +651,22 @@ export async function listStudentFirestoreExamAttempts(uid: string): Promise<Exa
 // ================================
 export async function listFirestoreAssignments(): Promise<Assignment[]> {
   const path = 'assignments';
-  try {
-    const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<Assignment, 'createdAt'>),
-        id: d.id,
-        createdAt: tsToIso(data.createdAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead('assignments:all', 90_000, async () => {
+    try {
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<Assignment, 'createdAt'>),
+          id: d.id,
+          createdAt: tsToIso(data.createdAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function saveFirestoreAssignment(
@@ -646,6 +727,7 @@ export async function saveFirestoreAssignment(
       createdByName: a.createdByName.slice(0, 120),
       createdAt: serverTimestamp(),
     });
+    invalidateReadCache('assignments:');
     return { ...a, id, createdBy: uid, createdAt: new Date().toISOString() };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -656,6 +738,7 @@ export async function deleteFirestoreAssignment(id: string): Promise<void> {
   const path = `assignments/${id}`;
   try {
     await deleteDoc(doc(db, 'assignments', id));
+    invalidateReadCache('assignments:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -666,21 +749,23 @@ export async function listSubmissionsForTeacher(
   ownerId: string
 ): Promise<Submission[]> {
   const path = `assignments/${assignmentId}/submissions`;
-  try {
-    const q = query(collection(db, path), where('assignmentOwnerId', '==', ownerId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<Submission, 'submittedAt' | 'gradedAt'>),
-        id: d.id,
-        submittedAt: tsToIso(data.submittedAt),
-        gradedAt: data.gradedAt ? tsToIso(data.gradedAt) : undefined,
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`submissions:${assignmentId}:${ownerId}`, 45_000, async () => {
+    try {
+      const q = query(collection(db, path), where('assignmentOwnerId', '==', ownerId), limit(200));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<Submission, 'submittedAt' | 'gradedAt'>),
+          id: d.id,
+          submittedAt: tsToIso(data.submittedAt),
+          gradedAt: data.gradedAt ? tsToIso(data.gradedAt) : undefined,
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function getStudentSubmission(
@@ -760,6 +845,7 @@ export async function saveFirestoreSubmission(params: {
 
   try {
     await setDoc(doc(db, 'assignments', params.assignmentId, 'submissions', params.studentId), payload);
+    invalidateReadCache(`submissions:${params.assignmentId}`);
     return {
       ...payload,
       ...(hasAttachments ? { essayAttachments: cleanAttachments } : {}),
@@ -787,6 +873,7 @@ export async function gradeFirestoreSubmission(params: {
       status: 'graded',
       gradedAt: serverTimestamp(),
     });
+    invalidateReadCache(`submissions:${params.assignmentId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -797,19 +884,21 @@ export async function gradeFirestoreSubmission(params: {
 // ================================
 export async function listFirestoreHomeroomClasses(teacherId: string): Promise<HomeroomClass[]> {
   const path = 'homeroomClasses';
-  try {
-    const q = query(collection(db, path), where('teacherId', '==', teacherId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({
-      id: d.id,
-      name: String(d.data().name),
-      schoolYear: String(d.data().schoolYear),
-      teacherId: String(d.data().teacherId),
-      teacherName: String(d.data().teacherName),
-    }));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`homeroomClasses:${teacherId}`, 120_000, async () => {
+    try {
+      const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(50));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => ({
+        id: d.id,
+        name: String(d.data().name),
+        schoolYear: String(d.data().schoolYear),
+        teacherId: String(d.data().teacherId),
+        teacherName: String(d.data().teacherName),
+      }));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function createFirestoreHomeroomClass(params: {
@@ -829,6 +918,7 @@ export async function createFirestoreHomeroomClass(params: {
       teacherName: params.teacherName.slice(0, 120),
       createdAt: serverTimestamp(),
     });
+    invalidateReadCache(`homeroomClasses:${params.teacherId}`);
     return {
       id,
       name: params.name,
@@ -846,20 +936,22 @@ export async function listFirestoreHomeroomStudents(
   teacherId: string
 ): Promise<HomeroomStudent[]> {
   const path = `homeroomClasses/${classId}/students`;
-  try {
-    const q = query(collection(db, path), where('teacherId', '==', teacherId));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        ...(data as Omit<HomeroomStudent, 'updatedAt'>),
-        id: d.id,
-        updatedAt: tsToIso(data.updatedAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`homeroomStudents:${classId}:${teacherId}`, 60_000, async () => {
+    try {
+      const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(120));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          ...(data as Omit<HomeroomStudent, 'updatedAt'>),
+          id: d.id,
+          updatedAt: tsToIso(data.updatedAt),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function saveFirestoreHomeroomStudent(
@@ -903,6 +995,7 @@ export async function saveFirestoreHomeroomStudent(
 
   try {
     await setDoc(doc(db, 'homeroomClasses', classId, 'students', id), payload);
+    invalidateReadCache(`homeroomStudents:${classId}`);
     return {
       ...student,
       id,
@@ -921,6 +1014,7 @@ export async function deleteFirestoreHomeroomStudent(
   const path = `homeroomClasses/${classId}/students/${studentId}`;
   try {
     await deleteDoc(doc(db, 'homeroomClasses', classId, 'students', studentId));
+    invalidateReadCache(`homeroomStudents:${classId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1000,29 +1094,31 @@ export async function listFirestoreGradebookClasses(
   teacherId: string
 ): Promise<SubjectGradebookClass[]> {
   const path = 'gradebookClasses';
-  try {
-    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => {
-        const data = d.data();
-        const term: GradebookTerm =
-          data.term === 'HK1' || data.term === 'HK2' || data.term === 'CN' ? data.term : 'HK2';
-        return {
-          id: d.id,
-          className: String(data.className || ''),
-          subjectName: String(data.subjectName || 'Toán'),
-          schoolYear: String(data.schoolYear || '2025-2026'),
-          term,
-          teacherId: String(data.teacherId || teacherId),
-          teacherName: String(data.teacherName || 'Giáo viên'),
-          createdAt: tsToIso(data.createdAt),
-        };
-      })
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`gradebookClasses:${teacherId}`, 120_000, async () => {
+    try {
+      const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => {
+          const data = d.data();
+          const term: GradebookTerm =
+            data.term === 'HK1' || data.term === 'HK2' || data.term === 'CN' ? data.term : 'HK2';
+          return {
+            id: d.id,
+            className: String(data.className || ''),
+            subjectName: String(data.subjectName || 'Toán'),
+            schoolYear: String(data.schoolYear || '2025-2026'),
+            term,
+            teacherId: String(data.teacherId || teacherId),
+            teacherName: String(data.teacherName || 'Giáo viên'),
+            createdAt: tsToIso(data.createdAt),
+          };
+        })
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function createFirestoreGradebookClass(params: {
@@ -1052,6 +1148,7 @@ export async function createFirestoreGradebookClass(params: {
       teacherName: cleanTeacherName,
       createdAt: serverTimestamp(),
     });
+    invalidateReadCache(`gradebookClasses:${params.teacherId}`);
     return {
       id,
       className: cleanClassName,
@@ -1095,6 +1192,8 @@ export async function updateFirestoreGradebookClassTerm(
       }
       await batch.commit();
     }
+    invalidateReadCache(`gradebookClasses:${teacherId}`);
+    invalidateReadCache(`gradebookStudents:${classId}`);
     return recomputed;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1123,6 +1222,8 @@ export async function deleteFirestoreGradebookClass(
       await batch.commit();
     }
     await deleteDoc(doc(db, 'gradebookClasses', classId));
+    invalidateReadCache(`gradebookClasses:${teacherId}`);
+    invalidateReadCache(`gradebookStudents:${classId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1133,15 +1234,17 @@ export async function listFirestoreGradebookStudents(
   teacherId: string
 ): Promise<SubjectGradebookStudent[]> {
   const path = `gradebookClasses/${classId}/students`;
-  try {
-    const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(500));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapFirestoreGradebookStudent(d.id, classId, d.data() as Record<string, unknown>))
-      .sort((a, b) => a.id.localeCompare(b.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`gradebookStudents:${classId}:${teacherId}`, 60_000, async () => {
+    try {
+      const q = query(collection(db, path), where('teacherId', '==', teacherId), limit(500));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => mapFirestoreGradebookStudent(d.id, classId, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.id.localeCompare(b.id));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function batchCreateFirestoreGradebookStudents(
@@ -1205,6 +1308,7 @@ export async function batchCreateFirestoreGradebookStudents(
       });
       await batch.commit();
     }
+    invalidateReadCache(`gradebookStudents:${classId}`);
     return created;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -1234,6 +1338,7 @@ export async function batchReplaceFirestoreGradebookStudents(
       }
       await batch.commit();
     }
+    invalidateReadCache(`gradebookStudents:${classId}`);
     return await batchCreateFirestoreGradebookStudents(classId, teacherId, term, rows);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -1254,6 +1359,7 @@ export async function batchDeleteFirestoreGradebookStudents(
       }
       await batch.commit();
     }
+    invalidateReadCache(`gradebookStudents:${classId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1286,6 +1392,7 @@ export async function updateFirestoreGradebookStudent(
       aiComment,
       updatedAt: serverTimestamp(),
     });
+    invalidateReadCache(`gradebookStudents:${classId}`);
     return {
       ...student,
       ...scores,
@@ -1318,6 +1425,7 @@ export async function batchUpdateFirestoreGradebookComments(
       }
       await batch.commit();
     }
+    invalidateReadCache(`gradebookStudents:${classId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1330,6 +1438,7 @@ export async function deleteFirestoreGradebookStudent(
   const path = `gradebookClasses/${classId}/students/${studentId}`;
   try {
     await deleteDoc(doc(db, 'gradebookClasses', classId, 'students', studentId));
+    invalidateReadCache(`gradebookStudents:${classId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1414,15 +1523,17 @@ function mapFirestoreExamRoomAttempt(id: string, roomId: string, d: Record<strin
 
 export async function listFirestoreExamRooms(): Promise<OnlineExamRoom[]> {
   const path = 'examRooms';
-  try {
-    const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(150));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((docSnap) => mapFirestoreExamRoom(docSnap.id, docSnap.data() as Record<string, unknown>))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead('examRooms:all', 45_000, async () => {
+    try {
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(60));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((docSnap) => mapFirestoreExamRoom(docSnap.id, docSnap.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function saveFirestoreExamRoom(
@@ -1470,6 +1581,7 @@ export async function saveFirestoreExamRoom(
 
   try {
     await setDoc(doc(db, 'examRooms', id), payload);
+    invalidateReadCache('examRooms:');
     return {
       ...room,
       id,
@@ -1542,6 +1654,7 @@ export async function updateFirestoreExamRoom(
 
   try {
     await updateDoc(doc(db, 'examRooms', roomId), cleanPatch);
+    invalidateReadCache('examRooms:');
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1562,6 +1675,8 @@ export async function deleteFirestoreExamRoom(roomId: string, ownerId: string): 
       await batch.commit();
     }
     await deleteDoc(doc(db, 'examRooms', roomId));
+    invalidateReadCache('examRooms:');
+    invalidateReadCache(`examRoomAttempts:${roomId}:`);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1573,17 +1688,19 @@ export async function listFirestoreExamRoomAttemptsForTeacher(
   isAdminUser = false
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  try {
-    const q = isAdminUser
-      ? query(collection(db, path), limit(300))
-      : query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(300));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
-      .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`examRoomAttempts:${roomId}:t:${ownerId}:${isAdminUser ? '1' : '0'}`, 30_000, async () => {
+    try {
+      const q = isAdminUser
+        ? query(collection(db, path), limit(200))
+        : query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(200));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 export async function listFirestoreExamRoomAttemptsForStudent(
@@ -1591,15 +1708,17 @@ export async function listFirestoreExamRoomAttemptsForStudent(
   studentId: string
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  try {
-    const q = query(collection(db, path), where('studentId', '==', studentId), limit(50));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
-      .sort((a, b) => a.attemptNumber - b.attemptNumber);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return cachedRead(`examRoomAttempts:${roomId}:s:${studentId}`, 30_000, async () => {
+    try {
+      const q = query(collection(db, path), where('studentId', '==', studentId), limit(50));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.attemptNumber - b.attemptNumber);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  });
 }
 
 function sanitizeAttemptAnswers(
@@ -1688,6 +1807,7 @@ export async function saveFirestoreExamRoomAttempt(
 
   try {
     await setDoc(docRef, payload);
+    invalidateReadCache(`examRoomAttempts:${attempt.roomId}:`);
     return {
       ...attempt,
       id: attemptId,
@@ -1732,6 +1852,7 @@ export async function gradeFirestoreExamRoomAttempt(
       status: 'graded',
       gradedAt: serverTimestamp(),
     });
+    invalidateReadCache(`examRoomAttempts:${roomId}:`);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

@@ -128,6 +128,16 @@ function parseGoogleAuthError(err: unknown, fallbackMessage: string): ParsedAuth
     try {
       const parsed = JSON.parse(rawMessage) as { error?: string };
       const inner = (parsed.error || '').toLowerCase();
+      if (
+        inner.includes('quota limit exceeded') ||
+        inner.includes('quota exceeded') ||
+        inner.includes('resource-exhausted')
+      ) {
+        return {
+          message:
+            'Hạn mức lượt đọc miễn phí trong ngày của Firebase Firestore đã hết (tự động đặt lại vào ngày hôm sau). Hệ thống đang chuyển sang chế độ máy chủ dự phòng — vui lòng bấm Đăng nhập lại nhé.',
+        };
+      }
       if (inner.includes('permission-denied') || inner.includes('missing or insufficient permissions')) {
         return {
           message:
@@ -142,6 +152,17 @@ function parseGoogleAuthError(err: unknown, fallbackMessage: string): ParsedAuth
     } catch {
       // fall through
     }
+  }
+
+  if (
+    combined.includes('quota limit exceeded') ||
+    combined.includes('quota exceeded') ||
+    combined.includes('resource-exhausted')
+  ) {
+    return {
+      message:
+        'Hạn mức lượt đọc miễn phí trong ngày của Firebase Firestore đã hết. Vui lòng bấm Đăng nhập lại để vào bằng chế độ máy chủ dự phòng.',
+    };
   }
 
   return {
@@ -305,7 +326,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  // TAB 2: Login existing Google account — automatically binds previously registered Gmail profile (name, role, class) into Firestore!
+  // TAB 2: Login existing Google account — automatically binds previously registered Gmail profile (name, role, class) and falls back cleanly to Express/Supabase if Firestore quota is exceeded!
   const handleGoogleLogin = async () => {
     setError('');
     setUnauthorizedDomain(null);
@@ -314,7 +335,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const fbUser = cred.user;
-      let profile = await getFirestoreUserProfile(fbUser.uid);
+      let profile: User | null = null;
+      let firestoreUnavailable = false;
+      try {
+        profile = await getFirestoreUserProfile(fbUser.uid);
+      } catch {
+        firestoreUnavailable = true;
+      }
 
       const missingProfile = !profile || !profile.name || profile.name.trim().length < 2;
       const missingStudentClass =
@@ -341,36 +368,64 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             : null;
 
         const hint = !matchedServerUser ? getRegisteredProfileHint(fbUser.email) : null;
+        const isAdminEmail = fbUser.email?.toLowerCase() === 'minhvu101@gmail.com';
         const resolvedSeed = matchedServerUser
           ? {
               name: matchedServerUser.name.trim(),
               role: matchedServerUser.role,
               className: matchedServerUser.className,
             }
-          : hint;
+          : hint
+            ? hint
+            : isAdminEmail
+              ? {
+                  name: fbUser.displayName?.trim() || 'Thầy Nguyễn Minh Vũ',
+                  role: 'teacher' as UserRole,
+                  className: undefined,
+                }
+              : null;
 
         if (resolvedSeed) {
-          if (!profile) {
-            profile = await createFirestoreUserProfile({
-              uid: fbUser.uid,
-              name: resolvedSeed.name,
-              email: fbUser.email || '',
-              role: resolvedSeed.role,
-              className: resolvedSeed.className,
-            });
+          const fallbackProfile: User = {
+            id: fbUser.uid,
+            name: resolvedSeed.name,
+            email: fbUser.email || '',
+            role: resolvedSeed.role,
+            school: 'THPT Bình Long',
+            className: resolvedSeed.role === 'student' ? resolvedSeed.className : undefined,
+            createdAt: new Date().toISOString(),
+          };
+          if (!firestoreUnavailable) {
+            try {
+              if (!profile) {
+                profile = await createFirestoreUserProfile({
+                  uid: fbUser.uid,
+                  name: resolvedSeed.name,
+                  email: fbUser.email || '',
+                  role: resolvedSeed.role,
+                  className: resolvedSeed.className,
+                });
+              } else {
+                const finalClass =
+                  profile.role === 'student'
+                    ? resolvedSeed.className || profile.className
+                    : undefined;
+                await updateFirestoreUserProfile({
+                  uid: fbUser.uid,
+                  name: resolvedSeed.name,
+                  className: finalClass,
+                });
+                profile = {
+                  ...profile,
+                  name: resolvedSeed.name,
+                  className: finalClass,
+                };
+              }
+            } catch {
+              profile = fallbackProfile;
+            }
           } else {
-            const finalClass =
-              profile.role === 'student' ? resolvedSeed.className || profile.className : undefined;
-            await updateFirestoreUserProfile({
-              uid: fbUser.uid,
-              name: resolvedSeed.name,
-              className: finalClass,
-            });
-            profile = {
-              ...profile,
-              name: resolvedSeed.name,
-              className: finalClass,
-            };
+            profile = fallbackProfile;
           }
         } else {
           setPendingStep({ fbUser, existingProfile: profile });
@@ -430,29 +485,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const cleanName = fullName.trim();
       const cleanClass = effectiveRole === 'student' ? className.trim().toUpperCase() : undefined;
 
-      let profile: User;
-      if (!existingProfile) {
-        profile = await createFirestoreUserProfile({
-          uid: fbUser.uid,
-          name: cleanName,
-          email: fbUser.email || '',
-          role: effectiveRole,
-          className: cleanClass,
-        });
-      } else {
-        await updateFirestoreUserProfile({
-          uid: fbUser.uid,
-          name: cleanName,
-          className: cleanClass,
-        });
-        profile = {
-          ...existingProfile,
-          name: cleanName,
-          className: cleanClass,
-        };
+      let profile: User = {
+        id: fbUser.uid,
+        name: cleanName,
+        email: fbUser.email || '',
+        role: effectiveRole,
+        school: 'THPT Bình Long',
+        className: cleanClass,
+        createdAt: existingProfile?.createdAt || new Date().toISOString(),
+      };
+      try {
+        if (!existingProfile) {
+          profile = await createFirestoreUserProfile({
+            uid: fbUser.uid,
+            name: cleanName,
+            email: fbUser.email || '',
+            role: effectiveRole,
+            className: cleanClass,
+          });
+        } else {
+          await updateFirestoreUserProfile({
+            uid: fbUser.uid,
+            name: cleanName,
+            className: cleanClass,
+          });
+        }
+      } catch {
+        // Proceed with Express/Supabase backend sync if Firestore daily quota is temporarily exhausted
       }
 
       const finalUser = await syncWithBackend(fbUser, profile);
+      saveRegisteredProfileHint({
+        email: fbUser.email || finalUser.email,
+        name: finalUser.name,
+        role: finalUser.role,
+        className: finalUser.className,
+      });
       setPendingStep(null);
       onSuccess(finalUser);
       onClose();
@@ -497,8 +565,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       ? `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`
       : 'https://console.firebase.google.com/';
     return (
-      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 space-y-2">
-        <div className="font-semibold leading-relaxed">{error}</div>
+      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 space-y-2 overflow-hidden break-words">
+        <div className="font-semibold leading-relaxed break-words">{error}</div>
         {unauthorizedDomain && (
           <div className="rounded-lg border border-rose-200/80 bg-white/90 p-2.5 text-[11px] text-slate-700 space-y-1.5">
             <div className="font-semibold text-slate-900">
