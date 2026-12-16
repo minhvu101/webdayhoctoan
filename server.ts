@@ -4316,8 +4316,13 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     const grade: GradeLevel = body.grade === '10' || body.grade === '11' ? body.grade : '12';
     const durationMinutes = Math.min(240, Math.max(5, Math.round(Number(body.durationMinutes) || 20)));
 
+    const requestedId =
+      typeof body.id === 'string' && /^[a-zA-Z0-9_-]{4,128}$/.test(body.id)
+        ? body.id
+        : `room_${crypto.randomBytes(5).toString('hex')}`;
+
     const room: OnlineExamRoom = {
-      id: `room_${crypto.randomBytes(5).toString('hex')}`,
+      id: requestedId,
       title,
       category,
       mode,
@@ -4341,14 +4346,30 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       status,
       scheduledStartAt: body.scheduledStartAt ? String(body.scheduledStartAt).slice(0, 40) : undefined,
       scheduledEndAt: body.scheduledEndAt ? String(body.scheduledEndAt).slice(0, 40) : undefined,
-      startedAt: status === 'open' ? new Date().toISOString() : undefined,
+      startedAt:
+        typeof body.startedAt === 'string' && body.startedAt
+          ? body.startedAt.slice(0, 40)
+          : status === 'open'
+            ? new Date().toISOString()
+            : undefined,
       instructions: String(body.instructions || '').trim().slice(0, 1000),
-      createdBy: req.user!.id,
-      createdByName: req.user!.name,
-      createdAt: new Date().toISOString(),
+      createdBy:
+        typeof body.createdBy === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(body.createdBy)
+          ? body.createdBy
+          : req.user!.id,
+      createdByName: String(body.createdByName || req.user!.name).trim().slice(0, 120),
+      createdAt:
+        typeof body.createdAt === 'string' && !Number.isNaN(Date.parse(body.createdAt))
+          ? body.createdAt
+          : new Date().toISOString(),
     };
 
-    db.onlineExamRooms.unshift(room);
+    const existingIdx = db.onlineExamRooms.findIndex((r) => r.id === room.id);
+    if (existingIdx >= 0) {
+      db.onlineExamRooms[existingIdx] = room;
+    } else {
+      db.onlineExamRooms.unshift(room);
+    }
     saveDb(db);
     res.status(201).json({ room });
   });
@@ -4426,28 +4447,104 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
-    const room = db.onlineExamRooms.find((r) => r.id === req.params.roomId);
-    if (!room) {
-      res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
-      return;
-    }
-
-    const existingMine = db.onlineExamAttempts.filter(
-      (a) => a.roomId === room.id && a.studentId === req.user!.id
-    );
-    if (!room.allowRetake && existingMine.length > 0) {
-      res.status(409).json({ error: 'Phòng thi này chỉ cho phép làm 1 lượt duy nhất.' });
-      return;
-    }
 
     const body = (req.body || {}) as {
+      attemptId?: string;
+      studentIdOverride?: string;
       answers?: Record<string, number | string | Array<boolean | null>>;
       essayAttachments?: Record<string, EssayAttachment[]>;
       durationUsedSec?: number;
       tabSwitchCount?: number;
       autoSubmitted?: boolean;
       studentClass?: string;
+      roomSnapshot?: Partial<OnlineExamRoom>;
+      gradedSnapshot?: {
+        part1Score: number;
+        part1Max: number;
+        part2Score: number;
+        part2Max: number;
+        part3Score: number;
+        part3Max: number;
+        part4Score: number;
+        part4Max: number;
+        totalScore: number;
+        maxTotalScore: number;
+        correctCount: number;
+        totalQuestions: number;
+        status: 'pending_grading' | 'graded';
+      };
     };
+
+    let room = db.onlineExamRooms.find((r) => r.id === req.params.roomId);
+    if (!room && body.roomSnapshot && body.roomSnapshot.title) {
+      // Room was created in Firestore and not yet mirrored locally — synthesize safe local record so student submission never fails with 404
+      const snap = body.roomSnapshot;
+      room = {
+        id: req.params.roomId,
+        title: String(snap.title || 'Phòng thi trực tuyến').slice(0, 240),
+        category:
+          snap.category === 'quick_test' ||
+          snap.category === 'midterm_final' ||
+          snap.category === 'thpt_qg'
+            ? snap.category
+            : 'midterm_final',
+        mode: snap.mode === 'exam' ? 'exam' : 'practice',
+        grade: snap.grade === '10' || snap.grade === '11' ? snap.grade : '12',
+        targetClass: String(snap.targetClass || 'Tất cả').slice(0, 40),
+        termLabel: String(snap.termLabel || 'Ôn thi').slice(0, 80),
+        examId: String(snap.examId || 'exam_cloud').slice(0, 128),
+        examTitle: String(snap.examTitle || snap.title || 'Đề thi').slice(0, 240),
+        questionIds: Array.isArray(snap.questionIds)
+          ? snap.questionIds.map(String).filter(Boolean).slice(0, 100)
+          : [],
+        durationMinutes: Math.min(240, Math.max(5, Math.round(Number(snap.durationMinutes) || 20))),
+        accessCode: String(snap.accessCode || '').slice(0, 16),
+        shuffleQuestions: Boolean(snap.shuffleQuestions),
+        shuffleOptions: Boolean(snap.shuffleOptions),
+        allowRetake: Boolean(snap.allowRetake),
+        showSolutionsAfterSubmit: snap.showSolutionsAfterSubmit !== false,
+        detectTabSwitch: Boolean(snap.detectTabSwitch),
+        status: snap.status === 'waiting' || snap.status === 'closed' ? snap.status : 'open',
+        instructions: String(snap.instructions || '').slice(0, 1000),
+        createdBy: String(snap.createdBy || 'teacher').slice(0, 128),
+        createdByName: String(snap.createdByName || 'Giáo viên').slice(0, 120),
+        createdAt:
+          typeof snap.createdAt === 'string' && !Number.isNaN(Date.parse(snap.createdAt))
+            ? snap.createdAt
+            : new Date().toISOString(),
+      };
+      db.onlineExamRooms.unshift(room);
+    }
+
+    if (!room) {
+      res.status(404).json({ error: 'Không tìm thấy phòng thi.' });
+      return;
+    }
+
+    const effectiveStudentId = req.user!.id;
+    const requestedAttemptId =
+      typeof body.attemptId === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(body.attemptId)
+        ? body.attemptId
+        : undefined;
+
+    // If mirroring an already-submitted Firestore attempt with the same ID, return/upsert cleanly
+    if (requestedAttemptId) {
+      const dup = db.onlineExamAttempts.find(
+        (a) => a.roomId === room!.id && a.id === requestedAttemptId && a.studentId === effectiveStudentId
+      );
+      if (dup) {
+        res.status(200).json({ attempt: dup });
+        return;
+      }
+    }
+
+    const existingMine = db.onlineExamAttempts.filter(
+      (a) => a.roomId === room!.id && a.studentId === effectiveStudentId
+    );
+    if (!room.allowRetake && existingMine.length > 0) {
+      res.status(200).json({ attempt: existingMine[0] });
+      return;
+    }
 
     const qMap = new Map(db.questions.map((q) => [q.id, q]));
     const roomQuestions = room.questionIds
@@ -4455,39 +4552,44 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       .filter((q): q is Question => Boolean(q));
 
     const answers = body.answers || {};
-    const gradeRes = gradeFourPartExam(roomQuestions, answers);
+    const gradeRes =
+      roomQuestions.length > 0
+        ? gradeFourPartExam(roomQuestions, answers)
+        : body.gradedSnapshot
+          ? body.gradedSnapshot
+          : gradeFourPartExam([], answers);
     const attemptNumber = existingMine.length + 1;
 
     const attempt: OnlineExamAttempt = {
-      id: `att_${crypto.randomBytes(5).toString('hex')}`,
+      id: requestedAttemptId || `att_${crypto.randomBytes(5).toString('hex')}`,
       roomId: room.id,
       roomOwnerId: room.createdBy,
       roomTitle: room.title,
       examId: room.examId,
-      studentId: req.user!.id,
+      studentId: effectiveStudentId,
       studentName: req.user!.name,
       studentClass: (body.studentClass || req.user!.className || room.targetClass || '').slice(0, 32),
       attemptNumber,
       answers,
       essayAttachments: body.essayAttachments,
-      part1Score: gradeRes.part1Score,
-      part1Max: gradeRes.part1Max,
-      part2Score: gradeRes.part2Score,
-      part2Max: gradeRes.part2Max,
-      part3Score: gradeRes.part3Score,
-      part3Max: gradeRes.part3Max,
-      part4Score: gradeRes.part4Score,
-      part4Max: gradeRes.part4Max,
+      part1Score: Math.max(0, Math.min(100, Number(gradeRes.part1Score || 0))),
+      part1Max: Math.max(0, Math.min(100, Number(gradeRes.part1Max || 0))),
+      part2Score: Math.max(0, Math.min(100, Number(gradeRes.part2Score || 0))),
+      part2Max: Math.max(0, Math.min(100, Number(gradeRes.part2Max || 0))),
+      part3Score: Math.max(0, Math.min(100, Number(gradeRes.part3Score || 0))),
+      part3Max: Math.max(0, Math.min(100, Number(gradeRes.part3Max || 0))),
+      part4Score: Math.max(0, Math.min(100, Number(gradeRes.part4Score || 0))),
+      part4Max: Math.max(0, Math.min(100, Number(gradeRes.part4Max || 0))),
       essayScores: {},
       essayFeedback: '',
-      totalScore: gradeRes.totalScore,
-      maxTotalScore: gradeRes.maxTotalScore,
-      correctCount: gradeRes.correctCount,
-      totalQuestions: gradeRes.totalQuestions,
+      totalScore: Math.max(0, Math.min(100, Number(gradeRes.totalScore || 0))),
+      maxTotalScore: Math.max(1, Math.min(100, Number(gradeRes.maxTotalScore || 10))),
+      correctCount: Math.max(0, Math.round(Number(gradeRes.correctCount || 0))),
+      totalQuestions: Math.max(1, Math.round(Number(gradeRes.totalQuestions || 1))),
       durationUsedSec: Math.max(0, Math.min(86400, Math.round(Number(body.durationUsedSec) || 0))),
       tabSwitchCount: Math.max(0, Math.min(500, Math.round(Number(body.tabSwitchCount) || 0))),
       autoSubmitted: Boolean(body.autoSubmitted),
-      status: gradeRes.status,
+      status: gradeRes.status === 'pending_grading' ? 'pending_grading' : 'graded',
       submittedAt: new Date().toISOString(),
     };
 

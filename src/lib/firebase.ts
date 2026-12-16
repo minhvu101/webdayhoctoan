@@ -19,8 +19,7 @@ function createFirestoreInstance(): Firestore {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
-          experimentalLongPollingOptions: { timeoutSeconds: 15 },
+          experimentalForceLongPolling: true,
           ignoreUndefinedProperties: true,
         },
         firebaseConfig.firestoreDatabaseId

@@ -222,25 +222,44 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
     }
   }, [answers, flaggedIds, startedAtMs, tabSwitchCount, draftKey, reviewAttempt]);
 
+  const unansweredItems = useMemo(() => {
+    const list: Array<{ qId: string; label: string }> = [];
+    groupedParts.forEach((group) => {
+      const partShort = group.title.split('·')[0].trim();
+      group.items.forEach(({ preparedItem }, localIdx) => {
+        const q = preparedItem.question;
+        const ans = answers[q.id];
+        const filesCount = (essayAttachments[q.id] || []).length;
+        const done =
+          (q.questionType || 'mcq') === 'essay'
+            ? filesCount > 0 || (typeof ans === 'string' && ans.trim().length > 0)
+            : isQuestionAnswered(q, ans, filesCount);
+        if (!done) {
+          list.push({ qId: q.id, label: `${partShort} - Câu ${localIdx + 1}` });
+        }
+      });
+    });
+    return list;
+  }, [groupedParts, answers, essayAttachments]);
+
+  const missingEssayQuestions = useMemo(() => {
+    return prepared.filter((p) => {
+      if ((p.question.questionType || 'mcq') !== 'essay') return false;
+      const files = essayAttachments[p.question.id] || [];
+      const text = typeof answers[p.question.id] === 'string' ? (answers[p.question.id] as string).trim() : '';
+      return files.length === 0 && text.length === 0;
+    });
+  }, [prepared, essayAttachments, answers]);
+
+  const handleRequestManualSubmit = () => {
+    if (submitting || reviewAttempt) return;
+    setBlockingMsg('');
+    setConfirmSubmitOpen(true);
+  };
+
   const executeSubmit = useCallback(
     async (autoSubmitted: boolean) => {
       if (submitting || reviewAttempt) return;
-
-      // For manual submission, require essay work upload if exam contains Part IV essay questions
-      if (!autoSubmitted) {
-        const missingEssay = prepared.find((p) => {
-          if ((p.question.questionType || 'mcq') !== 'essay') return false;
-          const files = attachmentsRef.current[p.question.id] || [];
-          return files.length === 0;
-        });
-        if (missingEssay) {
-          setBlockingMsg(
-            'Đề thi có câu Tự luận (Phần IV). Em vui lòng tải ảnh chụp hoặc tệp bài làm tự luận lên trước khi bấm Nộp bài nhé!'
-          );
-          setConfirmSubmitOpen(false);
-          return;
-        }
-      }
 
       setSubmitting(true);
       setBlockingMsg('');
@@ -251,10 +270,30 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
         Math.max(1, Math.floor((Date.now() - startedAtRef.current) / 1000))
       );
 
+      // Sanitize answers & attachments to avoid undefined/NaN payload failures in Firestore
+      const cleanAnswers: Record<string, number | string | Array<boolean | null>> = {};
+      for (const [k, v] of Object.entries(answersRef.current || {})) {
+        if (v === undefined) continue;
+        if (typeof v === 'number') {
+          if (Number.isFinite(v)) cleanAnswers[k] = v;
+        } else if (typeof v === 'string') {
+          cleanAnswers[k] = v;
+        } else if (Array.isArray(v)) {
+          cleanAnswers[k] = v.map((item) => (typeof item === 'boolean' ? item : null));
+        }
+      }
+
+      const cleanAttachments: Record<string, EssayAttachment[]> = {};
+      for (const [k, list] of Object.entries(attachmentsRef.current || {})) {
+        if (Array.isArray(list) && list.length > 0) {
+          cleanAttachments[k] = list;
+        }
+      }
+
       try {
         const saved = await onSubmitAttempt({
-          answers: answersRef.current,
-          essayAttachments: attachmentsRef.current,
+          answers: cleanAnswers,
+          essayAttachments: cleanAttachments,
           durationUsedSec: usedSec,
           tabSwitchCount: tabSwitchRef.current,
           autoSubmitted,
@@ -271,14 +310,16 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
         });
       } catch (err) {
         setBlockingMsg(
-          err instanceof Error ? err.message : 'Không thể nộp bài lúc này. Em vui lòng bấm thử lại!'
+          err instanceof Error
+            ? `Chưa nộp được bài: ${err.message}. Em giữ nguyên màn hình và bấm "Thử nộp lại" nhé!`
+            : 'Mạng đang chập chờn nên chưa nộp được bài. Em giữ nguyên màn hình và bấm "Thử nộp lại" nhé!'
         );
         autoSubmitFiredRef.current = false;
       } finally {
         setSubmitting(false);
       }
     },
-    [submitting, reviewAttempt, prepared, totalDurationSec, onSubmitAttempt, draftKey]
+    [submitting, reviewAttempt, totalDurationSec, onSubmitAttempt, draftKey]
   );
 
   // Live countdown timer
@@ -368,38 +409,51 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-[#F8FAFC] text-slate-900">
-      {/* Compact Sticky Top Bar (<= 15% mobile viewport height) */}
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-4 sm:px-6 py-2.5">
-        <div className="mx-auto max-w-[1360px] flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1">
-            <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">{room.title}</h2>
-            <div className="text-xs text-slate-500 flex items-center gap-1.5 truncate">
-              <span>{catMeta.shortLabel}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {user.name}
-                {user.className ? ` (${user.className})` : ''}
-              </span>
-              {!reviewAttempt && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums font-medium text-slate-700">
-                    Đã làm {answeredCount}/{prepared.length} câu
-                  </span>
-                </>
-              )}
+      {/* Responsive Sticky Top Bar: never clips Nộp bài on narrow phones / Zalo WebView */}
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white px-3 sm:px-6 py-2.5 shrink-0">
+        <div className="mx-auto max-w-[1360px] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
+          <div className="flex items-start justify-between gap-2 min-w-0 sm:flex-1">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">{room.title}</h2>
+              <div className="text-[11px] sm:text-xs text-slate-500 flex items-center gap-1.5 truncate">
+                <span className="truncate">{catMeta.shortLabel}</span>
+                <span aria-hidden="true">·</span>
+                <span className="truncate">
+                  {user.name}
+                  {user.className ? ` (${user.className})` : ''}
+                </span>
+                {!reviewAttempt && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums font-semibold text-slate-700 shrink-0">
+                      {answeredCount}/{prepared.length} câu
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
+
+            {!reviewAttempt && (
+              <button
+                type="button"
+                onClick={onClose}
+                title="Tạm rời giao diện (bài làm vẫn được tự lưu)"
+                className="sm:hidden inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center justify-between sm:justify-end gap-2 sm:gap-3 shrink-0">
             {!reviewAttempt ? (
               <>
                 {/* Live Countdown Clock */}
                 <div
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-sm sm:text-base font-bold tabular-nums ${timerTone}`}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 font-mono text-xs sm:text-base font-bold tabular-nums shrink-0 ${timerTone}`}
                   aria-live="polite"
                 >
-                  <Clock className="h-4 w-4 shrink-0" />
+                  <Clock className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" />
                   <span>{formatClockMMSS(remainingSec)}</span>
                   {remainingSec <= 60 && (
                     <span className="hidden md:inline font-sans text-xs font-semibold ml-1">
@@ -416,10 +470,10 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                 {/* Mobile Navigator Toggle */}
                 <button
                   type="button"
-                  onClick={() => setMobileNavOpen((v) => !v)}
-                  className="lg:hidden inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  onClick={() => setMobileNavOpen(true)}
+                  className="lg:hidden inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
                 >
-                  <Grid className="h-4 w-4" />
+                  <Grid className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   Phiếu câu
                 </button>
 
@@ -427,21 +481,15 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                 <button
                   type="button"
                   disabled={submitting}
-                  onClick={() => {
-                    if (answeredCount < prepared.length) {
-                      setConfirmSubmitOpen(true);
-                    } else {
-                      void executeSubmit(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F2D7A] px-4 py-2 text-xs sm:text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                  onClick={handleRequestManualSubmit}
+                  className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F2D7A] px-3.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                 >
                   {submitting ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
-                    <Send className="h-4 w-4" />
+                    <Send className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   )}
-                  Nộp bài
+                  {submitting ? 'Đang nộp...' : 'Nộp bài'}
                 </button>
               </>
             ) : (
@@ -472,7 +520,7 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                 type="button"
                 onClick={onClose}
                 title="Tạm rời giao diện (bài làm vẫn được tự lưu)"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0"
+                className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 shrink-0"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -481,74 +529,64 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
         </div>
       </header>
 
+      {/* Always-visible Sticky Alert Area (outside scroll container so errors are NEVER hidden off-screen) */}
+      {((!reviewAttempt && tabWarningVisible && room.detectTabSwitch) || blockingMsg) && (
+        <div className="z-20 shrink-0 border-b border-slate-200 bg-white px-3 sm:px-6 py-2 space-y-2">
+          <div className="mx-auto max-w-[1360px] space-y-2">
+            {!reviewAttempt && tabWarningVisible && room.detectTabSwitch && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs sm:text-sm text-amber-950 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
+                  <span>
+                    Hệ thống ghi nhận em vừa rời màn hình phòng thi (
+                    <strong className="tabular-nums">{tabSwitchCount}</strong> lần). Em hãy giữ nguyên
+                    màn hình làm bài nhé.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTabWarningVisible(false)}
+                  className="text-amber-800 hover:text-amber-950 shrink-0"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
+            {blockingMsg && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs sm:text-sm text-rose-900 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                  <span>{blockingMsg}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!reviewAttempt && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void executeSubmit(false)}
+                      className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {submitting ? 'Đang thử lại...' : 'Thử nộp lại'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setBlockingMsg('')}
+                    className="text-rose-700 hover:text-rose-950 shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Scrollable Content */}
-      <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+      <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 sm:py-5">
         <div className="mx-auto max-w-[1360px]">
-          {/* Warnings & Confirmation Banners */}
-          {!reviewAttempt && tabWarningVisible && room.detectTabSwitch && (
-            <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" />
-                <span>
-                  Hệ thống ghi nhận em vừa rời màn hình phòng thi (
-                  <strong className="tabular-nums">{tabSwitchCount}</strong> lần). Em hãy giữ nguyên
-                  màn hình làm bài để đảm bảo tính nghiêm túc nhé.
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTabWarningVisible(false)}
-                className="text-amber-800 hover:text-amber-950 shrink-0"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          {blockingMsg && (
-            <div className="mb-4 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs sm:text-sm text-rose-900 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
-                <span>{blockingMsg}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBlockingMsg('')}
-                className="text-rose-700 hover:text-rose-950 shrink-0"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          {!reviewAttempt && confirmSubmitOpen && (
-            <div className="mb-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs sm:text-sm text-blue-950">
-                Em còn{' '}
-                <strong className="tabular-nums">{prepared.length - answeredCount}</strong> câu chưa
-                trả lời (đã làm <strong className="tabular-nums">{answeredCount}</strong>/
-                <span className="tabular-nums">{prepared.length}</span> câu). Em chắc chắn muốn nộp
-                bài ngay bây giờ?
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setConfirmSubmitOpen(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                >
-                  Quay lại làm tiếp
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => void executeSubmit(false)}
-                  className="rounded-lg bg-[#0F2D7A] px-4 py-2 text-xs font-bold text-white hover:bg-blue-900 whitespace-nowrap"
-                >
-                  Xác nhận nộp bài
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* ================================================= */}
           {/* POST-SUBMIT RESULT & WEAKNESS ANALYTICS DASHBOARD */}
@@ -1190,14 +1228,44 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                     </div>
                   </section>
                 ))}
+
+                {/* Prominent End-of-Exam Submit Card (always right after the last question on mobile & desktop) */}
+                {!reviewAttempt && prepared.length > 0 && (
+                  <div className="rounded-2xl border-2 border-blue-200 bg-blue-50/70 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                    <div className="space-y-1">
+                      <h4 className="text-base font-bold text-slate-950">
+                        Hoàn thành bài thi trực tuyến
+                      </h4>
+                      <p className="text-xs sm:text-sm text-slate-700 tabular-nums">
+                        Em đã trả lời{' '}
+                        <strong className="text-[#0F2D7A]">
+                          {answeredCount}/{prepared.length}
+                        </strong>{' '}
+                        câu hỏi.
+                        {unansweredItems.length > 0
+                          ? ` Còn ${unansweredItems.length} câu chưa làm — em có thể kiểm tra lại hoặc nộp ngay.`
+                          : ' Em đã trả lời đầy đủ tất cả các câu hỏi!'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={handleRequestManualSubmit}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F2D7A] px-6 py-3 text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60 shadow-sm transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {submitting ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Send className="h-4 w-4" />
+                      )}
+                      {submitting ? 'Đang nộp bài...' : 'Hoàn thành & Nộp bài thi'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Right Zone (~30% desktop sticky Question Navigator) */}
-              <aside
-                className={`${
-                  mobileNavOpen ? 'block' : 'hidden'
-                } lg:block lg:col-span-4 xl:col-span-3 lg:sticky lg:top-20`}
-              >
+              <aside className="hidden lg:block lg:col-span-4 xl:col-span-3 lg:sticky lg:top-20">
                 <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
                   <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
                     <h4 className="text-sm font-bold text-slate-900">Phiếu điều hướng câu hỏi</h4>
@@ -1298,13 +1366,7 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
                       <button
                         type="button"
                         disabled={submitting}
-                        onClick={() => {
-                          if (answeredCount < prepared.length) {
-                            setConfirmSubmitOpen(true);
-                          } else {
-                            void executeSubmit(false);
-                          }
-                        }}
+                        onClick={handleRequestManualSubmit}
                         className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F2D7A] px-4 py-2.5 text-xs font-bold text-white hover:bg-blue-900 disabled:opacity-60 transition-colors"
                       >
                         <Send className="h-4 w-4" />
@@ -1318,6 +1380,217 @@ export const OnlineExamTakingModal: React.FC<OnlineExamTakingModalProps> = ({
           )}
         </div>
       </div>
+
+      {/* Always-visible Sticky Mobile / Tablet Bottom Action Bar */}
+      {!reviewAttempt && (
+        <div className="lg:hidden z-20 shrink-0 border-t border-slate-200 bg-white px-3 pt-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] shadow-[0_-4px_12px_rgba(15,23,42,0.06)]">
+          <div className="mx-auto max-w-[1360px] flex items-center justify-between gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0 tabular-nums"
+            >
+              <Grid className="h-4 w-4 text-slate-600" />
+              <span>
+                {answeredCount}/{prepared.length} câu
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleRequestManualSubmit}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F2D7A] px-4 py-2.5 text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60 transition-colors whitespace-nowrap"
+            >
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+              {submitting ? 'Đang nộp bài...' : 'Hoàn thành & Nộp bài'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile / Tablet Question Navigator Modal Overlay */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-[55] lg:hidden flex items-end sm:items-center justify-center bg-slate-900/50 p-0 sm:p-4">
+          <div className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl bg-white p-4 sm:p-5 space-y-4 max-h-[85vh] flex flex-col shadow-xl">
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 shrink-0">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">Phiếu điều hướng câu hỏi</h4>
+                <p className="text-xs text-slate-500 tabular-nums">
+                  {reviewAttempt
+                    ? `Đúng ${reviewAttempt.correctCount}/${reviewAttempt.totalQuestions} câu`
+                    : `Đã làm ${answeredCount}/${prepared.length} câu`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(false)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-3.5 pr-1">
+              {groupedParts.map((group) => (
+                <div key={group.type} className="space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-500">
+                    {group.title.split('·')[0].trim()} ({group.items.length} câu)
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {group.items.map(({ preparedItem }, localIdx) => {
+                      const q = preparedItem.question;
+                      const activeAns = reviewAttempt ? reviewAttempt.answers : answers;
+                      const activeFiles = reviewAttempt
+                        ? reviewAttempt.essayAttachments || {}
+                        : essayAttachments;
+                      const done = isQuestionAnswered(
+                        q,
+                        activeAns[q.id],
+                        (activeFiles[q.id] || []).length
+                      );
+                      const flagged = !reviewAttempt && flaggedIds.includes(q.id);
+                      const cellClass = flagged
+                        ? 'border-amber-500 bg-amber-50 text-amber-900 font-bold'
+                        : done
+                          ? 'border-blue-600 bg-blue-600 text-white font-bold'
+                          : 'border-slate-200 bg-white text-slate-700';
+
+                      return (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => scrollToQuestion(q.id)}
+                          className={`relative h-10 rounded-lg border text-xs tabular-nums ${cellClass}`}
+                        >
+                          {localIdx + 1}
+                          {flagged && (
+                            <Flag className="h-2.5 w-2.5 text-amber-600 absolute top-1 right-1" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {!reviewAttempt && (
+              <div className="pt-3 border-t border-slate-100 shrink-0">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    handleRequestManualSubmit();
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F2D7A] px-4 py-2.5 text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60"
+                >
+                  <Send className="h-4 w-4" />
+                  Hoàn thành &amp; Nộp bài
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Centered Fixed Submit Confirmation Modal (NEVER hidden off-screen regardless of scroll position) */}
+      {!reviewAttempt && confirmSubmitOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/55 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-base sm:text-lg font-bold text-slate-950">
+                  Xác nhận nộp bài thi?
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 tabular-nums">
+                  Em đã làm{' '}
+                  <strong className="text-[#0F2D7A]">
+                    {answeredCount}/{prepared.length}
+                  </strong>{' '}
+                  câu hỏi · Còn lại <strong>{formatClockMMSS(remainingSec)}</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmSubmitOpen(false)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {unansweredItems.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2">
+                <div className="text-xs font-bold text-amber-950">
+                  Còn {unansweredItems.length} câu chưa trả lời (bấm để quay lại làm):
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {unansweredItems.slice(0, 16).map((item) => (
+                    <button
+                      key={item.qId}
+                      type="button"
+                      onClick={() => {
+                        setConfirmSubmitOpen(false);
+                        scrollToQuestion(item.qId);
+                      }}
+                      className="rounded-md border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                  {unansweredItems.length > 16 && (
+                    <span className="text-[11px] text-amber-800 self-center">
+                      +{unansweredItems.length - 16} câu khác
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {missingEssayQuestions.length > 0 && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900 space-y-1.5">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                  Đề có {missingEssayQuestions.length} câu Tự luận (Phần IV) chưa tải ảnh/nhập lời giải
+                </div>
+                <p className="leading-relaxed text-rose-800">
+                  Em nên quay lại chụp ảnh bài làm tự luận tải lên để thầy chấm điểm Phần IV. Nếu em
+                  chỉ muốn nộp bài ngay bây giờ, máy vẫn chấm tự động đầy đủ Phần I, II, III.
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmSubmitOpen(false)}
+                className="w-full sm:w-auto rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Quay lại làm tiếp
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void executeSubmit(false)}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0F2D7A] px-5 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-blue-900 disabled:opacity-60"
+              >
+                {submitting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+                {submitting ? 'Đang nộp bài...' : 'Xác nhận nộp bài ngay'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

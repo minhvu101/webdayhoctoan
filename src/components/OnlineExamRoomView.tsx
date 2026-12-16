@@ -23,6 +23,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { gradeFourPartExam } from '../lib/examGrading.ts';
 import { auth } from '../lib/firebase.ts';
@@ -80,6 +81,33 @@ interface OnlineExamRoomViewProps {
   onOpenAuth: (mode: 'login' | 'register', role?: 'teacher' | 'student') => void;
 }
 
+function mergeRoomAttempts(
+  primary: OnlineExamAttempt[],
+  secondary: OnlineExamAttempt[]
+): OnlineExamAttempt[] {
+  const byId = new Map<string, OnlineExamAttempt>();
+  for (const a of secondary) {
+    byId.set(a.id, a);
+  }
+  for (const a of primary) {
+    byId.set(a.id, a);
+  }
+  // Also deduplicate mirrored entries from same student + same attemptNumber (prefer graded / primary)
+  const deduped = new Map<string, OnlineExamAttempt>();
+  for (const a of byId.values()) {
+    const key = `${a.studentId}::${a.attemptNumber}`;
+    const existing = deduped.get(key);
+    if (!existing) {
+      deduped.set(key, a);
+    } else if (existing.status !== 'graded' && a.status === 'graded') {
+      deduped.set(key, a);
+    } else if (a.submittedAt > existing.submittedAt && existing.status === a.status) {
+      deduped.set(key, a);
+    }
+  }
+  return Array.from(deduped.values()).sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+}
+
 export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   user,
   availableExams,
@@ -89,12 +117,48 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 }) => {
   const { showToast } = useToast();
   const isTeacher = user?.role === 'teacher';
+
+  const [fbAuthState, setFbAuthState] = useState<{
+    ready: boolean;
+    uid: string | null;
+    email: string | null;
+  }>(() => ({
+    ready: Boolean(auth.currentUser),
+    uid: auth.currentUser?.uid ?? null,
+    email: auth.currentUser?.email ?? null,
+  }));
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setFbAuthState({
+        ready: true,
+        uid: fbUser?.uid ?? null,
+        email: fbUser?.email ?? null,
+      });
+    });
+    return () => unsub();
+  }, []);
+
   const isAdmin =
-    auth.currentUser?.email === 'minhvu101@gmail.com' ||
+    fbAuthState.email?.toLowerCase() === 'minhvu101@gmail.com' ||
     user?.email?.toLowerCase() === 'minhvu101@gmail.com';
 
-  const [rooms, setRooms] = useState<EnrichedExamRoom[]>([]);
+  const cacheKey = `online_exam_rooms_cache_${user?.id || fbAuthState.uid || 'guest'}`;
+
+  const [rooms, setRooms] = useState<EnrichedExamRoom[]>(() => {
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as EnrichedExamRoom[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [];
+  });
   const [loading, setLoading] = useState(true);
+  const [loadWarning, setLoadWarning] = useState('');
   const [activeCategory, setActiveCategory] = useState<'all' | OnlineExamCategory>('all');
   const [gradeFilter, setGradeFilter] = useState<'all' | GradeLevel>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -175,64 +239,124 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
   const loadRooms = useCallback(async () => {
     setLoading(true);
+    setLoadWarning('');
+    let apiFailed = false;
+    let fsFailed = false;
+
     try {
-      const apiRes = await apiFetch<{ rooms: EnrichedExamRoom[] }>('/api/exam-rooms').catch(() => ({
-        rooms: [] as EnrichedExamRoom[],
-      }));
+      const apiRes = await apiFetch<{ rooms: EnrichedExamRoom[] }>('/api/exam-rooms').catch(() => {
+        apiFailed = true;
+        return { rooms: [] as EnrichedExamRoom[] };
+      });
       const mergedMap = new Map<string, EnrichedExamRoom>();
       for (const r of apiRes.rooms || []) {
         mergedMap.set(r.id, r);
       }
 
       if (auth.currentUser) {
-        const fsRooms = await listFirestoreExamRooms().catch(() => [] as OnlineExamRoom[]);
+        let fsRooms: OnlineExamRoom[] = [];
+        try {
+          fsRooms = await listFirestoreExamRooms();
+        } catch {
+          // Automatic single retry on transient Firestore network/offline hiccup
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          try {
+            fsRooms = await listFirestoreExamRooms();
+          } catch {
+            fsFailed = true;
+          }
+        }
+
         const uid = auth.currentUser.uid;
-        await Promise.all(
-          fsRooms.map(async (r) => {
-            let myAttempts: OnlineExamAttempt[] = [];
-            let allRoomAttempts: OnlineExamAttempt[] | undefined;
+        if (!fsFailed) {
+          await Promise.all(
+            fsRooms.map(async (r) => {
+              let fsMyAttempts: OnlineExamAttempt[] = [];
+              let fsAllAttempts: OnlineExamAttempt[] | undefined;
 
-            if (isTeacher && (r.createdBy === uid || isAdmin)) {
-              allRoomAttempts = await listFirestoreExamRoomAttemptsForTeacher(
-                r.id,
-                r.createdBy
-              ).catch(() => []);
-              myAttempts = allRoomAttempts.filter((a) => a.studentId === uid);
-            } else {
-              myAttempts = await listFirestoreExamRoomAttemptsForStudent(r.id, uid).catch(() => []);
-            }
+              if (isTeacher && (r.createdBy === uid || isAdmin)) {
+                fsAllAttempts = await listFirestoreExamRoomAttemptsForTeacher(
+                  r.id,
+                  r.createdBy,
+                  isAdmin
+                ).catch(() => []);
+                fsMyAttempts = fsAllAttempts.filter(
+                  (a) => a.studentId === uid || a.studentId === user?.id
+                );
+              } else {
+                fsMyAttempts = await listFirestoreExamRoomAttemptsForStudent(r.id, uid).catch(
+                  () => []
+                );
+              }
 
-            const existingApi = mergedMap.get(r.id);
-            const attemptCount = allRoomAttempts
-              ? allRoomAttempts.length
-              : existingApi?.attemptCount ?? myAttempts.length;
-            const uniqueStudentCount = allRoomAttempts
-              ? new Set(allRoomAttempts.map((a) => a.studentId)).size
-              : existingApi?.uniqueStudentCount ?? (myAttempts.length > 0 ? 1 : 0);
+              const existingApi = mergedMap.get(r.id);
+              const mergedAllAttempts =
+                fsAllAttempts || existingApi?.attempts
+                  ? mergeRoomAttempts(fsAllAttempts || [], existingApi?.attempts || [])
+                  : undefined;
+              const mergedMyAttempts = mergeRoomAttempts(
+                fsMyAttempts,
+                existingApi?.myAttempts || []
+              ).sort((a, b) => a.attemptNumber - b.attemptNumber);
 
-            mergedMap.set(r.id, {
-              ...r,
-              attemptCount,
-              uniqueStudentCount,
-              myAttempts,
-              attempts: allRoomAttempts ?? existingApi?.attempts,
-            });
-          })
-        );
+              const attemptCount = mergedAllAttempts
+                ? mergedAllAttempts.length
+                : Math.max(existingApi?.attemptCount ?? 0, mergedMyAttempts.length);
+              const uniqueStudentCount = mergedAllAttempts
+                ? new Set(mergedAllAttempts.map((a) => a.studentId)).size
+                : Math.max(existingApi?.uniqueStudentCount ?? 0, mergedMyAttempts.length > 0 ? 1 : 0);
+
+              mergedMap.set(r.id, {
+                ...r,
+                attemptCount,
+                uniqueStudentCount,
+                myAttempts: mergedMyAttempts,
+                attempts: mergedAllAttempts,
+              });
+            })
+          );
+        }
       }
 
       const sorted = Array.from(mergedMap.values()).sort((a, b) =>
         b.createdAt.localeCompare(a.createdAt)
       );
-      setRooms(sorted);
+
+      if (fsFailed) {
+        setLoadWarning(
+          'Kết nối tới kho dữ liệu đám mây đang bị gián đoạn tạm thời nên chưa tải đủ phòng thi. Thầy/em bấm "Thử tải lại" nhé.'
+        );
+        // Never silently wipe previously loaded rooms with an empty list on transient error
+        if (sorted.length > 0) {
+          setRooms((prev) => {
+            const keepMap = new Map<string, EnrichedExamRoom>();
+            for (const p of prev) keepMap.set(p.id, p);
+            for (const s of sorted) keepMap.set(s.id, s);
+            return Array.from(keepMap.values()).sort((a, b) =>
+              b.createdAt.localeCompare(a.createdAt)
+            );
+          });
+        }
+      } else if (apiFailed && !auth.currentUser) {
+        setLoadWarning(
+          'Không thể kết nối tới máy chủ phòng thi lúc này. Vui lòng kiểm tra mạng và bấm "Thử tải lại".'
+        );
+      } else {
+        setRooms(sorted);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(sorted.slice(0, 60)));
+        } catch {
+          // Ignore storage quota issues
+        }
+      }
     } finally {
       setLoading(false);
     }
-  }, [isTeacher, isAdmin]);
+  }, [isTeacher, isAdmin, user?.id, cacheKey]);
 
   useEffect(() => {
     void loadRooms();
-  }, [loadRooms, user?.id]);
+  }, [loadRooms, user?.id, fbAuthState.ready, fbAuthState.uid]);
 
   // Preset helper when teacher switches hall category inside Create Modal
   const applyCategoryDefaults = (cat: OnlineExamCategory) => {
@@ -344,6 +468,11 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       let created: OnlineExamRoom;
       if (auth.currentUser) {
         created = await saveFirestoreExamRoom(roomInput);
+        // Mirror to Express + Supabase backup (non-blocking) so password-logged-in students can also see and submit
+        void apiFetch('/api/exam-rooms', {
+          method: 'POST',
+          body: JSON.stringify(created),
+        }).catch(() => undefined);
       } else {
         const res = await apiFetch<{ room: OnlineExamRoom }>('/api/exam-rooms', {
           method: 'POST',
@@ -352,16 +481,24 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         created = res.room;
       }
 
-      setRooms((prev) => [
-        {
-          ...created,
-          attemptCount: 0,
-          uniqueStudentCount: 0,
-          myAttempts: [],
-          attempts: [],
-        },
-        ...prev,
-      ]);
+      setRooms((prev) => {
+        const next: EnrichedExamRoom[] = [
+          {
+            ...created,
+            attemptCount: 0,
+            uniqueStudentCount: 0,
+            myAttempts: [],
+            attempts: [],
+          },
+          ...prev.filter((r) => r.id !== created.id),
+        ];
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(next.slice(0, 60)));
+        } catch {
+          // Ignore
+        }
+        return next;
+      });
       setShowCreateModal(false);
       showToast({
         variant: 'success',
@@ -388,10 +525,20 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       ...(nextStatus === 'open' ? { startedAt: new Date().toISOString() } : {}),
     };
     try {
-      if (auth.currentUser && room.createdBy === auth.currentUser.uid) {
-        await updateFirestoreExamRoom(room.id, patch);
-      } else if (auth.currentUser && isAdmin) {
-        await updateFirestoreExamRoom(room.id, patch);
+      let updatedPrimary = false;
+      if (auth.currentUser && (room.createdBy === auth.currentUser.uid || isAdmin)) {
+        try {
+          await updateFirestoreExamRoom(room.id, patch);
+          updatedPrimary = true;
+        } catch {
+          // Room might only exist in Express fallback
+        }
+      }
+      if (updatedPrimary) {
+        void apiFetch(`/api/exam-rooms/${room.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }).catch(() => undefined);
       } else {
         await apiFetch(`/api/exam-rooms/${room.id}`, {
           method: 'PATCH',
@@ -423,12 +570,29 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
   const handleDeleteRoom = async (room: EnrichedExamRoom) => {
     try {
+      let deletedFs = false;
       if (auth.currentUser) {
-        await deleteFirestoreExamRoom(room.id, room.createdBy);
+        try {
+          await deleteFirestoreExamRoom(room.id, room.createdBy);
+          deletedFs = true;
+        } catch {
+          // Room may only exist in Express
+        }
+      }
+      if (deletedFs) {
+        void apiFetch(`/api/exam-rooms/${room.id}`, { method: 'DELETE' }).catch(() => undefined);
       } else {
         await apiFetch(`/api/exam-rooms/${room.id}`, { method: 'DELETE' });
       }
-      setRooms((prev) => prev.filter((r) => r.id !== room.id));
+      setRooms((prev) => {
+        const next = prev.filter((r) => r.id !== room.id);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(next.slice(0, 60)));
+        } catch {
+          // Ignore
+        }
+        return next;
+      });
       setConfirmDeleteRoomId(null);
       showToast({
         variant: 'success',
@@ -557,41 +721,110 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     const gradeRes = gradeFourPartExam(qs, payload.answers);
     const attemptNumber = room.myAttempts.length + 1;
 
+    const roomSnapshot: Partial<OnlineExamRoom> = {
+      id: room.id,
+      title: room.title,
+      category: room.category,
+      mode: room.mode,
+      grade: room.grade,
+      targetClass: room.targetClass,
+      termLabel: room.termLabel,
+      examId: room.examId,
+      examTitle: room.examTitle,
+      questionIds: room.questionIds,
+      durationMinutes: room.durationMinutes,
+      accessCode: room.accessCode,
+      shuffleQuestions: room.shuffleQuestions,
+      shuffleOptions: room.shuffleOptions,
+      allowRetake: room.allowRetake,
+      showSolutionsAfterSubmit: room.showSolutionsAfterSubmit,
+      detectTabSwitch: room.detectTabSwitch,
+      status: room.status,
+      instructions: room.instructions,
+      createdBy: room.createdBy,
+      createdByName: room.createdByName,
+      createdAt: room.createdAt,
+    };
+
+    const gradedSnapshot = {
+      part1Score: gradeRes.part1Score,
+      part1Max: gradeRes.part1Max,
+      part2Score: gradeRes.part2Score,
+      part2Max: gradeRes.part2Max,
+      part3Score: gradeRes.part3Score,
+      part3Max: gradeRes.part3Max,
+      part4Score: gradeRes.part4Score,
+      part4Max: gradeRes.part4Max,
+      totalScore: gradeRes.totalScore,
+      maxTotalScore: gradeRes.maxTotalScore,
+      correctCount: gradeRes.correctCount,
+      totalQuestions: gradeRes.totalQuestions,
+      status: gradeRes.status,
+    };
+
     let saved: OnlineExamAttempt;
     if (auth.currentUser) {
-      saved = await saveFirestoreExamRoomAttempt(
-        {
-          roomId: room.id,
-          roomOwnerId: room.createdBy,
-          roomTitle: room.title,
-          examId: room.examId,
-          studentId: auth.currentUser.uid,
-          studentName: user.name,
-          studentClass: user.className || room.targetClass || '',
-          attemptNumber,
-          answers: payload.answers,
-          essayAttachments: payload.essayAttachments,
-          part1Score: gradeRes.part1Score,
-          part1Max: gradeRes.part1Max,
-          part2Score: gradeRes.part2Score,
-          part2Max: gradeRes.part2Max,
-          part3Score: gradeRes.part3Score,
-          part3Max: gradeRes.part3Max,
-          part4Score: gradeRes.part4Score,
-          part4Max: gradeRes.part4Max,
-          essayScores: {},
-          essayFeedback: '',
-          totalScore: gradeRes.totalScore,
-          maxTotalScore: gradeRes.maxTotalScore,
-          correctCount: gradeRes.correctCount,
-          totalQuestions: gradeRes.totalQuestions,
-          durationUsedSec: payload.durationUsedSec,
-          tabSwitchCount: payload.tabSwitchCount,
-          autoSubmitted: payload.autoSubmitted,
-          status: gradeRes.status,
-        },
-        !room.allowRetake
-      );
+      try {
+        saved = await saveFirestoreExamRoomAttempt(
+          {
+            roomId: room.id,
+            roomOwnerId: room.createdBy,
+            roomTitle: room.title,
+            examId: room.examId,
+            studentId: auth.currentUser.uid,
+            studentName: user.name,
+            studentClass: user.className || room.targetClass || '',
+            attemptNumber,
+            answers: payload.answers,
+            essayAttachments: payload.essayAttachments,
+            part1Score: gradeRes.part1Score,
+            part1Max: gradeRes.part1Max,
+            part2Score: gradeRes.part2Score,
+            part2Max: gradeRes.part2Max,
+            part3Score: gradeRes.part3Score,
+            part3Max: gradeRes.part3Max,
+            part4Score: gradeRes.part4Score,
+            part4Max: gradeRes.part4Max,
+            essayScores: {},
+            essayFeedback: '',
+            totalScore: gradeRes.totalScore,
+            maxTotalScore: gradeRes.maxTotalScore,
+            correctCount: gradeRes.correctCount,
+            totalQuestions: gradeRes.totalQuestions,
+            durationUsedSec: payload.durationUsedSec,
+            tabSwitchCount: payload.tabSwitchCount,
+            autoSubmitted: payload.autoSubmitted,
+            status: gradeRes.status,
+          },
+          !room.allowRetake
+        );
+        // Mirror non-blockingly to Express + Supabase backup
+        void apiFetch(`/api/exam-rooms/${room.id}/attempts`, {
+          method: 'POST',
+          body: JSON.stringify({
+            ...payload,
+            attemptId: saved.id,
+            studentClass: user.className || room.targetClass || '',
+            roomSnapshot,
+            gradedSnapshot,
+          }),
+        }).catch(() => undefined);
+      } catch {
+        // Resilient fallback to Express API + Supabase if Firestore is transiently unreachable or room only exists on Express
+        const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
+          `/api/exam-rooms/${room.id}/attempts`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...payload,
+              studentClass: user.className || room.targetClass || '',
+              roomSnapshot,
+              gradedSnapshot,
+            }),
+          }
+        );
+        saved = res.attempt;
+      }
     } else {
       const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
         `/api/exam-rooms/${room.id}/attempts`,
@@ -600,6 +833,8 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           body: JSON.stringify({
             ...payload,
             studentClass: user.className || room.targetClass || '',
+            roomSnapshot,
+            gradedSnapshot,
           }),
         }
       );
@@ -634,23 +869,29 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     return saved;
   };
 
+  const fetchMergedRoomAttempts = useCallback(
+    async (room: EnrichedExamRoom): Promise<OnlineExamAttempt[]> => {
+      const [fsList, apiRes] = await Promise.all([
+        auth.currentUser
+          ? listFirestoreExamRoomAttemptsForTeacher(room.id, room.createdBy, isAdmin).catch(
+              () => [] as OnlineExamAttempt[]
+            )
+          : Promise.resolve([] as OnlineExamAttempt[]),
+        apiFetch<{ attempts: OnlineExamAttempt[] }>(`/api/exam-rooms/${room.id}/attempts`).catch(
+          () => ({ attempts: [] as OnlineExamAttempt[] })
+        ),
+      ]);
+      return mergeRoomAttempts(fsList, apiRes.attempts || []);
+    },
+    [isAdmin]
+  );
+
   const openTeacherMonitor = async (room: EnrichedExamRoom) => {
     setMonitoringRoom(room);
     setMonitorTab('scores');
     setMonitorLoading(true);
     try {
-      let list: OnlineExamAttempt[] = [];
-      if (auth.currentUser) {
-        list = await listFirestoreExamRoomAttemptsForTeacher(room.id, room.createdBy).catch(
-          () => []
-        );
-      }
-      if (list.length === 0) {
-        const res = await apiFetch<{ attempts: OnlineExamAttempt[] }>(
-          `/api/exam-rooms/${room.id}/attempts`
-        ).catch(() => ({ attempts: [] }));
-        list = res.attempts || [];
-      }
+      const list = await fetchMergedRoomAttempts(room);
       setMonitorAttempts(list);
       setRooms((prev) =>
         prev.map((r) =>
@@ -675,20 +916,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   ) => {
     setExportingExcelId(room.id);
     try {
-      let attemptsToExport = explicitAttempts ?? room.attempts;
-      if (!attemptsToExport) {
-        if (auth.currentUser) {
-          attemptsToExport = await listFirestoreExamRoomAttemptsForTeacher(
-            room.id,
-            room.createdBy
-          ).catch(() => []);
-        } else {
-          const res = await apiFetch<{ attempts: OnlineExamAttempt[] }>(
-            `/api/exam-rooms/${room.id}/attempts`
-          ).catch(() => ({ attempts: [] }));
-          attemptsToExport = res.attempts || [];
-        }
-      }
+      const attemptsToExport = explicitAttempts ?? (await fetchMergedRoomAttempts(room));
 
       const qs = resolveRoomQuestions(room);
       const safeName = (room.targetClass || `Khoi${room.grade}`).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -740,15 +968,34 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         ).toFixed(2)
       );
 
+      let gradedFs = false;
       if (auth.currentUser) {
-        await gradeFirestoreExamRoomAttempt(
-          monitoringRoom.id,
-          gradingAttempt.id,
-          essayScoresInput,
-          part4Score,
-          essayFeedbackInput,
-          totalScore
-        );
+        try {
+          await gradeFirestoreExamRoomAttempt(
+            monitoringRoom.id,
+            gradingAttempt.id,
+            essayScoresInput,
+            part4Score,
+            essayFeedbackInput,
+            totalScore
+          );
+          gradedFs = true;
+        } catch {
+          // Attempt may live on Express API only
+        }
+      }
+      if (gradedFs) {
+        void apiFetch(
+          `/api/exam-rooms/${monitoringRoom.id}/attempts/${gradingAttempt.id}/grade`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              essayScores: essayScoresInput,
+              part4Score,
+              essayFeedback: essayFeedbackInput,
+            }),
+          }
+        ).catch(() => undefined);
       } else {
         await apiFetch(
           `/api/exam-rooms/${monitoringRoom.id}/attempts/${gradingAttempt.id}/grade`,
@@ -945,8 +1192,26 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         </div>
       </div>
 
+      {/* Transient Cloud Connection Warning Banner */}
+      {loadWarning && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+            <span>{loadWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadRooms()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Thử tải lại
+          </button>
+        </div>
+      )}
+
       {/* Room List */}
-      {loading ? (
+      {loading && rooms.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 flex items-center justify-center gap-2">
           <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
           Đang tải danh sách phòng thi trực tuyến...

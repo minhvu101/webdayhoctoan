@@ -8,6 +8,8 @@ import type {
   ExamAttempt,
   HomeroomClass,
   HomeroomStudent,
+  OnlineExamAttempt,
+  OnlineExamRoom,
   Question,
   SubjectGradebookClass,
   SubjectGradebookStudent,
@@ -988,6 +990,20 @@ export async function pushDbToSupabase(
       updated_at: new Date().toISOString(),
     });
   }
+  if (Array.isArray(db.onlineExamRooms)) {
+    settingRows.push({
+      key: 'online_exam_rooms',
+      data: db.onlineExamRooms,
+      updated_at: new Date().toISOString(),
+    });
+  }
+  if (Array.isArray(db.onlineExamAttempts)) {
+    settingRows.push({
+      key: 'online_exam_attempts',
+      data: db.onlineExamAttempts,
+      updated_at: new Date().toISOString(),
+    });
+  }
 
   try {
     const syncedCounts: Record<SupabaseTableName, number> = {
@@ -1077,6 +1093,12 @@ export async function pullDbFromSupabase(
     const seededTeachersRow = (settingsRes.data ?? []).find(
       (r) => (r as { key?: string }).key === 'gradebook_seeded_teachers'
     ) as { data?: string[] } | undefined;
+    const onlineExamRoomsRow = (settingsRes.data ?? []).find(
+      (r) => (r as { key?: string }).key === 'online_exam_rooms'
+    ) as { data?: OnlineExamRoom[] } | undefined;
+    const onlineExamAttemptsRow = (settingsRes.data ?? []).find(
+      (r) => (r as { key?: string }).key === 'online_exam_attempts'
+    ) as { data?: OnlineExamAttempt[] } | undefined;
 
     const totalRows =
       usersRaw.length +
@@ -1090,7 +1112,9 @@ export async function pullDbFromSupabase(
       homeroomStudents.length +
       gradebookClasses.length +
       gradebookStudents.length +
-      (aiPersonaRow?.data ? 1 : 0);
+      (aiPersonaRow?.data ? 1 : 0) +
+      (Array.isArray(onlineExamRoomsRow?.data) ? onlineExamRoomsRow.data.length : 0) +
+      (Array.isArray(onlineExamAttemptsRow?.data) ? onlineExamAttemptsRow.data.length : 0);
 
     const existingPasswordMap = new Map(fallbackDb.users.map((u) => [u.id, u.passwordHash]));
     const users: StoredUser[] = usersRaw.map((u) => {
@@ -1123,6 +1147,12 @@ export async function pullDbFromSupabase(
       gradebookSeededTeachers: Array.isArray(seededTeachersRow?.data)
         ? seededTeachersRow.data
         : fallbackDb.gradebookSeededTeachers ?? [],
+      onlineExamRooms: Array.isArray(onlineExamRoomsRow?.data)
+        ? onlineExamRoomsRow.data
+        : fallbackDb.onlineExamRooms ?? [],
+      onlineExamAttempts: Array.isArray(onlineExamAttemptsRow?.data)
+        ? onlineExamAttemptsRow.data
+        : fallbackDb.onlineExamAttempts ?? [],
       aiPersona: aiPersonaRow?.data ?? fallbackDb.aiPersona,
     };
 

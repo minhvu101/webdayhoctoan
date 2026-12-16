@@ -1569,11 +1569,14 @@ export async function deleteFirestoreExamRoom(roomId: string, ownerId: string): 
 
 export async function listFirestoreExamRoomAttemptsForTeacher(
   roomId: string,
-  ownerId: string
+  ownerId: string,
+  isAdminUser = false
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
   try {
-    const q = query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(300));
+    const q = isAdminUser
+      ? query(collection(db, path), limit(300))
+      : query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(300));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
@@ -1599,6 +1602,24 @@ export async function listFirestoreExamRoomAttemptsForStudent(
   }
 }
 
+function sanitizeAttemptAnswers(
+  raw: OnlineExamAttempt['answers'] | undefined
+): OnlineExamAttempt['answers'] {
+  const out: OnlineExamAttempt['answers'] = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue;
+    if (typeof v === 'number') {
+      if (Number.isFinite(v)) out[k] = v;
+    } else if (typeof v === 'string') {
+      out[k] = v;
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) => (typeof item === 'boolean' ? item : null));
+    }
+  }
+  return out;
+}
+
 export async function saveFirestoreExamRoomAttempt(
   attempt: Omit<OnlineExamAttempt, 'id' | 'submittedAt'>,
   singleAttemptMode: boolean
@@ -1607,6 +1628,13 @@ export async function saveFirestoreExamRoomAttempt(
     ? attempt.studentId
     : `${attempt.studentId}_lan_${attempt.attemptNumber}_${Date.now().toString(36).slice(-4)}`;
   const path = `examRooms/${attempt.roomId}/attempts/${attemptId}`;
+  const docRef = doc(db, 'examRooms', attempt.roomId, 'attempts', attemptId);
+
+  const safeAnswers = sanitizeAttemptAnswers(attempt.answers);
+  const safeNum = (val: unknown, fallback = 0) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
 
   const payload: Record<string, unknown> = {
     id: attemptId,
@@ -1617,41 +1645,71 @@ export async function saveFirestoreExamRoomAttempt(
     studentId: attempt.studentId,
     studentName: attempt.studentName.trim().slice(0, 120) || 'Học sinh',
     studentClass: (attempt.studentClass || '').trim().slice(0, 32),
-    attemptNumber: Math.max(1, Math.min(200, Math.round(attempt.attemptNumber || 1))),
-    answers: attempt.answers || {},
-    part1Score: Math.max(0, Math.min(100, Number(attempt.part1Score || 0))),
-    part1Max: Math.max(0, Math.min(100, Number(attempt.part1Max || 0))),
-    part2Score: Math.max(0, Math.min(100, Number(attempt.part2Score || 0))),
-    part2Max: Math.max(0, Math.min(100, Number(attempt.part2Max || 0))),
-    part3Score: Math.max(0, Math.min(100, Number(attempt.part3Score || 0))),
-    part3Max: Math.max(0, Math.min(100, Number(attempt.part3Max || 0))),
-    part4Score: Math.max(0, Math.min(100, Number(attempt.part4Score || 0))),
-    part4Max: Math.max(0, Math.min(100, Number(attempt.part4Max || 0))),
+    attemptNumber: Math.max(1, Math.min(200, Math.round(safeNum(attempt.attemptNumber, 1)))),
+    answers: safeAnswers,
+    part1Score: Math.max(0, Math.min(100, safeNum(attempt.part1Score, 0))),
+    part1Max: Math.max(0, Math.min(100, safeNum(attempt.part1Max, 0))),
+    part2Score: Math.max(0, Math.min(100, safeNum(attempt.part2Score, 0))),
+    part2Max: Math.max(0, Math.min(100, safeNum(attempt.part2Max, 0))),
+    part3Score: Math.max(0, Math.min(100, safeNum(attempt.part3Score, 0))),
+    part3Max: Math.max(0, Math.min(100, safeNum(attempt.part3Max, 0))),
+    part4Score: Math.max(0, Math.min(100, safeNum(attempt.part4Score, 0))),
+    part4Max: Math.max(0, Math.min(100, safeNum(attempt.part4Max, 0))),
     essayScores: attempt.essayScores || {},
     essayFeedback: (attempt.essayFeedback || '').slice(0, 2000),
-    totalScore: Math.max(0, Math.min(100, Number(attempt.totalScore || 0))),
-    maxTotalScore: Math.max(1, Math.min(100, Number(attempt.maxTotalScore || 10))),
-    correctCount: Math.max(0, Math.round(attempt.correctCount || 0)),
-    totalQuestions: Math.max(1, Math.round(attempt.totalQuestions || 1)),
-    durationUsedSec: Math.max(0, Math.min(86400, Math.round(attempt.durationUsedSec || 0))),
-    tabSwitchCount: Math.max(0, Math.min(500, Math.round(attempt.tabSwitchCount || 0))),
+    totalScore: Math.max(0, Math.min(100, safeNum(attempt.totalScore, 0))),
+    maxTotalScore: Math.max(1, Math.min(100, safeNum(attempt.maxTotalScore, 10))),
+    correctCount: Math.max(0, Math.round(safeNum(attempt.correctCount, 0))),
+    totalQuestions: Math.max(1, Math.round(safeNum(attempt.totalQuestions, 1))),
+    durationUsedSec: Math.max(0, Math.min(86400, Math.round(safeNum(attempt.durationUsedSec, 0)))),
+    tabSwitchCount: Math.max(0, Math.min(500, Math.round(safeNum(attempt.tabSwitchCount, 0)))),
     autoSubmitted: Boolean(attempt.autoSubmitted),
-    status: attempt.status,
+    status: attempt.status === 'pending_grading' ? 'pending_grading' : 'graded',
     submittedAt: serverTimestamp(),
   };
 
   if (attempt.essayAttachments && Object.keys(attempt.essayAttachments).length > 0) {
-    payload.essayAttachments = attempt.essayAttachments;
+    const cleanAttach: Record<string, unknown> = {};
+    for (const [qId, list] of Object.entries(attempt.essayAttachments)) {
+      if (Array.isArray(list) && list.length > 0) {
+        cleanAttach[qId] = list.map((f) => ({
+          id: String(f.id || ''),
+          name: String(f.name || 'file'),
+          mimeType: String(f.mimeType || 'application/octet-stream'),
+          size: Math.max(0, Number(f.size || 0)),
+          dataUrl: String(f.dataUrl || ''),
+        }));
+      }
+    }
+    if (Object.keys(cleanAttach).length > 0) {
+      payload.essayAttachments = cleanAttach;
+    }
   }
 
   try {
-    await setDoc(doc(db, 'examRooms', attempt.roomId, 'attempts', attemptId), payload);
+    await setDoc(docRef, payload);
     return {
       ...attempt,
       id: attemptId,
+      answers: safeAnswers,
       submittedAt: new Date().toISOString(),
     };
   } catch (error) {
+    // If singleAttemptMode already succeeded on an earlier try (e.g. client timed out and retried), return the saved attempt instead of failing
+    if (singleAttemptMode) {
+      try {
+        const existingSnap = await getDoc(docRef);
+        if (existingSnap.exists()) {
+          return mapFirestoreExamRoomAttempt(
+            existingSnap.id,
+            attempt.roomId,
+            existingSnap.data() as Record<string, unknown>
+          );
+        }
+      } catch {
+        // Fall through to standard error handler
+      }
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }

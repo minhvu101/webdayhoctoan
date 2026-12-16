@@ -533,7 +533,7 @@ service cloud.firestore {
 
       match /attempts/{studentId} {
         allow get: if isSignedIn() && isValidId(classExamId) && isValidId(studentId) && (studentId == request.auth.uid || get(/databases/$(database)/documents/classExams/$(classExamId)).data.createdBy == request.auth.uid || isAdmin());
-        allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.classExamOwnerId == request.auth.uid);
+        allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.classExamOwnerId == request.auth.uid || isAdmin());
         allow create: if isVerified() && isValidId(classExamId) && isValidId(studentId) && studentId == request.auth.uid && isValidClassExamAttempt(incoming(), classExamId, studentId) && incoming().submittedAt == request.time && exists(/databases/$(database)/documents/classExams/$(classExamId)) && incoming().classExamOwnerId == get(/databases/$(database)/documents/classExams/$(classExamId)).data.createdBy;
         allow update: if isVerified() && isValidId(classExamId) && isValidId(studentId) && isValidClassExamAttempt(incoming(), classExamId, studentId) && (
           isAdmin() ||
@@ -557,7 +557,7 @@ service cloud.firestore {
 
       match /attempts/{attemptId} {
         allow get: if isSignedIn() && isValidId(roomId) && isValidId(attemptId) && (existing().studentId == request.auth.uid || get(/databases/$(database)/documents/examRooms/$(roomId)).data.createdBy == request.auth.uid || isAdmin());
-        allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.roomOwnerId == request.auth.uid);
+        allow list: if isSignedIn() && (resource.data.studentId == request.auth.uid || resource.data.roomOwnerId == request.auth.uid || isAdmin());
         allow create: if isVerified() && isValidId(roomId) && isValidId(attemptId) && incoming().studentId == request.auth.uid && isValidExamRoomAttempt(incoming(), roomId, attemptId) && incoming().submittedAt == request.time && exists(/databases/$(database)/documents/examRooms/$(roomId)) && incoming().roomOwnerId == get(/databases/$(database)/documents/examRooms/$(roomId)).data.createdBy;
         allow update: if isVerified() && isValidId(roomId) && isValidId(attemptId) && isValidExamRoomAttempt(incoming(), roomId, attemptId) && (
           isAdmin() ||
