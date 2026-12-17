@@ -30,8 +30,10 @@ import {
   auth,
   isFirestoreQuotaCircuitOpen,
   isFirestoreQuotaError,
+  resetFirestoreQuotaCircuit,
 } from '../lib/firebase.ts';
 import {
+  clearFirestoreExamRoomCache,
   deleteFirestoreExamRoom,
   gradeFirestoreExamRoomAttempt,
   listFirestoreExamRoomAttemptsForStudent,
@@ -241,12 +243,16 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     [questionMap, availableExams]
   );
 
-  const loadRooms = useCallback(async () => {
+  const loadRooms = useCallback(async (forceRetry = false) => {
     setLoading(true);
     setLoadWarning('');
+    if (forceRetry) {
+      resetFirestoreQuotaCircuit();
+      clearFirestoreExamRoomCache();
+    }
     let apiFailed = false;
     let fsFailed = false;
-    let fsQuotaHit = isFirestoreQuotaCircuitOpen();
+    let fsQuotaHit = !forceRetry && isFirestoreQuotaCircuitOpen();
 
     try {
       const apiRes = await apiFetch<{ rooms: EnrichedExamRoom[] }>('/api/exam-rooms').catch(() => {
@@ -359,7 +365,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
       if (fsQuotaHit) {
         setLoadWarning(
-          'Hạn mức lượt đọc miễn phí trong ngày của kho đám mây Firebase đã tạm đầy — hệ thống đang tự động hiển thị dữ liệu từ máy chủ dự phòng (bài làm vẫn được lưu an toàn).'
+          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều theo giờ Việt Nam, tức 0h giờ Mỹ). Ứng dụng đang chạy qua máy chủ dự phòng Supabase — thầy vẫn có thể bấm "+ Tạo phòng thi mới" và cho học sinh làm bài bình thường.'
         );
         if (sorted.length > 0) {
           setRooms((prev) => {
@@ -974,16 +980,96 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       const attemptsToExport = explicitAttempts ?? (await fetchMergedRoomAttempts(room));
 
       const qs = resolveRoomQuestions(room);
-      const safeName = (room.targetClass || `Khoi${room.grade}`).replace(/[^a-zA-Z0-9_-]/g, '');
+
+      // Build a lightweight payload (strip nested room.attempts, base64 essayAttachments, and question images/visualSpecs)
+      // so Vercel serverless never rejects the request with HTTP 413 FUNCTION_PAYLOAD_TOO_LARGE.
+      const compactRoom: OnlineExamRoom = {
+        id: room.id,
+        title: room.title,
+        category: room.category,
+        mode: room.mode,
+        grade: room.grade,
+        targetClass: room.targetClass,
+        termLabel: room.termLabel,
+        examId: room.examId,
+        examTitle: room.examTitle,
+        questionIds: room.questionIds,
+        durationMinutes: room.durationMinutes,
+        accessCode: room.accessCode,
+        shuffleQuestions: room.shuffleQuestions,
+        shuffleOptions: room.shuffleOptions,
+        allowRetake: room.allowRetake,
+        showSolutionsAfterSubmit: room.showSolutionsAfterSubmit,
+        detectTabSwitch: room.detectTabSwitch,
+        status: room.status,
+        scheduledStartAt: room.scheduledStartAt,
+        scheduledEndAt: room.scheduledEndAt,
+        startedAt: room.startedAt,
+        instructions: (room.instructions || '').slice(0, 500),
+        createdBy: room.createdBy,
+        createdByName: room.createdByName,
+        createdAt: room.createdAt,
+      };
+
+      const compactAttempts: OnlineExamAttempt[] = attemptsToExport.map((att) => ({
+        id: att.id,
+        roomId: att.roomId,
+        roomOwnerId: att.roomOwnerId,
+        roomTitle: att.roomTitle,
+        examId: att.examId,
+        studentId: att.studentId,
+        studentName: att.studentName,
+        studentClass: att.studentClass,
+        attemptNumber: att.attemptNumber,
+        answers: att.answers || {},
+        part1Score: att.part1Score,
+        part1Max: att.part1Max,
+        part2Score: att.part2Score,
+        part2Max: att.part2Max,
+        part3Score: att.part3Score,
+        part3Max: att.part3Max,
+        part4Score: att.part4Score,
+        part4Max: att.part4Max,
+        essayScores: att.essayScores || {},
+        essayFeedback: (att.essayFeedback || '').slice(0, 500),
+        totalScore: att.totalScore,
+        maxTotalScore: att.maxTotalScore,
+        correctCount: att.correctCount,
+        totalQuestions: att.totalQuestions,
+        durationUsedSec: att.durationUsedSec,
+        tabSwitchCount: att.tabSwitchCount,
+        autoSubmitted: att.autoSubmitted,
+        status: att.status,
+        submittedAt: att.submittedAt,
+        gradedAt: att.gradedAt,
+      }));
+
+      const compactQuestions = qs.map((q) => ({
+        id: q.id,
+        grade: q.grade,
+        chapter: q.chapter,
+        topic: q.topic,
+        difficulty: q.difficulty,
+        questionType: q.questionType,
+        content: (q.content || '').slice(0, 400),
+        options: q.options,
+        correctIndex: q.correctIndex,
+        trueFalseItems: q.trueFalseItems,
+        shortAnswer: q.shortAnswer,
+        points: q.points,
+      }));
+
+      const safeName =
+        (room.targetClass || `Khoi${room.grade}`).replace(/[^a-zA-Z0-9_-]/g, '') || 'PhongThi';
       await downloadBinaryFile(
         `/api/exam-rooms/${room.id}/export-excel`,
         `BangDiem-PhongThi-${safeName}-${room.durationMinutes}p.xlsx`,
         {
           method: 'POST',
           body: JSON.stringify({
-            room,
-            attempts: attemptsToExport,
-            questions: qs,
+            room: compactRoom,
+            attempts: compactAttempts,
+            questions: compactQuestions,
           }),
         }
       );
@@ -1147,7 +1233,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadRooms()}
+              onClick={() => void loadRooms(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1256,7 +1342,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void loadRooms()}
+            onClick={() => void loadRooms(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />

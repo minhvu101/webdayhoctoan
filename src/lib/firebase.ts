@@ -34,6 +34,10 @@ export function markFirestoreQuotaExceeded(cooldownMs = 120_000): void {
   firestoreQuotaBlockedUntil = Date.now() + cooldownMs;
 }
 
+export function resetFirestoreQuotaCircuit(): void {
+  firestoreQuotaBlockedUntil = 0;
+}
+
 export function isFirestoreQuotaCircuitOpen(): boolean {
   return Date.now() < firestoreQuotaBlockedUntil;
 }
@@ -131,6 +135,10 @@ async function testConnection(retryAttempt = 0): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaExceeded();
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       if (retryAttempt < 1) {
         await enableNetwork(db).catch(() => {});

@@ -371,7 +371,8 @@ export async function uploadFileInChunksToGemini(
 export async function downloadBinaryFile(
   url: string,
   filename: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  allowAuthRetry = true
 ): Promise<void> {
   const token = getAuthToken();
   const headers = new Headers(options.headers);
@@ -397,9 +398,37 @@ export async function downloadBinaryFile(
     throw err;
   }
 
+  if (res.status === 401 && allowAuthRetry) {
+    const refreshed = await refreshSessionToken();
+    if (refreshed) {
+      return downloadBinaryFile(url, filename, options, false);
+    }
+  }
+
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as { error?: string }).error || 'Không thể tải tệp xuống.');
+    const rawText = await res.text().catch(() => '');
+    let parsedError = '';
+    if (rawText.trim()) {
+      try {
+        const errObj = JSON.parse(rawText) as { error?: string; message?: string };
+        parsedError = errObj.error || errObj.message || '';
+      } catch {
+        // Non-JSON response (e.g., Vercel 413 / 502 / 504 gateway page)
+      }
+    }
+    if (parsedError) {
+      throw new Error(parsedError);
+    }
+    if (res.status === 413) {
+      throw new Error('Dữ liệu xuất tệp quá lớn so với giới hạn máy chủ (HTTP 413). Vui lòng thử lại.');
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Phiên đăng nhập giáo viên đã hết hạn. Thầy/cô vui lòng tải lại trang hoặc đăng nhập lại rồi thử xuất tệp.');
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(`Máy chủ tạm bận khi tạo tệp (HTTP ${res.status}). Thầy/cô vui lòng bấm thử lại sau 3 giây.`);
+    }
+    throw new Error(`Không thể tải tệp xuống (HTTP ${res.status}).`);
   }
 
   const blob = await res.blob();

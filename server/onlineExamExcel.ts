@@ -28,13 +28,23 @@ export async function exportOnlineExamRoomExcel(params: {
   attempts: OnlineExamAttempt[];
   questions: Question[];
 }): Promise<Buffer> {
-  const { room, attempts, questions } = params;
-  const wb = new ExcelJS.Workbook();
+  const { room } = params;
+  const attempts = Array.isArray(params.attempts) ? params.attempts : [];
+  const questions = Array.isArray(params.questions) ? params.questions : [];
+  const roomTitle = String(room?.title || 'Phòng thi trực tuyến');
+  const roomGrade = String(room?.grade || '');
+  const roomTargetClass = String(room?.targetClass || 'Chung');
+  const roomDuration = Number(room?.durationMinutes) || 45;
+
+  const WorkbookCtor =
+    ExcelJS?.Workbook ??
+    (ExcelJS as unknown as { default?: typeof ExcelJS })?.default?.Workbook;
+  const wb = new WorkbookCtor();
   wb.creator = 'Math THPT Bình Long';
   wb.created = new Date();
 
   const analytics = computeRoomAnalytics(questions, attempts);
-  const catMeta = getCategoryMeta(room.category);
+  const catMeta = getCategoryMeta(room?.category || 'midterm_final');
 
   // ======================================
   // SHEET 1: BẢNG ĐIỂM PHÒNG THI
@@ -45,14 +55,14 @@ export async function exportOnlineExamRoomExcel(params: {
 
   ws.mergeCells('A1:N1');
   const titleCell = ws.getCell('A1');
-  titleCell.value = `BẢNG ĐIỂM PHÒNG THI TRỰC TUYẾN — ${room.title.toUpperCase()}`;
+  titleCell.value = `BẢNG ĐIỂM PHÒNG THI TRỰC TUYẾN — ${roomTitle.toUpperCase()}`;
   titleCell.font = { name: 'Times New Roman', size: 14, bold: true, color: { argb: 'FF0F2D7A' } };
   titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
   ws.getRow(1).height = 28;
 
   ws.mergeCells('A2:N2');
   const subCell = ws.getCell('A2');
-  subCell.value = `Phân loại: ${catMeta.label} | Khối ${room.grade} — Lớp: ${room.targetClass} | Thời lượng: ${room.durationMinutes} phút | Chế độ: ${room.mode === 'exam' ? 'Kiểm tra lấy điểm' : 'Luyện đề'}`;
+  subCell.value = `Phân loại: ${catMeta.label} | Khối ${roomGrade} — Lớp: ${roomTargetClass} | Thời lượng: ${roomDuration} phút | Chế độ: ${room?.mode === 'exam' ? 'Kiểm tra lấy điểm' : 'Luyện đề'}`;
   subCell.font = { name: 'Times New Roman', size: 11, italic: true, color: { argb: 'FF334155' } };
   subCell.alignment = { horizontal: 'center', vertical: 'middle' };
   ws.getRow(2).height = 20;
@@ -108,19 +118,19 @@ export async function exportOnlineExamRoomExcel(params: {
   sortedAttempts.forEach((att, idx) => {
     const row = ws.addRow([
       idx + 1,
-      att.studentName,
-      att.studentClass || room.targetClass,
+      att.studentName || 'Học sinh',
+      att.studentClass || roomTargetClass,
       att.attemptNumber ?? 1,
-      att.part1Max > 0 ? att.part1Score : '-',
-      att.part2Max > 0 ? att.part2Score : '-',
-      att.part3Max > 0 ? att.part3Score : '-',
-      att.part4Max > 0 ? (att.status === 'graded' ? att.part4Score : 'Chờ chấm') : '-',
-      att.totalScore,
-      att.maxTotalScore,
+      (att.part1Max ?? 0) > 0 ? (att.part1Score ?? 0) : '-',
+      (att.part2Max ?? 0) > 0 ? (att.part2Score ?? 0) : '-',
+      (att.part3Max ?? 0) > 0 ? (att.part3Score ?? 0) : '-',
+      (att.part4Max ?? 0) > 0 ? (att.status === 'graded' ? (att.part4Score ?? 0) : 'Chờ chấm') : '-',
+      att.totalScore ?? 0,
+      att.maxTotalScore ?? 10,
       formatDurationVi(att.durationUsedSec ?? 0),
       att.tabSwitchCount ?? 0,
       att.autoSubmitted ? 'Hết giờ tự thu' : 'Học sinh nộp',
-      formatDateTimeVi(att.submittedAt),
+      att.submittedAt ? formatDateTimeVi(att.submittedAt) : '-',
     ]);
     row.height = 22;
     row.eachCell((cell, colIdx) => {
@@ -189,7 +199,7 @@ export async function exportOnlineExamRoomExcel(params: {
 
   ws2.mergeCells('A1:G1');
   const s2Title = ws2.getCell('A1');
-  s2Title.value = `THỐNG KÊ CÂU HỌC SINH SAI NHIỀU NHẤT — ${room.title.toUpperCase()}`;
+  s2Title.value = `THỐNG KÊ CÂU HỌC SINH SAI NHIỀU NHẤT — ${roomTitle.toUpperCase()}`;
   s2Title.font = { name: 'Times New Roman', size: 13, bold: true, color: { argb: 'FFB91C1C' } };
   s2Title.alignment = { horizontal: 'center', vertical: 'middle' };
   ws2.getRow(1).height = 26;

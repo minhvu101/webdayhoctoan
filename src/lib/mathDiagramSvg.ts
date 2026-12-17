@@ -1,5 +1,6 @@
 import type { Question, SlideDeckData, SlideVisualSpec, SlideVisualViewAngle } from '../types.ts';
 import {
+  ensureLegacy3DFrameEdges,
   hasTrue3DCoordinates,
   repairLegacy2DGeometry3DVisibility,
   sanitizeLegacy3DPolygons,
@@ -703,9 +704,17 @@ function renderGeometry3DDiagram(
       : isArrow
         ? '#D97706'
         : isDashed
-          ? '#64748B'
+          ? '#475569'
           : '#0F172A';
-    const width = isArrow ? '2.6' : isDashed ? (seg.isHighlighted ? '2.1' : '1.85') : seg.isHighlighted ? '2.6' : '2.4';
+    const width = isArrow ? '2.65' : isDashed ? (seg.isHighlighted ? '2.1' : '1.85') : seg.isHighlighted ? '2.65' : '2.45';
+
+    // Paint a subtle white overpass bridge under visible SOLID edges so crossings over hidden DASHED edges
+    // show crisp textbook 3D depth (GeoGebra / TikZ standard).
+    if (!isDashed) {
+      elements.push(
+        `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="#FFFFFF" stroke-width="5.0" stroke-opacity="0.76" stroke-linecap="round"/>`
+      );
+    }
 
     elements.push(
       `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="${width}" stroke-linecap="round" ${
@@ -1060,12 +1069,15 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
     }
   });
 
-  // Segments / edges / vectors (with automatic 2D visibility repair for legacy geometry_3d specs,
+  // Segments / edges / vectors (with automatic frame completion + 2D visibility repair for legacy geometry_3d specs,
   // and always painting dashed hidden lines underneath solid visible lines!)
   const rawSegments = Array.isArray(spec.segments) ? spec.segments : [];
-  const repairedSegments = isLegacy3D
-    ? repairLegacy2DGeometry3DVisibility(points, rawSegments, ellipses.length)
+  const completedSegments = isLegacy3D
+    ? ensureLegacy3DFrameEdges(points, rawSegments, spec.polygons, spec.faces)
     : rawSegments;
+  const repairedSegments = isLegacy3D
+    ? repairLegacy2DGeometry3DVisibility(points, completedSegments, ellipses.length)
+    : completedSegments;
   const orderedSegments = [
     ...repairedSegments.filter((s) => Boolean(s?.dashed)),
     ...repairedSegments.filter((s) => !s?.dashed),
@@ -1082,10 +1094,16 @@ function renderGeometryDiagram(spec: SlideVisualSpec): string {
       : isArrow
         ? '#D97706'
         : isDashed
-          ? '#64748B'
+          ? '#475569'
           : isLegacy3D
             ? '#0F172A'
             : '#1D4ED8';
+
+    if (isLegacy3D && !isDashed) {
+      elements.push(
+        `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="#FFFFFF" stroke-width="4.8" stroke-opacity="0.74" stroke-linecap="round"/>`
+      );
+    }
 
     elements.push(
       `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${color}" stroke-width="${isArrow ? '2.8' : isDashed ? '1.9' : '2.45'}" stroke-linecap="round" ${isDashed ? 'stroke-dasharray="7 5"' : ''} ${isArrow ? 'marker-end="url(#vecArrow)"' : ''}/>`

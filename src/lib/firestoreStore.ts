@@ -100,6 +100,11 @@ function invalidateReadCache(prefix: string): void {
   }
 }
 
+export function clearFirestoreExamRoomCache(): void {
+  invalidateReadCache('examRooms:');
+  invalidateReadCache('examRoomAttempts:');
+}
+
 // ================================
 // USER PROFILES (PII-isolated)
 // ================================
@@ -201,9 +206,9 @@ export async function updateFirestoreUserProfile(params: {
 // ================================
 export async function listFirestoreQuestions(): Promise<Question[]> {
   const path = 'questions';
-  return cachedRead('questions:all', 120_000, async () => {
+  return cachedRead('questions:all', 300_000, async () => {
     try {
-      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(150));
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(120));
       const snap = await getDocs(q);
       return snap.docs.map((d) => {
         const data = d.data();
@@ -365,7 +370,7 @@ export async function deleteFirestoreQuestion(id: string): Promise<void> {
 // ================================
 export async function listFirestoreMaterials(uid?: string): Promise<DigitalMaterial[]> {
   const path = 'materials';
-  return cachedRead(`materials:${uid || 'anon'}`, 120_000, async () => {
+  return cachedRead(`materials:${uid || 'anon'}`, 300_000, async () => {
     try {
       const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(80));
       const snap = await getDocs(q);
@@ -513,7 +518,7 @@ export async function deleteFirestoreMaterial(id: string): Promise<void> {
 // ================================
 export async function listFirestoreExams(): Promise<Exam[]> {
   const path = 'exams';
-  return cachedRead('exams:all', 120_000, async () => {
+  return cachedRead('exams:all', 300_000, async () => {
     try {
       const q = query(collection(db, path), where('isPracticePublic', '==', true), limit(100));
       const snap = await getDocs(q);

@@ -4694,11 +4694,22 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         questions?: Question[];
       };
       const db = getDb();
-      db.onlineExamRooms = db.onlineExamRooms ?? [];
-      db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+      let dbRooms = db.onlineExamRooms ?? [];
+      let dbAttempts = db.onlineExamAttempts ?? [];
+
+      // Hydrate latest rooms/attempts from Supabase if client didn't provide them (important on Vercel serverless)
+      if (!body.room || !Array.isArray(body.attempts)) {
+        const remote = await fetchOnlineExamDataFromSupabase();
+        if (remote) {
+          dbRooms = remote.rooms;
+          dbAttempts = remote.attempts;
+          db.onlineExamRooms = dbRooms;
+          db.onlineExamAttempts = dbAttempts;
+        }
+      }
 
       const room =
-        body.room ?? db.onlineExamRooms.find((r) => r.id === req.params.roomId) ?? null;
+        body.room ?? dbRooms.find((r) => r.id === req.params.roomId) ?? null;
       if (!room) {
         res.status(404).json({ error: 'Không tìm thấy thông tin phòng thi để xuất Excel.' });
         return;
@@ -4706,16 +4717,18 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
       const attempts = Array.isArray(body.attempts)
         ? body.attempts
-        : db.onlineExamAttempts.filter((a) => a.roomId === room.id);
+        : dbAttempts.filter((a) => a.roomId === room.id);
 
-      const qMap = new Map(db.questions.map((q) => [q.id, q]));
+      const qMap = new Map((db.questions || []).map((q) => [q.id, q]));
+      const roomQuestionIds = Array.isArray(room.questionIds) ? room.questionIds : [];
       const questions = Array.isArray(body.questions)
         ? body.questions
-        : room.questionIds.map((id) => qMap.get(id)).filter((q): q is Question => Boolean(q));
+        : roomQuestionIds.map((id) => qMap.get(id)).filter((q): q is Question => Boolean(q));
 
       const buffer = await exportOnlineExamRoomExcel({ room, attempts, questions });
-      const safeName = (room.targetClass || room.grade || 'Lop')
-        .replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeName =
+        String(room.targetClass || room.grade || 'Lop').replace(/[^a-zA-Z0-9_-]/g, '') || 'PhongThi';
+      const dur = Number(room.durationMinutes) || 45;
 
       res.setHeader(
         'Content-Type',
@@ -4723,7 +4736,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="BangDiem-PhongThi-${safeName}-${room.durationMinutes}p.xlsx"`
+        `attachment; filename="BangDiem-PhongThi-${safeName}-${dur}p.xlsx"`
       );
       res.send(buffer);
     } catch (err) {

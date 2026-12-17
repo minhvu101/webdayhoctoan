@@ -1249,7 +1249,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
   const points = Array.isArray(v.points)
     ? v.points
         .filter((p) => p && typeof p.label === 'string' && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
-        .slice(0, 16)
+        .slice(0, 22)
         .map((p) => ({
           label: sanitizeSlideText(p.label, 14),
           x: Number(p.x),
@@ -1261,7 +1261,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
   const segments = Array.isArray(v.segments)
     ? v.segments
         .filter((s) => s && typeof s.from === 'string' && typeof s.to === 'string')
-        .slice(0, 24)
+        .slice(0, 40)
         .map((s) => ({
           from: sanitizeSlideText(s.from, 14),
           to: sanitizeSlideText(s.to, 14),
@@ -1275,7 +1275,7 @@ function normalizeVisualSpec(raw: unknown): SlideVisualSpec | undefined {
   const faces = Array.isArray(v.faces)
     ? v.faces
         .filter((f) => f && Array.isArray(f.points) && f.points.length >= 3)
-        .slice(0, 10)
+        .slice(0, 12)
         .map((f) => ({
           points: f.points.map((pt) => sanitizeSlideText(String(pt), 14)).filter(Boolean).slice(0, 8),
           fill: f.fill ? sanitizeSlideText(f.fill, 20) : undefined,
@@ -2609,23 +2609,26 @@ export async function generateQuestionsAI(params: {
 
   const visualGuidelineForEssay = includeVisuals
     ? `
-- "visualSpec" (HÌNH MINH HỌA ĐỀ BÀI — sạch, đúng giả thiết, KHÔNG lộ lời giải/nét phụ):
-  + BẮT BUỘC tạo "visualSpec" chuẩn SGK khi bài toán thuộc Hình học không gian (hình chóp S.ABCD, S.ABC, lăng trụ, hình nón, hình trụ, mặt cầu), Hình học phẳng / Oxy / Oxyz (tam giác, đường tròn, vectơ, conic), Đồ thị hàm số / Tích phân, hoặc Bài toán thực tế (cầu parabol, tháp đo góc nâng, thang tựa tường, bể chứa trụ/nón/hộp, bánh xe, khoảng cách qua sông...).
+- "visualSpec" (HÌNH MINH HỌA ĐỀ BÀI — chuẩn Giáo sư Hình học / SGK Toán THPT, sạch, đúng 100% giả thiết, KHÔNG lộ lời giải):
+  + BẮT BUỘC tạo "visualSpec" chuẩn SGK khi bài toán thuộc Hình học không gian (hình chóp S.ABCD đáy hình thang/hình bình hành/hình vuông/chữ nhật, chóp S.ABC, tứ diện, lăng trụ, hình hộp, nón, trụ, cầu), Hình học phẳng / Oxy / Oxyz (tam giác, đường tròn, vectơ, conic), Đồ thị hàm số / Tích phân, hoặc Bài toán thực tế.
   + Chọn "kind":
-    * "geometry_3d": ĐỐI VỚI ĐA DIỆN (chóp, lăng trụ, hộp, lập phương, Oxyz) BẮT BUỘC ghi TỌA ĐỘ 3D THẬT (x, y, z) (đáy nằm trong z=0, trục +x hướng ra trước, +y hướng sang phải, +z hướng lên trên; VD chóp S.ABCD có SA⊥(ABCD): A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0), S(0,0,4)) kèm danh sách mặt ngoài "faces" — KHÔNG tự đoán hình chiếu 2D vì hệ thống chiếu 3D của ứng dụng sẽ TỰ TÍNH CHÍNH XÁC 100% nét liền/nét đứt và ký hiệu góc vuông 3D! Riêng hình nón/trụ/cầu dùng "ellipses" với dashedTop:true. Chỉ tô nhẹ đáy hoặc thiết diện, KHÔNG tô đục các mặt bên gây rối mắt.
+    * "geometry_3d": ĐỐI VỚI MỌI KHỐI ĐA DIỆN (chóp, tứ diện, lăng trụ, hộp, lập phương, Oxyz):
+      1) BẮT BUỘC khai báo TỌA ĐỘ ĐỀ-CÁC 3D THẬT (x, y, z) chính xác theo giải tích (đáy z=0, +x ra trước, +y sang phải, +z lên trên; VD chóp S.ABCD đáy hình thang AB//CD: A(0,0,0), B(0,5.2,0), C(3.2,4.0,0), D(3.2,1.0,0), S(1.0,1.6,4.4); trung điểm/điểm chia tỉ lệ tính đúng theo công thức tọa độ 3D).
+      2) BẮT BUỘC liệt kê ĐẦY ĐỦ 100% TẤT CẢ CÁC CẠNH KHUNG CỦA ĐA DIỆN trong "segments" (VD chóp S.ABCD phải đủ cả 8 cạnh SA, SB, SC, SD, AB, BC, CD, DA, KHÔNG BAO GIỜ chỉ vẽ mỗi đoạn phụ MN mà bỏ quên khung hình!) VÀ liệt kê đầy đủ tất cả các mặt khép kín trong "faces" (theo đúng thứ tự đỉnh vòng quanh mặt).
+      3) Bộ máy chiếu 3D toán học sẽ TỰ TÍNH CHÍNH XÁC 100% nét liền / nét đứt và ký hiệu góc vuông 3D ("rightAngles"). Chỉ tô đáy thật nhạt hoặc thiết diện, KHÔNG tô đục mặt bên. Riêng hình nón/trụ/cầu dùng "ellipses" với dashedTop:true.
     * "geometry_2d": tọa độ Oxy cân đối kèm "points", "segments", "circles", "polygons", "rightAngles", "angles".
     * "coordinate_graph": xRange, yRange hợp lý, "curves" biểu thức đại số thuần, "points" cho điểm đặc biệt.
-    * "real_world_model": mô hình hóa bài toán thực tế chuẩn SGK dùng kết hợp "polygons" (mặt đất/tòa nhà/bể), "curves" (vòm cầu parabol/quỹ đạo), "ellipses" (bể trụ/bánh xe), "segments" (kích thước kèm label như "40 m", "h"), "rightAngles", "angles" ("30°", "45°"), và "annotations" (nhãn bối cảnh thực tế).
+    * "real_world_model": mô hình hóa bài toán thực tế chuẩn SGK dùng kết hợp "polygons", "curves", "ellipses", "segments" (kèm kích thước), "rightAngles", "angles", và "annotations".
 - "solutionVisualSpec" (HÌNH MINH HỌA ĐÁP ÁN / HƯỚNG DẪN CHẤM):
-  + BẮT BUỘC tạo "solutionVisualSpec" đồng bộ với "visualSpec" (giữ nguyên tên đỉnh & tọa độ (x, y, z) và "faces"), VẼ THÊM các nét phụ giải toán (đường cao SH, hình chiếu vuông góc HK, mặt cắt/thiết diện tô màu qua "polygons", góc cần tính qua "angles", ký hiệu vuông góc qua "rightAngles") bằng màu nổi bật "#DC2626" hoặc "#0D9488", hoặc vẽ trục xét dấu ("number_line") / sơ đồ bước giải ("flow_diagram") nếu phù hợp.`
+  + BẮT BUỘC đồng bộ 100% với "visualSpec" (giữ nguyên toàn bộ đỉnh, tọa độ (x, y, z), đầy đủ các cạnh khung đa diện và "faces"), BỔ SUNG thêm các nét phụ giải toán (đường cao SH, hình chiếu vuông góc HK, giao tuyến, mặt cắt/thiết diện tô màu qua "polygons", góc cần tính qua "angles", ký hiệu vuông góc qua "rightAngles") bằng màu nổi bật "#DC2626" hoặc "#0D9488".`
     : '';
 
   const visualGuidelineForObjective =
     includeVisuals && topicLikelyNeedsVisual
       ? `
-- HÌNH MINH HỌA KÉP (tạo cho các câu thuộc Hình học phẳng, Hình học không gian 3D, Đồ thị hàm số hoặc Bài toán thực tế):
-  + "visualSpec": hình minh họa ĐỀ BÀI sạch, đúng giả thiết (chọn kind: "geometry_2d" | "geometry_3d" | "coordinate_graph" | "real_world_model"; riêng đa diện 3D BẮT BUỘC dùng tọa độ 3D thật (x, y, z) + "faces" để hệ thống tự tính 100% nét liền/nét đứt, KHÔNG tự tô đục mặt bên; nón/trụ/cầu dùng ellipses với dashedTop:true; dùng rightAngles, angles, annotations; KHÔNG lộ đáp án).
-  + "solutionVisualSpec": hình minh họa ĐÁP ÁN giữ nguyên hệ tọa độ (x, y, z), "faces" & đỉnh của đề, bổ sung nét phụ/đường cao/góc/thiết diện màu đỏ "#DC2626" hoặc xanh "#0D9488" giúp học sinh hiểu ngay lời giải.`
+- HÌNH MINH HỌA KÉP chuẩn Giáo sư Toán học (tạo cho các câu thuộc Hình học phẳng, Hình học không gian 3D, Đồ thị hàm số hoặc Bài toán thực tế):
+  + "visualSpec": hình minh họa ĐỀ BÀI sạch, đúng giả thiết (chọn kind: "geometry_2d" | "geometry_3d" | "coordinate_graph" | "real_world_model"; riêng đa diện 3D BẮT BUỘC khai báo tọa độ 3D thật (x, y, z) chính xác giải tích + ĐẦY ĐỦ 100% cạnh khung đa diện trong "segments" + ĐẦY ĐỦ mặt khép kín trong "faces" để hệ thống tự tính 100% nét liền/nét đứt; nón/trụ/cầu dùng ellipses với dashedTop:true; dùng rightAngles, angles, annotations; KHÔNG lộ đáp án).
+  + "solutionVisualSpec": hình minh họa ĐÁP ÁN giữ nguyên hệ tọa độ (x, y, z), đủ cạnh khung, "faces" & đỉnh của đề, bổ sung nét phụ/đường cao/giao tuyến/góc/thiết diện màu đỏ "#DC2626" hoặc xanh ngọc "#0D9488" giúp học sinh hiểu ngay lời giải.`
       : '';
 
   type GeneratedItem = {
@@ -3426,19 +3429,31 @@ export type VisualStyleCategory =
   | 'coordinate_graph'
   | 'real_world_model';
 
-const VISUAL_DESIGN_RULES_BLOCK = `QUY TẮC THIẾT KẾ HÌNH VẼ CHUẨN SÁCH GIÁO KHOA TOÁN THPT (GeoGebra 3D / TikZ):
+const VISUAL_DESIGN_RULES_BLOCK = `QUY TẮC THIẾT KẾ HÌNH VẼ CẤP GIÁO SƯ TOÁN HỌC — CHUẨN SÁCH GIÁO KHOA THPT (GeoGebra 3D / TikZ):
 1. Chọn "kind" phù hợp nhất với bản chất bài toán:
-   - "geometry_3d": Hình học không gian (hình chóp S.ABCD, S.ABC, hình lăng trụ, hình lập phương, hình hộp, hình nón, hình trụ, mặt cầu, Oxyz, góc và khoảng cách).
-     + QUY TẮC VÀNG CHO KHỐI ĐA DIỆN (chóp, tứ diện, lăng trụ, hộp, lập phương, Oxyz): BẮT BUỘC dùng TỌA ĐỘ ĐỀ-CÁC 3D THẬT (x, y, z) cho mọi điểm (mặt đáy nằm trên z = 0, trục +x hướng ra trước, +y hướng sang phải, +z hướng thẳng lên trên) VÀ liệt kê đầy đủ các mặt ngoài trong "faces"! Bộ máy chiếu 3D toán học của ứng dụng sẽ TỰ ĐỘNG chiếu phối cảnh chuẩn SGK, chọn góc nhìn không bị trùng cạnh và TÍNH CHÍNH XÁC 100% nét liền / nét đứt (không cần tự đoán hình chiếu 2D!).
-     + MẪU TỌA ĐỘ 3D CHUẨN:
-       * Chóp S.ABCD có SA ⊥ (ABCD): A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0), S(0,0,4); faces: [[A,B,C,D],[S,A,B],[S,B,C],[S,C,D],[S,D,A]].
-       * Chóp đều S.ABCD tâm O: A(0,0,0), B(0,4,0), C(4,4,0), D(4,0,0), O(2,2,0), S(2,2,4.5).
-       * Chóp tam giác S.ABC: A(0,0,0), B(3.5,1.5,0), C(0,4.5,0), S(0,0,4) (hoặc S ở trên hình chiếu H); faces: [[A,B,C],[S,A,B],[S,B,C],[S,C,A]].
-       * Lăng trụ đứng ABC.A'B'C': đáy A(0,0,0), B(3.5,1.5,0), C(0,4.5,0); đỉnh trên A'(0,0,4), B'(3.5,1.5,4), C'(0,4.5,4).
-       * Hình hộp / lập phương ABCD.A'B'C'D': đáy A(0,0,0), B(0,4,0), C(3,4,0), D(3,0,0); đỉnh trên A'(0,0,3.5), B'(0,4,3.5), C'(3,4,3.5), D'(3,0,3.5).
-       * Trung điểm M của AB tính đúng bằng trung bình cộng tọa độ 3D: ((xA+xB)/2, (yA+yB)/2, (zA+zB)/2)!
-     + TUYỆT ĐỐI KHÔNG tô màu nhiều mặt bên (SAB, SBC...) làm che khuất nét đứt! Chỉ dùng "polygons" để tô đáy thật nhạt (opacity: 0.12) hoặc tô thiết diện giải bài (VD: (MNP), (SAC) với fill:"#0D9488", opacity: 0.18).
-     + Với khối tròn xoay (hình nón, hình trụ, mặt cầu): dùng "ellipses" với dashedTop:true cho mặt đáy tròn / đường xích đạo (nửa sau tự động vẽ nét đứt, nửa trước nét liền) ở hệ tọa độ 2D (không ghi z).
+   - "geometry_3d": Hình học không gian (hình chóp S.ABCD, S.ABC, tứ diện, lăng trụ, lập phương, hình hộp, hình nón, hình trụ, mặt cầu, Oxyz, giao tuyến, thiết diện, góc và khoảng cách).
+     + QUY TẮC BẤT DI BẤT DỊCH CHO MỌI KHỐI ĐA DIỆN (chóp, tứ diện, lăng trụ, hộp, lập phương, Oxyz):
+       (a) BẮT BUỘC khai báo TỌA ĐỘ ĐỀ-CÁC 3D THẬT (x, y, z) cho TẤT CẢ mọi điểm (mặt đáy nằm trên z = 0, trục +x hướng ra trước, +y hướng sang phải, +z hướng thẳng lên trên). Kiểm tra kỹ quan hệ song song (vectơ cùng phương), vuông góc (tích vô hướng = 0), tỷ lệ độ dài đúng 100% theo giả thiết!
+       (b) BẮT BUỘC LIỆT KÊ ĐẦY ĐỦ 100% CÁC CẠNH KHUNG ĐA DIỆN TRONG "segments" (chóp tam giác đủ 6 cạnh; chóp tứ giác S.ABCD đủ 8 cạnh SA,SB,SC,SD,AB,BC,CD,DA; lăng trụ tam giác đủ 9 cạnh; hình hộp/lập phương đủ 12 cạnh) CỘNG THÊM mọi đoạn phụ đề bài/lời giải nhắc tới (MN, PQ, SO, SH, AC, BD...). TUYỆT ĐỐI KHÔNG BAO GIỜ chỉ vẽ mỗi đoạn phụ mà bỏ thiếu cạnh khung đa diện!
+       (c) BẮT BUỘC liệt kê ĐẦY ĐỦ tất cả các mặt ngoài khép kín trong "faces" theo đúng thứ tự đỉnh đi vòng quanh chu vi mặt (chóp tam giác: 4 mặt; chóp tứ giác: 5 mặt; lăng trụ tam giác: 5 mặt; hình hộp: 6 mặt). Bộ máy chiếu 3D toán học sẽ TỰ ĐỘNG chọn góc nhìn thoáng nhất không trùng cạnh và TÍNH CHÍNH XÁC 100% nét liền / nét đứt (ray-casting mặt trước/mặt sau) — không cần tự đoán hình chiếu 2D!
+     + MẪU TỌA ĐỘ 3D CHUẨN GIÁO SƯ (tỷ lệ đẹp, không trùng cạnh, không suy biến):
+       * Chóp S.ABCD đáy hình thang AB // CD (đáy lớn AB, đáy nhỏ CD): A(0,0,0), B(0,5.2,0), C(3.2,4.0,0), D(3.2,1.0,0), S(1.0,1.6,4.4); faces: [[A,B,C,D],[S,A,B],[S,B,C],[S,C,D],[S,D,A]]; segments bắt buộc có đủ 8 cạnh SA,SB,SC,SD,AB,BC,CD,DA + các đoạn phụ.
+       * Chóp S.ABCD đáy hình bình hành / hình thoi: A(0,0,0), B(0,4.4,0), C(3.0,5.2,0), D(3.0,0.8,0), S(1.1,1.8,4.4).
+       * Chóp S.ABCD có SA ⊥ (ABCD) (đáy HCN/vuông): A(0,0,0), B(0,4.2,0), C(3.2,4.2,0), D(3.2,0,0), S(0,0,4.2); thêm rightAngles tại A (S-A-B và S-A-D).
+       * Chóp đều S.ABCD tâm O: A(0,0,0), B(0,4,0), C(4,4,0), D(4,0,0), O(2,2,0), S(2,2,4.6); thêm AC, BD, SO (SO màu "#DC2626") và rightAngles tại O (S-O-A).
+       * Chóp tam giác / Tứ diện S.ABC: A(0,0,0), B(3.6,1.4,0), C(0.4,4.8,0), S(0.8,1.5,4.2); faces: [[A,B,C],[S,A,B],[S,B,C],[S,C,A]]; đủ 6 cạnh SA,SB,SC,AB,BC,CA.
+       * Lăng trụ đứng ABC.A'B'C': A(0,0,0), B(3.4,1.3,0), C(0.3,4.5,0), A'(0,0,4.2), B'(3.4,1.3,4.2), C'(0.3,4.5,4.2); faces: 5 mặt khép kín; đủ 9 cạnh khung.
+       * Hình hộp / lập phương ABCD.A'B'C'D': đáy A(0,0,0), B(0,4,0), C(3.2,4,0), D(3.2,0,0); trên A'(0,0,3.6), B'(0,4,3.6), C'(3.2,4,3.6), D'(3.2,0,3.6); faces: 6 mặt khép kín; đủ 12 cạnh khung.
+     + QUY TẮC TỌA ĐỘ ĐIỂM PHỤ CHÍNH XÁC GIẢI TÍCH 100%:
+       * Trung điểm M của XY: ((xX+xY)/2, (yX+yY)/2, (zX+zY)/2).
+       * Điểm M chia đoạn XY theo tỉ số XM = k·XY: (xX + k*(xY-xX), yX + k*(yY-yX), zX + k*(zY-zX)).
+       * Trọng tâm G của tam giác XYZ: ((xX+xY+xZ)/3, (yX+yY+yZ)/3, (zX+zY+zZ)/3).
+       * Giao điểm hai đường thẳng (VD: O = AC ∩ BD, I = AD ∩ BC): tính đúng nghiệm hình học giao điểm trên mặt phẳng tương ứng!
+     + MÀU SẮC & ĐỘ TRỰC QUAN CHUẨN SGK:
+       * Cạnh khung đa diện KHÔNG gán màu sặc sỡ (để trống color để engine tự vẽ nét liền đen mực #0F172A / nét đứt xám đậm #475569).
+       * Đường cao / khoảng cách dùng color: "#DC2626"; đường giao tuyến / đoạn nối trung điểm / thiết diện (MN, PQ...) dùng color: "#0D9488" hoặc "#2563EB".
+       * TUYỆT ĐỐI KHÔNG tô đục các mặt bên gây che nét khuất! Chỉ dùng "polygons" để tô đáy thật nhạt (opacity: 0.12) hoặc tô thiết diện giải bài (fill: "#0D9488", opacity: 0.18).
+     + Với khối tròn xoay (hình nón, hình trụ, mặt cầu): dùng "ellipses" với dashedTop:true cho mặt đáy tròn / đường xích đạo ở hệ tọa độ 2D (không ghi z).
      + Dùng "rightAngles" để ký hiệu góc vuông ⊥ (hệ thống tự dựng ký hiệu hình bình hành phối cảnh 3D chuẩn SGK!) và "angles" để vẽ cung góc (VD: ∠SCA = 60°).
    - "geometry_2d": Hình học phẳng, tọa độ Oxy, tam giác, tứ giác, đường tròn, tiếp tuyến, vectơ (arrow:true), elip/parabol hình học.
      + Đặt tọa độ (x, y) đúng tỷ lệ hình học, không để nhãn điểm đè lên nhau. Dùng "rightAngles", "angles", "circles", "polygons" khi thích hợp.
@@ -3514,9 +3529,12 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema.`;
         contents: prompt,
         config: {
           systemInstruction: buildMasterSystemInstruction(
-            `Chuyên gia vẽ hình học 2D/3D, đồ thị hàm số và mô hình hóa bài toán thực tế Toán THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra 3D / TikZ style).
-- Với đa diện không gian 3D ("geometry_3d"), BẮT BUỘC khai báo tọa độ Đề-các 3D thật (x, y, z) chính xác theo giả thiết hình học (đáy z=0, chiều cao +z) và danh sách mặt ngoài "faces" để hệ thống chiếu 3D tự động xác định nét liền/nét đứt chính xác 100%; KHÔNG tô đục các mặt bên gây che nét khuất.
-- Hình đề bài ("visualSpec") sạch, không lộ đáp án; Hình đáp án ("solutionVisualSpec") giữ nguyên hệ tọa độ (x, y, z) & "faces" và bổ sung nét phụ màu nổi bật ("#DC2626", "#0D9488").
+            `Giáo sư Hình học Không gian & Chuyên gia đồ họa Toán học THPT chuẩn Sách giáo khoa Việt Nam (GeoGebra 3D / TikZ).
+- Với đa diện không gian 3D ("geometry_3d"), BẮT BUỘC:
+  1) Khai báo tọa độ Đề-các 3D thật (x, y, z) chính xác giải tích 100% theo giả thiết (song song, vuông góc, tỷ lệ, trung điểm, giao điểm; đáy z=0, chiều cao +z).
+  2) Liệt kê ĐẦY ĐỦ 100% tất cả các cạnh khung của khối đa diện trong "segments" (VD chóp tứ giác đủ 8 cạnh khung + đoạn phụ) và ĐẦY ĐỦ tất cả các mặt ngoài khép kín trong "faces" theo đúng thứ tự vòng quanh mặt.
+  3) Để trống color của cạnh khung đa diện để bộ máy chiếu 3D tự tính chính xác 100% nét liền / nét đứt; chỉ tô đáy thật nhạt hoặc thiết diện, KHÔNG tô đục mặt bên.
+- Hình đề bài ("visualSpec") sạch, không lộ đáp án; Hình đáp án ("solutionVisualSpec") giữ nguyên toàn bộ đỉnh, tọa độ (x, y, z), đủ cạnh khung & "faces", đồng thời bổ sung nét phụ màu nổi bật ("#DC2626", "#0D9488").
 - Trả về duy nhất 1 đối tượng JSON chuẩn schema.`,
             'teacher',
             { compactForJson: true }

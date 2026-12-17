@@ -30,7 +30,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   createFirestoreHomeroomClass,
   deleteFirestoreAssignment,
@@ -272,7 +272,7 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       let mergedHomeroom: HomeroomClass[] = [...(hrApiRes.classes || [])];
       let mergedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
 
-      if (auth.currentUser) {
+      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
         const [fsAssignments, fsQuestions, fsExams, fsHomeroom, fsGradebook] = await Promise.all([
           listFirestoreAssignments().catch(() => []),
           listFirestoreQuestions().catch(() => []),
@@ -300,55 +300,64 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
         const apiAssignMap = new Map(mergedAssignments.map((a) => [a.id, a]));
 
+        const sortedFsAssignments = [...fsAssignments].sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        );
+        // Cap per-assignment submission fan-out in the list view to the 6 most recent assignments
+        // to avoid burning Firestore daily read units; full submissions load on-demand when opened.
+        const recentAssignmentIds = new Set(sortedFsAssignments.slice(0, 6).map((a) => a.id));
+
         const enrichedFs = await Promise.all(
-          [...fsAssignments]
-            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-            .map(async (fa) => {
-              const apiMeta = apiAssignMap.get(fa.id);
-              const mcqFromMap = fa.mcqQuestionIds
-                .map((id) => qMap.get(id))
-                .filter((q): q is Question => Boolean(q));
-              const mcqQuestions =
-                mcqFromMap.length > 0 ? mcqFromMap : apiMeta?.mcqQuestions ?? [];
+          sortedFsAssignments.map(async (fa) => {
+            const apiMeta = apiAssignMap.get(fa.id);
+            const mcqFromMap = fa.mcqQuestionIds
+              .map((id) => qMap.get(id))
+              .filter((q): q is Question => Boolean(q));
+            const mcqQuestions =
+              mcqFromMap.length > 0 ? mcqFromMap : apiMeta?.mcqQuestions ?? [];
 
-              let submissionCount = apiMeta?.submissionCount ?? 0;
-              let pendingCount = apiMeta?.pendingCount ?? 0;
-              let gradedCount = apiMeta?.gradedCount ?? 0;
-              let mySubmission: Submission | null = apiMeta?.mySubmission ?? null;
+            let submissionCount = apiMeta?.submissionCount ?? 0;
+            let pendingCount = apiMeta?.pendingCount ?? 0;
+            let gradedCount = apiMeta?.gradedCount ?? 0;
+            let mySubmission: Submission | null = apiMeta?.mySubmission ?? null;
 
-              if (
-                isTeacher &&
-                auth.currentUser &&
-                (fa.createdBy === auth.currentUser.uid || isAdmin)
-              ) {
-                try {
-                  const subs = await listSubmissionsForTeacher(fa.id, fa.createdBy);
-                  const fsPending = subs.filter((s) => s.status === 'pending_grading').length;
-                  const fsGraded = subs.filter((s) => s.status === 'graded').length;
-                  submissionCount = Math.max(submissionCount, subs.length);
-                  pendingCount = Math.max(pendingCount, fsPending);
-                  gradedCount = Math.max(gradedCount, fsGraded);
-                } catch {
-                  // ignore
-                }
-              } else if (auth.currentUser) {
-                const fsSub = await getStudentSubmission(fa.id, auth.currentUser.uid).catch(
-                  () => null
-                );
-                if (fsSub) {
-                  mySubmission = fsSub;
-                }
+            const shouldFetchSubmissions =
+              !isFirestoreQuotaCircuitOpen() && recentAssignmentIds.has(fa.id);
+
+            if (
+              shouldFetchSubmissions &&
+              isTeacher &&
+              auth.currentUser &&
+              (fa.createdBy === auth.currentUser.uid || isAdmin)
+            ) {
+              try {
+                const subs = await listSubmissionsForTeacher(fa.id, fa.createdBy);
+                const fsPending = subs.filter((s) => s.status === 'pending_grading').length;
+                const fsGraded = subs.filter((s) => s.status === 'graded').length;
+                submissionCount = Math.max(submissionCount, subs.length);
+                pendingCount = Math.max(pendingCount, fsPending);
+                gradedCount = Math.max(gradedCount, fsGraded);
+              } catch {
+                // ignore
               }
+            } else if (shouldFetchSubmissions && auth.currentUser) {
+              const fsSub = await getStudentSubmission(fa.id, auth.currentUser.uid).catch(
+                () => null
+              );
+              if (fsSub) {
+                mySubmission = fsSub;
+              }
+            }
 
-              return {
-                ...fa,
-                mcqQuestions,
-                submissionCount,
-                pendingCount,
-                gradedCount,
-                mySubmission,
-              } satisfies EnrichedAssignment;
-            })
+            return {
+              ...fa,
+              mcqQuestions,
+              submissionCount,
+              pendingCount,
+              gradedCount,
+              mySubmission,
+            } satisfies EnrichedAssignment;
+          })
         );
 
         const seenA = new Set(enrichedFs.map((a) => a.id));

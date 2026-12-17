@@ -340,7 +340,29 @@ function computeConvexHull3D(points: Point3D[]): HullFace3D[] {
   return faces;
 }
 
-/** Builds HullFace3D objects from explicit spec.faces, auto-orienting normals outward */
+/** Verifies whether a set of faces forms a watertight closed polyhedron (every undirected edge shared by >= 2 faces) */
+function isClosedManifold(faces: HullFace3D[]): boolean {
+  if (faces.length < 4) return false;
+  const edgeCounts = new Map<string, number>();
+  for (const face of faces) {
+    const n = face.labels.length;
+    if (n < 3) return false;
+    for (let i = 0; i < n; i += 1) {
+      const a = face.labels[i];
+      const b = face.labels[(i + 1) % n];
+      if (a === b) continue;
+      const key = edgeKey(a, b);
+      edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
+    }
+  }
+  if (edgeCounts.size < 6) return false;
+  for (const count of edgeCounts.values()) {
+    if (count < 2) return false;
+  }
+  return true;
+}
+
+/** Builds HullFace3D objects from explicit spec.faces, sorting vertices cyclically and auto-orienting normals outward */
 function buildExplicitFaces(
   rawFaces: SlideVisualFace[],
   pt3Map: Map<string, Point3D>
@@ -351,9 +373,13 @@ function buildExplicitFaces(
   for (const f of rawFaces) {
     if (!Array.isArray(f?.points) || f.points.length < 3) continue;
     const pts: Point3D[] = [];
+    const seenInFace = new Set<string>();
     for (const lbl of f.points) {
-      const p = pt3Map.get(String(lbl || '').trim());
+      const cleanLbl = String(lbl || '').trim();
+      if (!cleanLbl || seenInFace.has(cleanLbl)) continue;
+      const p = pt3Map.get(cleanLbl);
       if (p) {
+        seenInFace.add(cleanLbl);
         pts.push(p);
         referenced.set(p.label, p);
       }
@@ -372,7 +398,14 @@ function buildExplicitFaces(
 
   const result: HullFace3D[] = [];
   for (const { face, pts } of validRaw) {
-    // Compute Newell normal (robust even if first 3 points are nearly collinear)
+    // Face centroid
+    const fCenter: Vec3 = {
+      x: pts.reduce((s, p) => s + p.x, 0) / pts.length,
+      y: pts.reduce((s, p) => s + p.y, 0) / pts.length,
+      z: pts.reduce((s, p) => s + p.z, 0) / pts.length,
+    };
+
+    // Compute plane normal robustly (Newell first; fall back to best non-collinear triplet if AI gave bowtie order)
     let nx = 0;
     let ny = 0;
     let nz = 0;
@@ -384,21 +417,42 @@ function buildExplicitFaces(
       nz += (cur.x - nxt.x) * (cur.y + nxt.y);
     }
     let normal = norm3({ x: nx, y: ny, z: nz });
+    if (len3(normal) < 0.5) {
+      let bestArea = 0;
+      let bestN: Vec3 = { x: 0, y: 0, z: 0 };
+      for (let i = 0; i < pts.length; i += 1) {
+        for (let j = i + 1; j < pts.length; j += 1) {
+          for (let k = j + 1; k < pts.length; k += 1) {
+            const c = cross3(sub3(pts[j], pts[i]), sub3(pts[k], pts[i]));
+            const area = len3(c);
+            if (area > bestArea) {
+              bestArea = area;
+              bestN = c;
+            }
+          }
+        }
+      }
+      normal = norm3(bestN);
+    }
     if (len3(normal) < 0.5) continue;
 
-    // Face centroid
-    const fCenter: Vec3 = {
-      x: pts.reduce((s, p) => s + p.x, 0) / pts.length,
-      y: pts.reduce((s, p) => s + p.y, 0) / pts.length,
-      z: pts.reduce((s, p) => s + p.z, 0) / pts.length,
-    };
-
     // Ensure outward normal points away from solid centroid
-    let orderedPts = pts;
     if (dot3(normal, sub3(fCenter, centroid)) < 0) {
       normal = scale3(normal, -1);
-      orderedPts = pts.slice().reverse();
     }
+
+    // Sort coplanar face vertices cyclically (CCW around outward normal) to eliminate bowtie quads
+    const ref: Vec3 = Math.abs(normal.z) < 0.9 ? { x: 0, y: 0, z: 1 } : { x: 1, y: 0, z: 0 };
+    const t1 = norm3(cross3(ref, normal));
+    const t2 = cross3(normal, t1);
+    const orderedPts = pts
+      .map((p) => {
+        const rel = sub3(p, fCenter);
+        return { p, ang: Math.atan2(dot3(rel, t2), dot3(rel, t1)) };
+      })
+      .sort((a, b) => a.ang - b.ang)
+      .map((item) => item.p);
+
     const d = dot3(normal, fCenter);
 
     result.push({
@@ -413,7 +467,7 @@ function buildExplicitFaces(
     });
   }
 
-  return result;
+  return isClosedManifold(result) ? result : [];
 }
 
 /** Distance from point P to segment AB in 2D */
@@ -443,16 +497,28 @@ function pickOptimalTextbookView(
 ): { azimuthDeg: number; elevationDeg: number } {
   const candidates: Array<{ az: number; el: number; pref: number }> = [
     { az: -28, el: 22, pref: 0.045 },
-    { az: -34, el: 21, pref: 0.04 },
+    { az: -34, el: 21, pref: 0.042 },
     { az: -22, el: 23, pref: 0.038 },
-    { az: -40, el: 24, pref: 0.03 },
-    { az: -16, el: 20, pref: 0.025 },
+    { az: -40, el: 24, pref: 0.032 },
+    { az: -48, el: 22, pref: 0.028 },
+    { az: -16, el: 20, pref: 0.026 },
+    { az: -12, el: 24, pref: 0.022 },
     { az: 26, el: 22, pref: 0.032 },
     { az: 34, el: 22, pref: 0.028 },
+    { az: 42, el: 21, pref: 0.024 },
     { az: 20, el: 24, pref: 0.022 },
-    { az: -28, el: 27, pref: 0.03 },
+    { az: -28, el: 28, pref: 0.032 },
     { az: -32, el: 17, pref: 0.024 },
   ];
+
+  // Build adjacency map once to penalize visually overlapping incident edges
+  const incidentAdj = new Map<string, string[]>();
+  for (const seg of segments) {
+    if (!incidentAdj.has(seg.from)) incidentAdj.set(seg.from, []);
+    if (!incidentAdj.has(seg.to)) incidentAdj.set(seg.to, []);
+    incidentAdj.get(seg.from)!.push(seg.to);
+    incidentAdj.get(seg.to)!.push(seg.from);
+  }
 
   const minZ = Math.min(...points.map((p) => p.z));
   const basePts = points.filter((p) => Math.abs(p.z - minZ) < 1e-2);
@@ -506,7 +572,29 @@ function pickOptimalTextbookView(
     }
     if (!Number.isFinite(minEdgeClearance)) minEdgeClearance = minVertDist;
 
-    // 3. Base vertical spread so base polygon looks nicely open in perspective
+    // 3. Minimum angular separation between distinct incident edges at every vertex (avoids overlapping rays)
+    let minEdgeAngleRad = Math.PI;
+    for (const [vLbl, nbrs] of incidentAdj.entries()) {
+      const vp = proj.get(vLbl);
+      if (!vp || nbrs.length < 2) continue;
+      const dirs: number[] = [];
+      for (const nLbl of nbrs) {
+        const np = proj.get(nLbl);
+        if (!np) continue;
+        if (Math.hypot(np.u - vp.u, np.v - vp.v) < span * 1e-3) continue;
+        dirs.push(Math.atan2(np.v - vp.v, np.u - vp.u));
+      }
+      for (let i = 0; i < dirs.length; i += 1) {
+        for (let j = i + 1; j < dirs.length; j += 1) {
+          let diff = Math.abs(dirs[i] - dirs[j]) % (Math.PI * 2);
+          if (diff > Math.PI) diff = Math.PI * 2 - diff;
+          if (diff < minEdgeAngleRad) minEdgeAngleRad = diff;
+        }
+      }
+    }
+    const collinearPenalty = minEdgeAngleRad < 0.18 ? (0.18 - minEdgeAngleRad) * 1.4 : 0;
+
+    // 4. Base vertical spread so base polygon looks nicely open in perspective
     let baseSpread = 0.2;
     if (basePts.length >= 3) {
       const bVs = basePts.map((p) => proj.get(p.label)!.v);
@@ -516,7 +604,8 @@ function pickOptimalTextbookView(
     const score =
       Math.min(minVertDist, 0.28) * 1.4 +
       Math.min(minEdgeClearance, 0.16) * 2.2 +
-      Math.min(baseSpread, 0.35) * 0.5 +
+      Math.min(baseSpread, 0.35) * 0.55 -
+      collinearPenalty +
       cand.pref;
 
     if (score > bestScore) {
@@ -568,10 +657,14 @@ export function solve3DGeometryScene(
     }))
     .filter((s) => s.from && s.to && s.from !== s.to && pt3Map.has(s.from) && pt3Map.has(s.to));
 
-  // Identify polyhedron vertices (exclude pure Oxyz axis tips or standalone arrow tips)
+  // Include all non-axis 3D points as hull candidates so polyhedron vertices are NEVER dropped
+  // even when AI only lists auxiliary segments (e.g., cross-section MN) without listing structural edges.
+  const arrowOnlyTargets = new Set<string>();
   const nonArrowConnected = new Set<string>();
   for (const seg of validSegments) {
-    if (!seg.arrow) {
+    if (seg.arrow) {
+      arrowOnlyTargets.add(seg.to);
+    } else {
       nonArrowConnected.add(seg.from);
       nonArrowConnected.add(seg.to);
     }
@@ -579,10 +672,10 @@ export function solve3DGeometryScene(
   const solidCandidates = allPoints.filter(
     (p) =>
       !AXIS_LABEL_RE.test(p.label) &&
-      (nonArrowConnected.size < 4 || nonArrowConnected.has(p.label))
+      !(arrowOnlyTargets.has(p.label) && !nonArrowConnected.has(p.label))
   );
 
-  // Build oriented 3D hull faces (explicit spec.faces preferred; otherwise exact 3D convex hull)
+  // Build watertight oriented 3D hull faces (validated explicit spec.faces preferred; otherwise exact 3D convex hull)
   let hullFaces: HullFace3D[] = [];
   if (Array.isArray(spec.faces) && spec.faces.length >= 4) {
     hullFaces = buildExplicitFaces(spec.faces, pt3Map);
@@ -591,17 +684,21 @@ export function solve3DGeometryScene(
     hullFaces = computeConvexHull3D(solidCandidates);
   }
 
-  // If AI provided 3D points/faces without listing segments, auto-populate hull edges
+  // ALWAYS guarantee every structural polyhedron edge from hullFaces is present in workingSegments
+  // (deduplicated by unordered vertex pair so explicit AI color/label/style on an edge is preserved).
   const workingSegments = [...validSegments];
-  if (workingSegments.length === 0 && hullFaces.length >= 4) {
-    const seen = new Set<string>();
+  if (hullFaces.length >= 4) {
+    const existingEdges = new Set<string>(
+      workingSegments.map((s) => edgeKey(s.from, s.to))
+    );
     for (const face of hullFaces) {
       for (let i = 0; i < face.labels.length; i += 1) {
         const a = face.labels[i];
         const b = face.labels[(i + 1) % face.labels.length];
+        if (a === b) continue;
         const key = edgeKey(a, b);
-        if (!seen.has(key)) {
-          seen.add(key);
+        if (!existingEdges.has(key)) {
+          existingEdges.add(key);
           workingSegments.push({
             from: a,
             to: b,
@@ -1091,6 +1188,90 @@ export function repairLegacy2DGeometry3DVisibility(
   }
 
   return cloned;
+}
+
+/**
+ * Auto-completes missing pyramid/base frame edges for already-saved legacy 2D `geometry_3d` specs
+ * when AI only provided a base polygon + apex vertex + auxiliary segment(s) (e.g., MN) without
+ * listing the base and lateral edges in `segments`.
+ */
+export function ensureLegacy3DFrameEdges(
+  points: SlideVisualPoint[],
+  segments: SlideVisualSegment[],
+  polygons: SlideVisualPolygon[] | undefined,
+  faces?: SlideVisualFace[]
+): SlideVisualSegment[] {
+  const ptMap = new Map<string, SlideVisualPoint>();
+  for (const p of points) {
+    if (p?.label && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      ptMap.set(p.label.trim(), p);
+    }
+  }
+  if (ptMap.size < 4) return segments;
+
+  const result = [...segments];
+  const existing = new Set<string>();
+  for (const s of result) {
+    const a = String(s?.from || '').trim();
+    const b = String(s?.to || '').trim();
+    if (a && b && a !== b) existing.add(edgeKey(a, b));
+  }
+
+  const addIfMissing = (a: string, b: string) => {
+    if (!a || !b || a === b || !ptMap.has(a) || !ptMap.has(b)) return;
+    const k = edgeKey(a, b);
+    if (!existing.has(k)) {
+      existing.add(k);
+      result.push({ from: a, to: b, dashed: false });
+    }
+  };
+
+  // 1. If explicit faces exist on a legacy spec, always add their boundary edges
+  if (Array.isArray(faces) && faces.length >= 4) {
+    for (const f of faces) {
+      if (!Array.isArray(f?.points) || f.points.length < 3) continue;
+      const clean = f.points.map((l) => String(l || '').trim()).filter((l) => ptMap.has(l));
+      for (let i = 0; i < clean.length; i += 1) {
+        addIfMissing(clean[i], clean[(i + 1) % clean.length]);
+      }
+    }
+  }
+
+  // 2. If still missing frame edges (< 6) and a base polygon + upper apex exists, complete the pyramid
+  if (result.length < 6 && Array.isArray(polygons) && polygons.length > 0) {
+    const basePoly = polygons
+      .map((poly) =>
+        Array.isArray(poly?.points)
+          ? poly.points.map((l) => String(l || '').trim()).filter((l) => ptMap.has(l))
+          : []
+      )
+      .filter((pts) => pts.length >= 3)
+      .sort((a, b) => b.length - a.length)[0];
+
+    if (basePoly && basePoly.length >= 3) {
+      for (let i = 0; i < basePoly.length; i += 1) {
+        addIfMissing(basePoly[i], basePoly[(i + 1) % basePoly.length]);
+      }
+      const baseSet = new Set(basePoly);
+      const baseMaxY = Math.max(...basePoly.map((l) => ptMap.get(l)!.y));
+      const apexCandidates = Array.from(ptMap.values())
+        .filter((p) => !baseSet.has(p.label.trim()) && p.y > baseMaxY)
+        .sort((a, b) => {
+          const aIsS = /^S$/i.test(a.label.trim()) ? 1 : 0;
+          const bIsS = /^S$/i.test(b.label.trim()) ? 1 : 0;
+          if (aIsS !== bIsS) return bIsS - aIsS;
+          return b.y - a.y;
+        });
+      if (apexCandidates.length > 0) {
+        const apexLabel = apexCandidates[0].label.trim();
+        for (const bLbl of basePoly) {
+          addIfMissing(apexLabel, bLbl);
+        }
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
