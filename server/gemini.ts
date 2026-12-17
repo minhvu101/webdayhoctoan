@@ -40,7 +40,7 @@ function getClient(): GoogleGenAI {
 }
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -607,6 +607,7 @@ export async function generateJsonResilient<T>(
     minSalvageCount?: number;
     fastMode?: boolean;
     perAttemptTimeoutMs?: number;
+    overallTimeoutMs?: number;
     textOnlyFallbackRequest?: GenerateRequestParams;
   }
 ): Promise<T> {
@@ -615,15 +616,24 @@ export async function generateJsonResilient<T>(
   let previousJsonFailure = false;
   let useTextFallback = false;
   let bestSalvageRaw = '';
-  const plan = buildAdaptiveModelPlan(Boolean(options.fastMode));
+  const isVercelEnv = Boolean(process.env.VERCEL);
+  const plan = buildAdaptiveModelPlan(Boolean(options.fastMode) || isVercelEnv);
   const rateLimitedInThisCall = new Set<string>();
-  const defaultTimeoutMs = options.perAttemptTimeoutMs ?? (options.fastMode ? 24_000 : 42_000);
+  const defaultTimeoutMs =
+    options.perAttemptTimeoutMs ?? (options.fastMode || isVercelEnv ? 22_000 : 42_000);
+  // Hard wall-clock deadline so Vercel serverless (60s maxDuration) never kills the function with HTTP 504
+  const overallBudgetMs = options.overallTimeoutMs ?? (isVercelEnv ? 49_000 : 120_000);
+  const deadline = Date.now() + overallBudgetMs;
 
   for (let stageIdx = 0; stageIdx < plan.length; stageIdx += 1) {
+    if (Date.now() >= deadline - 4_500) break;
     const stage = plan[stageIdx];
     if (rateLimitedInThisCall.has(stage.model)) continue;
 
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt += 1) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 4_500) break;
+
       const baseReq = useTextFallback && options.textOnlyFallbackRequest ? options.textOnlyFallbackRequest : request;
       const effectiveRequest = previousJsonFailure ? appendRetryNoteToRequest(baseReq) : baseReq;
       const configCopy = effectiveRequest.config ? { ...effectiveRequest.config } : undefined;
@@ -631,10 +641,11 @@ export async function generateJsonResilient<T>(
         delete (configCopy as Record<string, unknown>).thinkingConfig;
       }
 
-      const attemptTimeout =
+      const rawAttemptTimeout =
         !useTextFallback && options.textOnlyFallbackRequest
           ? Math.min(defaultTimeoutMs, 16_000)
           : defaultTimeoutMs;
+      const attemptTimeout = Math.max(4_000, Math.min(rawAttemptTimeout, remainingMs - 1_200));
 
       try {
         const response = await withAttemptTimeout(
@@ -665,7 +676,7 @@ export async function generateJsonResilient<T>(
         if (!useTextFallback && options.textOnlyFallbackRequest) {
           useTextFallback = true;
           rateLimitedInThisCall.clear();
-          await sleep(300);
+          await sleep(250);
           // Re-run cleanly from stage 0 on lightweight text-only if we haven't left stage 0 yet,
           // otherwise continue immediately onto the next model stage without burning delay.
           if (stageIdx === 0 && attempt === 1) {
@@ -679,7 +690,7 @@ export async function generateJsonResilient<T>(
           // Immediately rotate off a rate-limited model without burning more RPM retries on it
           markModelOverloaded(stage.model);
           rateLimitedInThisCall.add(stage.model);
-          await sleep(450);
+          await sleep(350);
           break;
         }
         if (isOverloadOrRateLimitError(err)) {
@@ -701,13 +712,14 @@ export async function generateJsonResilient<T>(
         }
 
         const isLastOverall = stageIdx === plan.length - 1 && attempt === stage.maxAttempts;
-        if (isLastOverall) break;
+        const leftAfterErr = deadline - Date.now();
+        if (isLastOverall || leftAfterErr < 6_000) break;
         const isLastAttemptOfStage = attempt === stage.maxAttempts;
         const delayMs = isLastAttemptOfStage
-          ? Math.min(2000, Math.round(stage.baseDelayMs * 0.7)) + Math.floor(Math.random() * 400)
-          : Math.min(4200, Math.round(stage.baseDelayMs * Math.pow(1.5, attempt - 1))) +
-            Math.floor(Math.random() * 450);
-        await sleep(delayMs);
+          ? Math.min(1400, Math.round(stage.baseDelayMs * 0.6)) + Math.floor(Math.random() * 300)
+          : Math.min(2800, Math.round(stage.baseDelayMs * Math.pow(1.4, attempt - 1))) +
+            Math.floor(Math.random() * 350);
+        await sleep(Math.min(delayMs, Math.max(200, leftAfterErr - 5_500)));
       }
     }
   }
@@ -3709,6 +3721,14 @@ QUY TẮC BẮT BUỘC KHI ĐỌC BẢNG MA TRẬN VIỆT NAM:
    - "durationMinutes": thời gian làm bài bằng phút nếu có ghi trong tài liệu (mặc định 90).
    - "summaryNote": 1 câu ngắn tóm tắt cấu trúc nhận diện được (VD: "Nhận diện chuẩn 4 phần: 12 TN (3đ) + 2 Đ/S (2đ) + 4 TLN (2đ) + 3 Tự luận (3đ) = 10đ từ 4 chương, đã khớp Bảng đặc tả.").`;
 
+  const trimmedStructuredText = (params.structuredText || '').trim();
+  const compactDocText =
+    trimmedStructuredText.length > 24000
+      ? `${trimmedStructuredText.slice(0, 16000)}\n\n[...rút gọn phần giữa để tối ưu tốc độ...]\n\n${trimmedStructuredText.slice(-7000)}`
+      : trimmedStructuredText;
+
+  const textOnlyPrompt = `${promptText}\n\nNỘI DUNG TÀI LIỆU MA TRẬN (đã bảo toàn đầy đủ cấu trúc bảng, cột gộp và hàng gộp; giữ mỗi chuỗi content ngắn gọn <= 110 ký tự):\n${compactDocText}`;
+
   const contents = params.multimodalFile
     ? {
         parts: [
@@ -3721,16 +3741,68 @@ QUY TẮC BẮT BUỘC KHI ĐỌC BẢNG MA TRẬN VIỆT NAM:
           },
           {
             text: `${promptText}${
-              params.structuredText?.trim()
-                ? `\n\nVĂN BẢN BỔ SUNG:\n${params.structuredText.trim().slice(0, 20000)}`
+              compactDocText
+                ? `\n\nVĂN BẢN BỔ SUNG:\n${compactDocText.slice(0, 16000)}`
                 : ''
             }`,
           },
         ],
       }
-    : `${promptText}\n\nNỘI DUNG TÀI LIỆU MA TRẬN (đã bảo toàn đầy đủ cấu trúc bảng, cột gộp và hàng gộp; giữ mỗi chuỗi content ngắn gọn <= 120 ký tự):\n${(
-        params.structuredText || ''
-      ).slice(0, 32000)}`;
+    : textOnlyPrompt;
+
+  const matrixRequestConfig = {
+    systemInstruction: buildMasterSystemInstruction(
+      `Chuyên gia thẩm định Ma trận & Bản đặc tả đề kiểm tra Toán THPT theo Công văn 7991 và Chương trình GDPT 2018. Phân tích chính xác 100% bảng nhiều tầng cột, bảo toàn đầy đủ từng Chương/Chủ đề, từng Đơn vị kiến thức, từng Yêu cầu cần đạt, xuất chi tiết 4 ý (a, b, c, d) kèm mức độ cho mỗi câu Đúng/Sai và đầy đủ từng ý kèm mức độ, điểm cho mỗi câu Tự luận; giữ mô tả từng ý ngắn gọn súc tích (<= 100 ký tự); đối chiếu chặt chẽ tổng số câu & tổng điểm từng phần (I, II, III, IV). Trả về JSON đúng schema.`,
+      'teacher',
+      { compactForJson: true }
+    ),
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        examTitle: { type: Type.STRING },
+        grade: { type: Type.STRING },
+        durationMinutes: { type: Type.INTEGER },
+        summaryNote: { type: Type.STRING },
+        matrix: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              chapter: { type: Type.STRING },
+              topic: { type: Type.STRING },
+              specification: { type: Type.STRING },
+              grade: { type: Type.STRING },
+              difficulty: { type: Type.STRING },
+              questionType: { type: Type.STRING },
+              count: { type: Type.INTEGER },
+              pointsPerQuestion: { type: Type.NUMBER },
+              subItems: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    label: { type: Type.STRING },
+                    content: { type: Type.STRING },
+                    difficulty: { type: Type.STRING },
+                    points: { type: Type.NUMBER },
+                  },
+                  required: ['label', 'content', 'difficulty'],
+                },
+              },
+            },
+            required: ['topic', 'grade', 'difficulty', 'questionType', 'count'],
+          },
+        },
+      },
+      required: ['grade', 'matrix'],
+    },
+  };
+
+  const hasTextFallbackForMultimodal = Boolean(
+    params.multimodalFile && compactDocText.length >= 120
+  );
 
   const parsed = await generateJsonResilient<{
     examTitle?: string;
@@ -3757,57 +3829,25 @@ QUY TẮC BẮT BUỘC KHI ĐỌC BẢNG MA TRẬN VIỆT NAM:
     ai,
     {
       contents,
-      config: {
-        systemInstruction: buildMasterSystemInstruction(
-          `Chuyên gia thẩm định Ma trận & Bản đặc tả đề kiểm tra Toán THPT theo Công văn 7991 và Chương trình GDPT 2018. Phân tích chính xác 100% bảng nhiều tầng cột, bảo toàn đầy đủ từng Chương/Chủ đề, từng Đơn vị kiến thức, từng Yêu cầu cần đạt, xuất chi tiết 4 ý (a, b, c, d) kèm mức độ cho mỗi câu Đúng/Sai và đầy đủ từng ý kèm mức độ, điểm cho mỗi câu Tự luận; giữ mô tả từng ý ngắn gọn súc tích; đối chiếu chặt chẽ tổng số câu & tổng điểm từng phần (I, II, III, IV). Trả về JSON đúng schema.`,
-          'teacher',
-          { compactForJson: true }
-        ),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            examTitle: { type: Type.STRING },
-            grade: { type: Type.STRING },
-            durationMinutes: { type: Type.INTEGER },
-            summaryNote: { type: Type.STRING },
-            matrix: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  chapter: { type: Type.STRING },
-                  topic: { type: Type.STRING },
-                  specification: { type: Type.STRING },
-                  grade: { type: Type.STRING },
-                  difficulty: { type: Type.STRING },
-                  questionType: { type: Type.STRING },
-                  count: { type: Type.INTEGER },
-                  pointsPerQuestion: { type: Type.NUMBER },
-                  subItems: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        label: { type: Type.STRING },
-                        content: { type: Type.STRING },
-                        difficulty: { type: Type.STRING },
-                        points: { type: Type.NUMBER },
-                      },
-                      required: ['label', 'content', 'difficulty'],
-                    },
-                  },
-                },
-                required: ['topic', 'grade', 'difficulty', 'questionType', 'count'],
-              },
-            },
-          },
-          required: ['grade', 'matrix'],
-        },
-      },
+      config: matrixRequestConfig,
     },
-    { fallback: { grade: params.defaultGrade, matrix: [] }, maxFieldLen: 3000 }
+    {
+      fallback: { grade: params.defaultGrade, matrix: [] },
+      maxFieldLen: 3000,
+      salvageObjectArrayKey: 'matrix',
+      minSalvageCount: 1,
+      fastMode: true,
+      perAttemptTimeoutMs: Boolean(process.env.VERCEL) ? 20_000 : 34_000,
+      overallTimeoutMs: Boolean(process.env.VERCEL) ? 46_000 : 90_000,
+      ...(hasTextFallbackForMultimodal
+        ? {
+            textOnlyFallbackRequest: {
+              contents: textOnlyPrompt,
+              config: matrixRequestConfig,
+            },
+          }
+        : {}),
+    }
   );
 
   const validTypes: QuestionType[] = ['mcq', 'true_false', 'short_answer', 'essay'];

@@ -1418,32 +1418,77 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
     setError('');
     setNotice('');
     try {
+      let uploadBlob: Blob = file;
+      let uploadFileName = file.name;
+      let extractedRawText = '';
+
+      const lowerName = file.name.toLowerCase();
+      const isImage = file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(lowerName);
+      const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+
+      if (isImage && file.size > 1.2 * 1024 * 1024) {
+        setMatrixStatusNote('Đang tối ưu dung lượng ảnh ma trận để AI đọc nhanh hơn...');
+        const { compressImageBlobToMaxBytes } = await import('../lib/clientDocExtractor.ts');
+        const compressed = await compressImageBlobToMaxBytes(file, 1.2 * 1024 * 1024);
+        uploadBlob = compressed.blob;
+        if (compressed.mimeType === 'image/jpeg' && !/\.jpe?g$/i.test(uploadFileName)) {
+          uploadFileName = uploadFileName.replace(/\.[^.]+$/, '.jpg');
+        }
+      } else if (isPdf && file.size > 2.8 * 1024 * 1024) {
+        setMatrixStatusNote('Đang rút gọn tệp PDF ma trận để gửi nhanh lên máy chủ...');
+        const { prepareLargePdfForGemini } = await import('../lib/clientDocExtractor.ts');
+        const prepared = await prepareLargePdfForGemini(file, 'ma trận đặc tả đề kiểm tra toán');
+        uploadBlob = prepared.uploadBlob;
+        extractedRawText = prepared.extractedText || '';
+      }
+
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve((reader.result as string).split(',')[1] || '');
         reader.onerror = () => reject(new Error('Không thể đọc tệp từ máy tính.'));
-        reader.readAsDataURL(file);
+        reader.readAsDataURL(uploadBlob);
       });
-      const res = await apiFetch<{
+
+      type ParseMatrixResp = {
         matrix: MatrixRow[];
         examTitle?: string;
         grade?: GradeLevel;
         durationMinutes?: number;
         summaryNote?: string;
         tableCount?: number;
-      }>('/api/exams/parse-matrix', {
-        method: 'POST',
-        body: JSON.stringify({
-          fileName: file.name,
-          contentBase64: base64,
-          defaultGrade: examGrade,
-        }),
-      });
+      };
+
+      const callParseMatrix = () =>
+        apiFetch<ParseMatrixResp>('/api/exams/parse-matrix', {
+          method: 'POST',
+          body: JSON.stringify({
+            fileName: uploadFileName,
+            contentBase64: base64,
+            ...(extractedRawText ? { rawText: extractedRawText } : {}),
+            defaultGrade: examGrade,
+          }),
+        });
+
+      let res: ParseMatrixResp;
+      try {
+        setMatrixStatusNote(`Đang phân tích cấu trúc bảng ma trận từ "${file.name}"...`);
+        res = await callParseMatrix();
+      } catch (firstErr) {
+        const status = (firstErr as { status?: number })?.status;
+        if (status === 504 || status === 503 || status === 502) {
+          setMatrixStatusNote('Máy chủ AI hơi chậm ở lượt đầu — đang tự động thử lại lần 2...');
+          await new Promise((r) => setTimeout(r, 1200));
+          res = await callParseMatrix();
+        } else {
+          throw firstErr;
+        }
+      }
       applyParsedMatrixResponse(file.name, res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không đọc được file ma trận.');
     } finally {
       setMatrixLoading(false);
+      setMatrixStatusNote('');
       e.target.value = '';
     }
   };
@@ -1564,6 +1609,8 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       let checkpoint = loadExistingCheckpoint(matrixSignature);
       if (!checkpoint) {
         const targetGrades = new Set(matrixRows.map((r) => r.grade));
+        const poolById = new Map(allQuestionsPool.map((q) => [q.id, q]));
+        // Send compact metadata without heavy base64 images/visualSpecs so Vercel never rejects /prepare-matrix with 413
         const candidatePool = !strictMatrixMode
           ? allQuestionsPool
               .filter((q) => targetGrades.has(q.grade))
@@ -1575,17 +1622,13 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
                 topic: q.topic,
                 difficulty: q.difficulty,
                 questionType: q.questionType || 'mcq',
-                content: q.content,
+                content: (q.content || '').slice(0, 400),
                 options: q.options,
                 correctIndex: q.correctIndex,
                 trueFalseItems: q.trueFalseItems,
                 shortAnswer: q.shortAnswer,
                 points: q.points,
-                explanation: q.explanation,
-                visualSpec: q.visualSpec,
-                imageDataUrl: q.imageDataUrl,
-                solutionVisualSpec: q.solutionVisualSpec,
-                solutionImageDataUrl: q.solutionImageDataUrl,
+                explanation: '',
                 createdBy: q.createdBy,
                 createdByName: q.createdByName,
                 createdAt: q.createdAt,
@@ -1593,7 +1636,7 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
               }))
           : [];
 
-        const prep = await apiFetch<{
+        const rawPrep = await apiFetch<{
           matchedCount: number;
           matchedWithIndex: IndexedQuestionPair[];
           missingSlots: IndexedSlot[];
@@ -1606,6 +1649,15 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
             extraBankQuestions: candidatePool,
           }),
         });
+
+        // Re-hydrate matched questions with full local fields (images, visualSpec, explanation)
+        const prep = {
+          ...rawPrep,
+          matchedWithIndex: rawPrep.matchedWithIndex.map((pair) => {
+            const fullQ = poolById.get(pair.question.id);
+            return fullQ ? { ...pair, question: fullQ } : pair;
+          }),
+        };
 
         // Step 1: Split oversized single rows into safe per-call chunks
         const expandedSlots: IndexedSlot[] = [];

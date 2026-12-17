@@ -174,9 +174,10 @@ function parseWordTableToMarkdown(tblXml: string, tableNumber: number): string {
       }
 
       for (let k = 0; k < span; k++) {
-        // For horizontal spans in header/text cells, repeat the header text across spanned columns
-        // so AI can read exact column group membership (e.g., Nhiều lựa chọn | Nhiều lựa chọn | Nhiều lựa chọn)
-        rowCells.push(k === 0 ? cellText : cellText ? `← ${cellText}` : '');
+        // Repeat short column-group headers across horizontal spans so AI reads exact group membership
+        // (e.g., "Nhiều lựa chọn", "Đúng - Sai", "Tự luận"), but do NOT repeat long specification paragraphs
+        // across 5-10 columns (prevents massive prompt bloat and Vercel 504 timeouts!).
+        rowCells.push(k === 0 ? cellText : cellText && cellText.length <= 42 ? `← ${cellText}` : '');
       }
       colIdx += span;
     }
@@ -188,7 +189,18 @@ function parseWordTableToMarkdown(tblXml: string, tableNumber: number): string {
 
   if (grid.length === 0) return '';
 
-  const maxCols = Math.max(...grid.map((r) => r.length));
+  // Trim completely empty trailing columns across all rows in the table
+  let maxCols = 0;
+  for (const row of grid) {
+    for (let i = row.length - 1; i >= 0; i -= 1) {
+      if (row[i] && row[i].length > 0) {
+        if (i + 1 > maxCols) maxCols = i + 1;
+        break;
+      }
+    }
+  }
+  if (maxCols === 0) return '';
+
   const lines: string[] = [];
   lines.push(`\n=== BẢNG #${tableNumber} (${grid.length} dòng × ${maxCols} cột) ===`);
   grid.forEach((row, rIdx) => {
@@ -265,7 +277,10 @@ function excelCellToString(cell: ExcelJS.Cell): string {
  * resolving all merged cells (horizontal & vertical) cleanly.
  */
 async function extractXlsxWithTables(buffer: Buffer): Promise<{ text: string; tableCount: number }> {
-  const wb = new ExcelJS.Workbook();
+  const WorkbookCtor =
+    ExcelJS?.Workbook ??
+    (ExcelJS as unknown as { default?: typeof ExcelJS })?.default?.Workbook;
+  const wb = new WorkbookCtor();
   await wb.xlsx.load(buffer as unknown as ArrayBuffer);
 
   const sections: string[] = [];
@@ -281,7 +296,14 @@ async function extractXlsxWithTables(buffer: Buffer): Promise<{ text: string; ta
       const row = ws.getRow(r);
       const cells: string[] = [];
       for (let c = 1; c <= colCount; c++) {
-        cells.push(escapeMarkdownCell(excelCellToString(row.getCell(c))));
+        const cell = row.getCell(c);
+        const rawText = escapeMarkdownCell(excelCellToString(cell));
+        const isHorizontalContinuation =
+          cell.isMerged &&
+          cell.master &&
+          Number(cell.master.col) !== c &&
+          Number(cell.master.row) === r;
+        cells.push(isHorizontalContinuation && rawText.length > 42 ? '' : rawText);
       }
       if (cells.some((x) => x.length > 0)) {
         rows.push(cells);
@@ -289,10 +311,20 @@ async function extractXlsxWithTables(buffer: Buffer): Promise<{ text: string; ta
     }
 
     if (rows.length > 0) {
+      let maxNonEmptyCol = 0;
+      for (const r of rows) {
+        for (let i = r.length - 1; i >= 0; i -= 1) {
+          if (r[i]) {
+            if (i + 1 > maxNonEmptyCol) maxNonEmptyCol = i + 1;
+            break;
+          }
+        }
+      }
+      if (maxNonEmptyCol === 0) return;
       tableCount++;
-      sections.push(`\n=== SHEET "${ws.name}" (${rows.length} dòng × ${colCount} cột) ===`);
+      sections.push(`\n=== SHEET "${ws.name}" (${rows.length} dòng × ${maxNonEmptyCol} cột) ===`);
       rows.forEach((r, idx) => {
-        sections.push(`| Dòng ${idx + 1} | ${r.join(' | ')} |`);
+        sections.push(`| Dòng ${idx + 1} | ${r.slice(0, maxNonEmptyCol).join(' | ')} |`);
       });
     }
   });
