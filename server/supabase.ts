@@ -821,7 +821,12 @@ async function reconcileTable(
   const keepIds = new Set(rows.map((r) => String(r[idColumn])));
   const staleIds = ((existingRows ?? []) as unknown as Array<Record<string, unknown>>)
     .map((r) => String(r[idColumn]))
-    .filter((id) => !keepIds.has(id));
+    .filter((id) => {
+      if (keepIds.has(id)) return false;
+      // Preserve per-room online exam question snapshots managed separately via room sync/delete helpers
+      if (table === 'app_settings' && id.startsWith('exam_room_questions_')) return false;
+      return true;
+    });
 
   const DELETE_CHUNK = 150;
   for (let i = 0; i < staleIds.length; i += DELETE_CHUNK) {
@@ -1339,5 +1344,137 @@ export async function syncOnlineExamMutationToSupabase(
       'Supabase online-exam sync error:',
       err instanceof Error ? err.message : String(err)
     );
+  }
+}
+
+const ROOM_QUESTIONS_KEY_PREFIX = 'exam_room_questions_';
+
+function getRoomQuestionsSettingKey(roomId: string): string {
+  const safeId = roomId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  return `${ROOM_QUESTIONS_KEY_PREFIX}${safeId}`;
+}
+
+export async function saveOnlineExamRoomQuestionsToSupabase(
+  roomId: string,
+  questions: Question[]
+): Promise<boolean> {
+  const client = getServerSupabaseClient();
+  if (!client || !roomId || questions.length === 0) return false;
+  try {
+    const key = getRoomQuestionsSettingKey(roomId);
+    const { error } = await client.from('app_settings').upsert(
+      {
+        key,
+        data: questions,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.warn('Supabase room questions save warning:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      'Supabase room questions save error:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
+export async function fetchOnlineExamRoomQuestionsFromSupabase(
+  roomId: string,
+  questionIds?: string[],
+  examId?: string
+): Promise<Question[]> {
+  const client = getServerSupabaseClient();
+  if (!client) return [];
+  try {
+    if (roomId) {
+      const key = getRoomQuestionsSettingKey(roomId);
+      const { data: snapRow, error: snapErr } = await client
+        .from('app_settings')
+        .select('data')
+        .eq('key', key)
+        .maybeSingle();
+      if (!snapErr && snapRow && Array.isArray((snapRow as { data?: unknown }).data)) {
+        const list = ((snapRow as { data: Question[] }).data || []).filter(
+          (q): q is Question => Boolean(q && q.id && q.content)
+        );
+        if (list.length > 0) return list;
+      }
+    }
+
+    let lookupIds = Array.isArray(questionIds) ? questionIds.filter(Boolean).slice(0, 120) : [];
+
+    if (lookupIds.length > 0) {
+      const { data: qRows, error: qErr } = await client
+        .from('questions')
+        .select('id, data')
+        .in('id', lookupIds);
+      if (!qErr && Array.isArray(qRows) && qRows.length > 0) {
+        const map = new Map<string, Question>();
+        for (const row of qRows) {
+          const item = (row as { data?: Question }).data;
+          if (item && item.id) map.set(item.id, item);
+        }
+        const ordered = lookupIds
+          .map((id) => map.get(id))
+          .filter((q): q is Question => Boolean(q));
+        if (ordered.length > 0) return ordered;
+      }
+    }
+
+    if (examId) {
+      const { data: exRow, error: exErr } = await client
+        .from('exams')
+        .select('data')
+        .eq('id', examId)
+        .maybeSingle();
+      if (!exErr && exRow) {
+        const exam = (exRow as { data?: Exam }).data;
+        const examQIds = Array.isArray(exam?.questionIds)
+          ? exam.questionIds.filter(Boolean).slice(0, 120)
+          : [];
+        if (examQIds.length > 0) {
+          lookupIds = examQIds;
+          const { data: qRows, error: qErr } = await client
+            .from('questions')
+            .select('id, data')
+            .in('id', lookupIds);
+          if (!qErr && Array.isArray(qRows) && qRows.length > 0) {
+            const map = new Map<string, Question>();
+            for (const row of qRows) {
+              const item = (row as { data?: Question }).data;
+              if (item && item.id) map.set(item.id, item);
+            }
+            return lookupIds
+              .map((id) => map.get(id))
+              .filter((q): q is Question => Boolean(q));
+          }
+        }
+      }
+    }
+
+    return [];
+  } catch (err) {
+    console.warn(
+      'Supabase room questions fetch error:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return [];
+  }
+}
+
+export async function deleteOnlineExamRoomQuestionsFromSupabase(roomId: string): Promise<void> {
+  const client = getServerSupabaseClient();
+  if (!client || !roomId) return;
+  try {
+    const key = getRoomQuestionsSettingKey(roomId);
+    await client.from('app_settings').delete().eq('key', key);
+  } catch {
+    // Ignore cleanup errors
   }
 }

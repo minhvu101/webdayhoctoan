@@ -13,11 +13,14 @@ import {
 } from './server/db.ts';
 import {
   checkSupabaseStatus,
+  deleteOnlineExamRoomQuestionsFromSupabase,
   fetchOnlineExamDataFromSupabase,
+  fetchOnlineExamRoomQuestionsFromSupabase,
   flushAutoSyncNow,
   hydrateDbFromSupabaseOnBoot,
   pullDbFromSupabase,
   pushDbToSupabase,
+  saveOnlineExamRoomQuestionsToSupabase,
   scheduleAutoSyncToSupabase,
   SUPABASE_SCHEMA_SQL,
   syncOnlineExamMutationToSupabase,
@@ -4302,8 +4305,104 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ rooms });
   });
 
+  const sanitizeSnapshotQuestions = (
+    raw: unknown,
+    fallbackCreatorId: string,
+    fallbackCreatorName: string
+  ): Question[] => {
+    if (!Array.isArray(raw)) return [];
+    const safeList: Question[] = [];
+    for (const item of raw.slice(0, 120)) {
+      if (!item || typeof item !== 'object') continue;
+      const q = item as Partial<Question>;
+      const id = typeof q.id === 'string' && q.id.trim() ? q.id.trim().slice(0, 128) : '';
+      const content = typeof q.content === 'string' ? q.content.slice(0, 6000) : '';
+      if (!id || !content) continue;
+      const qType: Question['questionType'] =
+        q.questionType === 'true_false' ||
+        q.questionType === 'short_answer' ||
+        q.questionType === 'essay'
+          ? q.questionType
+          : 'mcq';
+      const grade: GradeLevel = q.grade === '10' || q.grade === '11' ? q.grade : '12';
+      const difficulty: Question['difficulty'] =
+        q.difficulty === 'Nhận biết' ||
+        q.difficulty === 'Thông hiểu' ||
+        q.difficulty === 'Vận dụng' ||
+        q.difficulty === 'Vận dụng cao'
+          ? q.difficulty
+          : 'Thông hiểu';
+      const opts = Array.isArray(q.options) ? q.options : ['', '', '', ''];
+      const options: [string, string, string, string] = [
+        String(opts[0] ?? '').slice(0, 1500),
+        String(opts[1] ?? '').slice(0, 1500),
+        String(opts[2] ?? '').slice(0, 1500),
+        String(opts[3] ?? '').slice(0, 1500),
+      ];
+      const safeQ: Question = {
+        id,
+        grade,
+        chapter: String(q.chapter || 'Chuyên đề Toán THPT').slice(0, 200),
+        topic: String(q.topic || 'Tổng hợp').slice(0, 200),
+        difficulty,
+        questionType: qType,
+        content,
+        options,
+        correctIndex: Math.min(Math.max(Math.round(Number(q.correctIndex ?? 0)), 0), 3),
+        explanation: String(q.explanation || '').slice(0, 6000),
+        createdBy: typeof q.createdBy === 'string' && q.createdBy ? q.createdBy.slice(0, 128) : fallbackCreatorId,
+        createdByName:
+          typeof q.createdByName === 'string' && q.createdByName
+            ? q.createdByName.slice(0, 120)
+            : fallbackCreatorName,
+        createdAt:
+          typeof q.createdAt === 'string' && !Number.isNaN(Date.parse(q.createdAt))
+            ? q.createdAt
+            : new Date().toISOString(),
+      };
+      if (q.source) safeQ.source = String(q.source).slice(0, 160);
+      if (qType === 'true_false' && Array.isArray(q.trueFalseItems) && q.trueFalseItems.length >= 4) {
+        safeQ.trueFalseItems = [
+          { text: String(q.trueFalseItems[0]?.text || '').slice(0, 1000), isTrue: Boolean(q.trueFalseItems[0]?.isTrue) },
+          { text: String(q.trueFalseItems[1]?.text || '').slice(0, 1000), isTrue: Boolean(q.trueFalseItems[1]?.isTrue) },
+          { text: String(q.trueFalseItems[2]?.text || '').slice(0, 1000), isTrue: Boolean(q.trueFalseItems[2]?.isTrue) },
+          { text: String(q.trueFalseItems[3]?.text || '').slice(0, 1000), isTrue: Boolean(q.trueFalseItems[3]?.isTrue) },
+        ];
+      }
+      if (qType === 'short_answer' && typeof q.shortAnswer === 'string') {
+        safeQ.shortAnswer = q.shortAnswer.slice(0, 160);
+      }
+      if (typeof q.points === 'number' && Number.isFinite(q.points) && q.points >= 0 && q.points <= 10) {
+        safeQ.points = Number(q.points.toFixed(2));
+      }
+      if (q.visualSpec && typeof q.visualSpec === 'object' && q.visualSpec.kind) {
+        safeQ.visualSpec = q.visualSpec;
+      }
+      if (
+        typeof q.imageDataUrl === 'string' &&
+        (q.imageDataUrl.startsWith('data:image/') || q.imageDataUrl.startsWith('https://')) &&
+        q.imageDataUrl.length <= 350_000
+      ) {
+        safeQ.imageDataUrl = q.imageDataUrl;
+      }
+      if (q.solutionVisualSpec && typeof q.solutionVisualSpec === 'object' && q.solutionVisualSpec.kind) {
+        safeQ.solutionVisualSpec = q.solutionVisualSpec;
+      }
+      if (
+        typeof q.solutionImageDataUrl === 'string' &&
+        (q.solutionImageDataUrl.startsWith('data:image/') ||
+          q.solutionImageDataUrl.startsWith('https://')) &&
+        q.solutionImageDataUrl.length <= 350_000
+      ) {
+        safeQ.solutionImageDataUrl = q.solutionImageDataUrl;
+      }
+      safeList.push(safeQ);
+    }
+    return safeList;
+  };
+
   app.post('/api/exam-rooms', requireTeacher, async (req: AuthedRequest, res) => {
-    const body = (req.body || {}) as Partial<OnlineExamRoom>;
+    const body = (req.body || {}) as Partial<OnlineExamRoom> & { questionsSnapshot?: unknown };
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
 
@@ -4381,8 +4480,141 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       db.onlineExamRooms.unshift(room);
     }
     await syncOnlineExamMutationToSupabase(db, { upsertRoom: room });
+
+    const sanitizedSnapshot = sanitizeSnapshotQuestions(
+      body.questionsSnapshot,
+      req.user!.id,
+      req.user!.name
+    );
+    if (sanitizedSnapshot.length > 0) {
+      db.onlineExamRoomQuestions = db.onlineExamRoomQuestions ?? {};
+      db.onlineExamRoomQuestions[room.id] = sanitizedSnapshot;
+      await saveOnlineExamRoomQuestionsToSupabase(room.id, sanitizedSnapshot);
+    }
+
     saveDbLocalOnly(db);
-    res.status(201).json({ room });
+    res.status(201).json({ room, snapshotSavedCount: sanitizedSnapshot.length });
+  });
+
+  app.get('/api/exam-rooms/:roomId/questions', requireAuth, async (req: AuthedRequest, res) => {
+    const roomId = String(req.params.roomId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{3,128}$/.test(roomId)) {
+      res.status(400).json({ error: 'Mã phòng thi không hợp lệ.' });
+      return;
+    }
+
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    db.onlineExamRoomQuestions = db.onlineExamRoomQuestions ?? {};
+
+    const qIdsParam =
+      typeof req.query.questionIds === 'string' && req.query.questionIds.trim()
+        ? req.query.questionIds
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => /^[a-zA-Z0-9_-]{2,128}$/.test(s))
+            .slice(0, 120)
+        : [];
+    const examIdParam =
+      typeof req.query.examId === 'string' && /^[a-zA-Z0-9_-]{2,128}$/.test(req.query.examId.trim())
+        ? req.query.examId.trim()
+        : '';
+
+    const localSnapshot = db.onlineExamRoomQuestions[roomId];
+    if (Array.isArray(localSnapshot) && localSnapshot.length > 0) {
+      res.json({ questions: localSnapshot, source: 'room_snapshot' });
+      return;
+    }
+
+    let room = db.onlineExamRooms.find((r) => r.id === roomId);
+    if (!room && IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+        room = db.onlineExamRooms.find((r) => r.id === roomId);
+      }
+    }
+
+    const lookupQuestionIds =
+      room?.questionIds && room.questionIds.length > 0 ? room.questionIds : qIdsParam;
+    const lookupExamId = room?.examId || examIdParam;
+
+    const qMap = new Map(db.questions.map((q) => [q.id, q]));
+    if (lookupQuestionIds.length > 0) {
+      const fromLocalBank = lookupQuestionIds
+        .map((id) => qMap.get(id))
+        .filter((q): q is Question => Boolean(q));
+      if (fromLocalBank.length > 0 && fromLocalBank.length >= lookupQuestionIds.length) {
+        res.json({ questions: fromLocalBank, source: 'local_bank' });
+        return;
+      }
+    }
+
+    const remoteQuestions = await fetchOnlineExamRoomQuestionsFromSupabase(
+      roomId,
+      lookupQuestionIds,
+      lookupExamId
+    );
+    if (remoteQuestions.length > 0) {
+      db.onlineExamRoomQuestions[roomId] = remoteQuestions;
+      saveDbLocalOnly(db);
+      res.json({ questions: remoteQuestions, source: 'supabase' });
+      return;
+    }
+
+    // Partial local bank fallback if Supabase did not return anything
+    if (lookupQuestionIds.length > 0) {
+      const partial = lookupQuestionIds
+        .map((id) => qMap.get(id))
+        .filter((q): q is Question => Boolean(q));
+      if (partial.length > 0) {
+        res.json({ questions: partial, source: 'local_partial' });
+        return;
+      }
+    }
+
+    res.json({ questions: [], source: 'empty' });
+  });
+
+  app.post('/api/exam-rooms/:roomId/sync-questions', requireTeacher, async (req: AuthedRequest, res) => {
+    const roomId = String(req.params.roomId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{3,128}$/.test(roomId)) {
+      res.status(400).json({ error: 'Mã phòng thi không hợp lệ.' });
+      return;
+    }
+
+    const db = getDb();
+    db.onlineExamRooms = db.onlineExamRooms ?? [];
+    db.onlineExamRoomQuestions = db.onlineExamRoomQuestions ?? {};
+
+    let room = db.onlineExamRooms.find((r) => r.id === roomId);
+    if (!room && IS_VERCEL) {
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        db.onlineExamRooms = remote.rooms;
+        db.onlineExamAttempts = remote.attempts;
+        room = db.onlineExamRooms.find((r) => r.id === roomId);
+      }
+    }
+
+    const isAdminUser = req.user!.email?.toLowerCase() === 'minhvu101@gmail.com';
+    if (room && room.createdBy !== req.user!.id && !isAdminUser) {
+      res.status(403).json({ error: 'Chỉ giáo viên tạo phòng mới có quyền đồng bộ câu hỏi.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { questions?: unknown };
+    const sanitized = sanitizeSnapshotQuestions(body.questions, req.user!.id, req.user!.name);
+    if (sanitized.length === 0) {
+      res.status(400).json({ error: 'Không có câu hỏi hợp lệ để đồng bộ.' });
+      return;
+    }
+
+    db.onlineExamRoomQuestions[roomId] = sanitized;
+    const savedRemote = await saveOnlineExamRoomQuestionsToSupabase(roomId, sanitized);
+    saveDbLocalOnly(db);
+    res.json({ ok: true, count: sanitized.length, supabaseSynced: savedRemote });
   });
 
   app.patch('/api/exam-rooms/:roomId', requireTeacher, async (req: AuthedRequest, res) => {
@@ -4453,7 +4685,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
     const [removed] = db.onlineExamRooms.splice(idx, 1);
     db.onlineExamAttempts = db.onlineExamAttempts.filter((a) => a.roomId !== removed.id);
+    if (db.onlineExamRoomQuestions) {
+      delete db.onlineExamRoomQuestions[removed.id];
+    }
     await syncOnlineExamMutationToSupabase(db, { deleteRoomId: removed.id });
+    await deleteOnlineExamRoomQuestionsFromSupabase(removed.id);
     saveDbLocalOnly(db);
     res.json({ ok: true });
   });
@@ -4589,9 +4825,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     }
 
     const qMap = new Map(db.questions.map((q) => [q.id, q]));
-    const roomQuestions = room.questionIds
+    let roomQuestions = room.questionIds
       .map((id) => qMap.get(id))
       .filter((q): q is Question => Boolean(q));
+    if (roomQuestions.length === 0 && db.onlineExamRoomQuestions?.[room.id]?.length) {
+      roomQuestions = db.onlineExamRoomQuestions[room.id];
+    }
 
     const answers = body.answers || {};
     const gradeRes =

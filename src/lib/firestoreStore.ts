@@ -224,6 +224,40 @@ export async function listFirestoreQuestions(): Promise<Question[]> {
   });
 }
 
+export async function getFirestoreQuestionsByIds(ids: string[]): Promise<Question[]> {
+  const uniqueIds = Array.from(new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))).slice(0, 120);
+  if (uniqueIds.length === 0 || isFirestoreQuotaCircuitOpen()) return [];
+
+  const results = new Map<string, Question>();
+  const CONCURRENCY = 6;
+  let index = 0;
+
+  const worker = async () => {
+    while (index < uniqueIds.length && !isFirestoreQuotaCircuitOpen()) {
+      const currentIdx = index++;
+      const qId = uniqueIds[currentIdx];
+      try {
+        const fetched = await cachedRead<Question | null>(`question:${qId}`, 600_000, async () => {
+          const snap = await getDoc(doc(db, 'questions', qId));
+          if (!snap.exists()) return null;
+          const data = snap.data();
+          return {
+            ...(data as Omit<Question, 'createdAt'>),
+            id: snap.id,
+            createdAt: tsToIso(data.createdAt),
+          };
+        });
+        if (fetched) results.set(qId, fetched);
+      } catch {
+        // Stop early if quota circuit trips; otherwise skip missing doc
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uniqueIds.length) }, () => worker()));
+  return uniqueIds.map((id) => results.get(id)).filter((q): q is Question => Boolean(q));
+}
+
 export async function saveFirestoreQuestion(
   q: Omit<Question, 'id' | 'createdAt'>
 ): Promise<Question> {
@@ -534,6 +568,24 @@ export async function listFirestoreExams(): Promise<Exam[]> {
       handleFirestoreError(error, OperationType.LIST, path);
     }
   });
+}
+
+export async function getFirestoreExamById(examId: string): Promise<Exam | null> {
+  if (!examId || isFirestoreQuotaCircuitOpen()) return null;
+  try {
+    return await cachedRead<Exam | null>(`exam:${examId}`, 600_000, async () => {
+      const snap = await getDoc(doc(db, 'exams', examId));
+      if (!snap.exists()) return null;
+      const data = snap.data();
+      return {
+        ...(data as Omit<Exam, 'createdAt'>),
+        id: snap.id,
+        createdAt: tsToIso(data.createdAt),
+      };
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function saveFirestoreExam(

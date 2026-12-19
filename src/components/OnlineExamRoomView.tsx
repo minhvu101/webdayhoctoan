@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -35,6 +35,8 @@ import {
 import {
   clearFirestoreExamRoomCache,
   deleteFirestoreExamRoom,
+  getFirestoreExamById,
+  getFirestoreQuestionsByIds,
   gradeFirestoreExamRoomAttempt,
   listFirestoreExamRoomAttemptsForStudent,
   listFirestoreExamRoomAttemptsForTeacher,
@@ -112,6 +114,36 @@ function mergeRoomAttempts(
     }
   }
   return Array.from(deduped.values()).sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
+}
+
+function compactQuestionsForBackup(questions: Question[]): Question[] {
+  const cleaned = questions.map((q) => {
+    const next: Question = { ...q };
+    if (typeof next.imageDataUrl === 'string' && next.imageDataUrl.length > 320_000) {
+      delete next.imageDataUrl;
+    }
+    if (
+      typeof next.solutionImageDataUrl === 'string' &&
+      next.solutionImageDataUrl.length > 320_000
+    ) {
+      delete next.solutionImageDataUrl;
+    }
+    return next;
+  });
+  // Keep payload comfortably under Vercel's 4.5MB serverless request limit
+  try {
+    if (JSON.stringify(cleaned).length > 2_400_000) {
+      return cleaned.map((q) => {
+        const light: Question = { ...q };
+        delete light.imageDataUrl;
+        delete light.solutionImageDataUrl;
+        return light;
+      });
+    }
+  } catch {
+    return cleaned;
+  }
+  return cleaned;
 }
 
 export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
@@ -196,8 +228,12 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   // Active Taking / Review Session
   const [activeSession, setActiveSession] = useState<{
     room: EnrichedExamRoom;
+    questions?: Question[];
     reviewAttempt?: OnlineExamAttempt | null;
   } | null>(null);
+  const [enteringRoomId, setEnteringRoomId] = useState<string | null>(null);
+  const [loadedRoomQuestions, setLoadedRoomQuestions] = useState<Record<string, Question[]>>({});
+  const syncedRoomQuestionsRef = useRef<Set<string>>(new Set());
 
   // Student Access Code Gate Modal
   const [codeGateRoom, setCodeGateRoom] = useState<EnrichedExamRoom | null>(null);
@@ -232,15 +268,111 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
   const resolveRoomQuestions = useCallback(
     (room: OnlineExamRoom): Question[] => {
+      const cachedForRoom = loadedRoomQuestions[room.id] || [];
       const fromIds = room.questionIds
         .map((id) => questionMap.get(id))
         .filter((q): q is Question => Boolean(q));
-      if (fromIds.length > 0) return fromIds;
       const matchedExam = availableExams.find((ex) => ex.id === room.examId);
-      if (matchedExam?.questions?.length) return matchedExam.questions;
-      return [];
+      const fromExam = matchedExam?.questions?.length ? matchedExam.questions : [];
+
+      let best = fromIds;
+      if (cachedForRoom.length > best.length) best = cachedForRoom;
+      if (fromExam.length > best.length) best = fromExam;
+      return best;
     },
-    [questionMap, availableExams]
+    [questionMap, availableExams, loadedRoomQuestions]
+  );
+
+  const ensureRoomQuestionsLoaded = useCallback(
+    async (room: OnlineExamRoom): Promise<Question[]> => {
+      const localQs = resolveRoomQuestions(room);
+      const targetCount = room.questionIds.length;
+      if (localQs.length > 0 && (targetCount === 0 || localQs.length >= targetCount)) {
+        return localQs;
+      }
+
+      const mergedById = new Map<string, Question>();
+      for (const q of localQs) mergedById.set(q.id, q);
+
+      // 1. Fetch from Express / Supabase room snapshot & backup bank (works even when Firestore quota is hit!)
+      try {
+        const params = new URLSearchParams();
+        if (room.examId) params.set('examId', room.examId);
+        if (room.questionIds.length > 0) {
+          params.set('questionIds', room.questionIds.slice(0, 100).join(','));
+        }
+        const qsUrl = `/api/exam-rooms/${encodeURIComponent(room.id)}/questions${
+          params.toString() ? `?${params.toString()}` : ''
+        }`;
+        const apiRes = await apiFetch<{ questions?: Question[] }>(qsUrl);
+        for (const q of apiRes.questions || []) {
+          if (q && q.id) mergedById.set(q.id, q);
+        }
+      } catch {
+        // Continue to Firestore direct fallback
+      }
+
+      const orderedAfterApi =
+        room.questionIds.length > 0
+          ? room.questionIds.map((id) => mergedById.get(id)).filter((q): q is Question => Boolean(q))
+          : Array.from(mergedById.values());
+
+      let fetchedFromFirestore = false;
+      // 2. Direct Firestore single-doc get fallback for any missing IDs (bypasses limit(120) truncation!)
+      if (
+        auth.currentUser &&
+        !isFirestoreQuotaCircuitOpen() &&
+        (orderedAfterApi.length === 0 || (targetCount > 0 && orderedAfterApi.length < targetCount))
+      ) {
+        let lookupIds = room.questionIds.filter((id) => !mergedById.has(id));
+        if (lookupIds.length === 0 && room.examId && orderedAfterApi.length === 0) {
+          const examDoc = await getFirestoreExamById(room.examId);
+          if (examDoc?.questionIds?.length) {
+            lookupIds = examDoc.questionIds.filter((id) => !mergedById.has(id));
+          }
+        }
+        if (lookupIds.length > 0) {
+          const fsQs = await getFirestoreQuestionsByIds(lookupIds);
+          if (fsQs.length > 0) {
+            fetchedFromFirestore = true;
+            for (const q of fsQs) mergedById.set(q.id, q);
+          }
+        }
+      }
+
+      const finalQuestions =
+        room.questionIds.length > 0
+          ? (() => {
+              const ordered = room.questionIds
+                .map((id) => mergedById.get(id))
+                .filter((q): q is Question => Boolean(q));
+              return ordered.length > 0 ? ordered : Array.from(mergedById.values());
+            })()
+          : Array.from(mergedById.values());
+
+      if (finalQuestions.length > 0) {
+        setLoadedRoomQuestions((prev) => ({
+          ...prev,
+          [room.id]: finalQuestions,
+        }));
+
+        // If teacher's browser pulled missing questions from Firestore, opportunistically back them up to Supabase
+        if (isTeacher && fetchedFromFirestore && !syncedRoomQuestionsRef.current.has(room.id)) {
+          syncedRoomQuestionsRef.current.add(room.id);
+          void apiFetch(`/api/exam-rooms/${encodeURIComponent(room.id)}/sync-questions`, {
+            method: 'POST',
+            body: JSON.stringify({
+              questions: compactQuestionsForBackup(finalQuestions),
+            }),
+          }).catch(() => {
+            syncedRoomQuestionsRef.current.delete(room.id);
+          });
+        }
+      }
+
+      return finalQuestions;
+    },
+    [resolveRoomQuestions, isTeacher]
   );
 
   const loadRooms = useCallback(async (forceRetry = false) => {
@@ -249,6 +381,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     if (forceRetry) {
       resetFirestoreQuotaCircuit();
       clearFirestoreExamRoomCache();
+      syncedRoomQuestionsRef.current.clear();
     }
     let apiFailed = false;
     let fsFailed = false;
@@ -413,6 +546,69 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     void loadRooms();
   }, [loadRooms, user?.id, fbAuthState.ready, fbAuthState.uid]);
 
+  // Self-heal existing rooms (like 11A3) in Supabase as soon as the teacher opens this view
+  useEffect(() => {
+    if (!isTeacher || rooms.length === 0) return;
+    const uid = auth.currentUser?.uid || user?.id;
+    const candidates = rooms
+      .filter(
+        (r) =>
+          (r.createdBy === uid || isAdmin) &&
+          !syncedRoomQuestionsRef.current.has(r.id)
+      )
+      .slice(0, 8);
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const room of candidates) {
+        if (cancelled) break;
+        if (syncedRoomQuestionsRef.current.has(room.id)) continue;
+        syncedRoomQuestionsRef.current.add(room.id);
+        const resolved = await ensureRoomQuestionsLoaded(room).catch(() => [] as Question[]);
+        if (cancelled || resolved.length === 0) continue;
+        // Also ensure room metadata exists on Express/Supabase backup
+        await apiFetch('/api/exam-rooms', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: room.id,
+            title: room.title,
+            category: room.category,
+            mode: room.mode,
+            grade: room.grade,
+            targetClass: room.targetClass,
+            termLabel: room.termLabel,
+            examId: room.examId,
+            examTitle: room.examTitle,
+            questionIds: room.questionIds,
+            durationMinutes: room.durationMinutes,
+            accessCode: room.accessCode,
+            shuffleQuestions: room.shuffleQuestions,
+            shuffleOptions: room.shuffleOptions,
+            allowRetake: room.allowRetake,
+            showSolutionsAfterSubmit: room.showSolutionsAfterSubmit,
+            detectTabSwitch: room.detectTabSwitch,
+            status: room.status,
+            scheduledStartAt: room.scheduledStartAt,
+            scheduledEndAt: room.scheduledEndAt,
+            startedAt: room.startedAt,
+            instructions: room.instructions,
+            createdBy: room.createdBy,
+            createdByName: room.createdByName,
+            createdAt: room.createdAt,
+            questionsSnapshot: compactQuestionsForBackup(resolved),
+          }),
+        }).catch(() => {
+          syncedRoomQuestionsRef.current.delete(room.id);
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isTeacher, isAdmin, user?.id, rooms, ensureRoomQuestionsLoaded]);
+
   // Preset helper when teacher switches hall category inside Create Modal
   const applyCategoryDefaults = (cat: OnlineExamCategory) => {
     setFormCategory(cat);
@@ -517,6 +713,13 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       createdByName: user.name,
     };
 
+    const chosenExamQuestionMap = new Map<string, Question>();
+    for (const q of chosenExam.questions || []) chosenExamQuestionMap.set(q.id, q);
+    const resolvedChosenQuestions = qIds
+      .map((id) => chosenExamQuestionMap.get(id) || questionMap.get(id))
+      .filter((q): q is Question => Boolean(q));
+    const questionsSnapshot = compactQuestionsForBackup(resolvedChosenQuestions);
+
     setCreatingRoom(true);
     setCreateError('');
     try {
@@ -524,10 +727,10 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
         try {
           created = await saveFirestoreExamRoom(roomInput);
-          // Mirror immediately to Express + Supabase backup so rooms survive Firebase quota & Vercel cold starts
+          // Mirror immediately to Express + Supabase backup with full question snapshot so students never hit missing questions
           await apiFetch('/api/exam-rooms', {
             method: 'POST',
-            body: JSON.stringify(created),
+            body: JSON.stringify({ ...created, questionsSnapshot }),
           }).catch(() => undefined);
         } catch {
           // Firestore unavailable or daily quota exceeded — fall back directly to Express + Supabase
@@ -537,9 +740,17 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       if (!created) {
         const res = await apiFetch<{ room: OnlineExamRoom }>('/api/exam-rooms', {
           method: 'POST',
-          body: JSON.stringify(roomInput),
+          body: JSON.stringify({ ...roomInput, questionsSnapshot }),
         });
         created = res.room;
+      }
+
+      if (resolvedChosenQuestions.length > 0) {
+        syncedRoomQuestionsRef.current.add(created.id);
+        setLoadedRoomQuestions((prev) => ({
+          ...prev,
+          [created!.id]: resolvedChosenQuestions,
+        }));
       }
 
       setRooms((prev) => {
@@ -689,7 +900,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     }
   };
 
-  const handleEnterRoomAsStudent = (
+  const handleEnterRoomAsStudent = async (
     room: EnrichedExamRoom,
     reviewAttempt: OnlineExamAttempt | null = null
   ) => {
@@ -697,45 +908,66 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       onOpenAuth('register', 'student');
       return;
     }
-    const qs = resolveRoomQuestions(room);
-    if (qs.length === 0) {
-      showToast({
-        variant: 'error',
-        title: 'Không tìm thấy câu hỏi của đề thi',
-        description: 'Đề gốc có thể đã bị xóa khỏi Ngân hàng đề.',
-      });
-      return;
-    }
+    if (enteringRoomId === room.id) return;
 
-    if (reviewAttempt) {
-      setActiveSession({ room, reviewAttempt });
-      return;
-    }
+    if (!reviewAttempt) {
+      if (room.status === 'waiting') {
+        showToast({
+          variant: 'info',
+          title: 'Phòng thi đang ở trạng thái chờ',
+          description: 'Em vui lòng đợi thầy/cô bấm "Bắt đầu làm bài" rồi nhấn Làm mới nhé.',
+        });
+        return;
+      }
 
-    if (room.status === 'waiting') {
-      showToast({
-        variant: 'info',
-        title: 'Phòng thi đang ở trạng thái chờ',
-        description: 'Em vui lòng đợi thầy/cô bấm "Bắt đầu làm bài" rồi nhấn Làm mới nhé.',
-      });
-      return;
-    }
-
-    if (room.status === 'closed') {
-      if (room.myAttempts.length > 0) {
-        setActiveSession({ room, reviewAttempt: room.myAttempts[room.myAttempts.length - 1] });
-      } else {
+      if (room.status === 'closed' && room.myAttempts.length === 0) {
         showToast({
           variant: 'info',
           title: 'Phòng thi đã đóng',
           description: 'Phòng thi này đã hết thời gian nhận bài.',
         });
+        return;
       }
+    }
+
+    setEnteringRoomId(room.id);
+    let qs: Question[] = [];
+    try {
+      qs = await ensureRoomQuestionsLoaded(room);
+    } finally {
+      setEnteringRoomId(null);
+    }
+
+    if (qs.length === 0) {
+      showToast({
+        variant: 'error',
+        title: 'Chưa tải được câu hỏi của đề thi',
+        description:
+          'Vui lòng bấm "Làm mới" hoặc nhờ thầy/cô mở lại trang Phòng Thi Trực Tuyến 1 lần để đồng bộ đề thi lên máy chủ dự phòng.',
+      });
+      return;
+    }
+
+    if (reviewAttempt) {
+      setActiveSession({ room, questions: qs, reviewAttempt });
+      return;
+    }
+
+    if (room.status === 'closed') {
+      setActiveSession({
+        room,
+        questions: qs,
+        reviewAttempt: room.myAttempts[room.myAttempts.length - 1],
+      });
       return;
     }
 
     if (!room.allowRetake && room.myAttempts.length > 0) {
-      setActiveSession({ room, reviewAttempt: room.myAttempts[room.myAttempts.length - 1] });
+      setActiveSession({
+        room,
+        questions: qs,
+        reviewAttempt: room.myAttempts[room.myAttempts.length - 1],
+      });
       return;
     }
 
@@ -746,7 +978,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       return;
     }
 
-    setActiveSession({ room, reviewAttempt: null });
+    setActiveSession({ room, questions: qs, reviewAttempt: null });
   };
 
   const handleJoinByCodeBar = (e: React.FormEvent) => {
@@ -764,7 +996,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     }
     setUnlockedRoomIds((prev) => ({ ...prev, [found.id]: true }));
     setJoinCodeInput('');
-    handleEnterRoomAsStudent(found, null);
+    void handleEnterRoomAsStudent(found, null);
   };
 
   const handleSubmitAttempt = async (
@@ -778,7 +1010,10 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     }
   ): Promise<OnlineExamAttempt> => {
     if (!user) throw new Error('Vui lòng đăng nhập để nộp bài.');
-    const qs = resolveRoomQuestions(room);
+    const qs =
+      activeSession?.room.id === room.id && activeSession.questions?.length
+        ? activeSession.questions
+        : await ensureRoomQuestionsLoaded(room);
     const gradeRes = gradeFourPartExam(qs, payload.answers);
     const attemptNumber = room.myAttempts.length + 1;
 
@@ -952,7 +1187,10 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     setMonitorTab('scores');
     setMonitorLoading(true);
     try {
-      const list = await fetchMergedRoomAttempts(room);
+      const [list] = await Promise.all([
+        fetchMergedRoomAttempts(room),
+        ensureRoomQuestionsLoaded(room).catch(() => [] as Question[]),
+      ]);
       setMonitorAttempts(list);
       setRooms((prev) =>
         prev.map((r) =>
@@ -979,7 +1217,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     try {
       const attemptsToExport = explicitAttempts ?? (await fetchMergedRoomAttempts(room));
 
-      const qs = resolveRoomQuestions(room);
+      const qs = await ensureRoomQuestionsLoaded(room);
 
       // Build a lightweight payload (strip nested room.attempts, base64 essayAttachments, and question images/visualSpecs)
       // so Vercel serverless never rejects the request with HTTP 413 FUNCTION_PAYLOAD_TOO_LARGE.
@@ -1602,8 +1840,9 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                         {latestMine && (
                           <button
                             type="button"
-                            onClick={() => handleEnterRoomAsStudent(room, latestMine)}
-                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                            disabled={enteringRoomId === room.id}
+                            onClick={() => void handleEnterRoomAsStudent(room, latestMine)}
+                            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
                           >
                             Xem kết quả
                           </button>
@@ -1611,11 +1850,20 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                         {(room.allowRetake || !latestMine) && room.status === 'open' && (
                           <button
                             type="button"
-                            onClick={() => handleEnterRoomAsStudent(room, null)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#0F2D7A] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-900 whitespace-nowrap"
+                            disabled={enteringRoomId === room.id}
+                            onClick={() => void handleEnterRoomAsStudent(room, null)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#0F2D7A] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-900 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <Play className="h-3.5 w-3.5" />
-                            {latestMine ? 'Luyện lại' : 'Vào phòng thi'}
+                            {enteringRoomId === room.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" />
+                            )}
+                            {enteringRoomId === room.id
+                              ? 'Đang tải đề...'
+                              : latestMine
+                                ? 'Luyện lại'
+                                : 'Vào phòng thi'}
                           </button>
                         )}
                         {room.status === 'waiting' && (
@@ -2051,7 +2299,11 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                   const target = codeGateRoom;
                   setUnlockedRoomIds((prev) => ({ ...prev, [target.id]: true }));
                   setCodeGateRoom(null);
-                  setActiveSession({ room: target, reviewAttempt: null });
+                  setActiveSession({
+                    room: target,
+                    questions: resolveRoomQuestions(target),
+                    reviewAttempt: null,
+                  });
                 } else {
                   setCodeGateError('Mã phòng chưa đúng. Em kiểm tra lại mã thầy/cô cung cấp nhé.');
                 }
@@ -2473,7 +2725,11 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       {activeSession && user && (
         <OnlineExamTakingModal
           room={activeSession.room}
-          questions={resolveRoomQuestions(activeSession.room)}
+          questions={
+            activeSession.questions && activeSession.questions.length > 0
+              ? activeSession.questions
+              : resolveRoomQuestions(activeSession.room)
+          }
           user={user}
           previousAttempts={activeSession.room.myAttempts}
           initialReviewAttempt={activeSession.reviewAttempt ?? null}

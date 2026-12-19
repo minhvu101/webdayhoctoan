@@ -37,6 +37,7 @@ export interface DatabaseSchema {
   gradebookSeededTeachers?: string[];
   onlineExamRooms?: OnlineExamRoom[];
   onlineExamAttempts?: OnlineExamAttempt[];
+  onlineExamRoomQuestions?: Record<string, Question[]>;
   aiPersona?: AIPersonaConfig;
 }
 
