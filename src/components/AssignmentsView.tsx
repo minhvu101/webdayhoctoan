@@ -272,11 +272,26 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       let mergedHomeroom: HomeroomClass[] = [...(hrApiRes.classes || [])];
       let mergedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
 
-      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+      const apiHasAssignments = mergedAssignments.length > 0;
+      const apiHasQuestions = mergedQuestions.length > 0;
+      const apiHasExams = mergedExams.length > 0;
+
+      // Supabase-first: students only query Firestore when Express/Supabase returned empty data
+      // (cuts per-student Firestore read units by ~95-99%). Teachers still merge with long-TTL localStorage cache.
+      const shouldQueryFirestore =
+        Boolean(auth.currentUser) &&
+        !isFirestoreQuotaCircuitOpen() &&
+        (isTeacher || !apiHasAssignments);
+
+      if (shouldQueryFirestore && auth.currentUser) {
         const [fsAssignments, fsQuestions, fsExams, fsHomeroom, fsGradebook] = await Promise.all([
           listFirestoreAssignments().catch(() => []),
-          listFirestoreQuestions().catch(() => []),
-          listFirestoreExams().catch(() => []),
+          isTeacher || !apiHasQuestions
+            ? listFirestoreQuestions().catch(() => [])
+            : Promise.resolve([] as Question[]),
+          isTeacher || !apiHasExams
+            ? listFirestoreExams().catch(() => [])
+            : Promise.resolve([] as Exam[]),
           isTeacher
             ? listFirestoreHomeroomClasses(auth.currentUser.uid).catch(() => [])
             : Promise.resolve([] as HomeroomClass[]),
@@ -303,9 +318,9 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         const sortedFsAssignments = [...fsAssignments].sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt)
         );
-        // Cap per-assignment submission fan-out in the list view to the 6 most recent assignments
+        // Cap per-assignment submission fan-out in the list view to the 3 most recent assignments
         // to avoid burning Firestore daily read units; full submissions load on-demand when opened.
-        const recentAssignmentIds = new Set(sortedFsAssignments.slice(0, 6).map((a) => a.id));
+        const recentAssignmentIds = new Set(sortedFsAssignments.slice(0, 3).map((a) => a.id));
 
         const enrichedFs = await Promise.all(
           sortedFsAssignments.map(async (fa) => {

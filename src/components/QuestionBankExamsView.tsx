@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   deleteFirestoreExam,
   deleteFirestoreQuestion,
@@ -659,7 +659,11 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       const nextCloudQIds = new Set<string>();
       const nextCloudExIds = new Set<string>();
 
-      if (auth.currentUser) {
+      if (
+        auth.currentUser &&
+        !isFirestoreQuotaCircuitOpen() &&
+        (user?.role === 'teacher' || (apiAllQuestions.length === 0 && apiExams.length === 0))
+      ) {
         try {
           const [fsAllQuestions, fsExams] = await Promise.all([
             listFirestoreQuestions(),

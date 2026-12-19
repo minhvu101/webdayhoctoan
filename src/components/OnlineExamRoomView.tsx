@@ -397,7 +397,11 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         mergedMap.set(r.id, r);
       }
 
-      if (auth.currentUser && !fsQuotaHit) {
+      const apiHasRooms = (apiRes.rooms || []).length > 0;
+      const shouldQueryFirestoreInLobby =
+        Boolean(auth.currentUser) && !fsQuotaHit && (forceRetry || !apiHasRooms);
+
+      if (shouldQueryFirestoreInLobby && auth.currentUser) {
         let fsRooms: OnlineExamRoom[] = [];
         try {
           fsRooms = await listFirestoreExamRooms();
@@ -434,15 +438,17 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
             }
           }
 
-          // Only fetch per-room attempts in lobby for open rooms + 6 most recent rooms
-          // to prevent N+1 Firestore read spikes; older rooms load full attempts on-demand in Monitor/Export.
-          const recentRoomIds = new Set(fsRooms.slice(0, 6).map((rm) => rm.id));
+          // Only fetch per-room attempts in lobby during explicit manual refresh (forceRetry)
+          // or when Supabase has no data yet for that room; Monitor & Excel fetch full attempts on-demand.
+          const openOrRecentIds = new Set(fsRooms.slice(0, 3).map((rm) => rm.id));
           await Promise.all(
             fsRooms.map(async (r) => {
               const existingApi = mergedMap.get(r.id);
               const shouldFetchLobbyAttempts =
                 !isFirestoreQuotaCircuitOpen() &&
-                (r.status === 'open' || recentRoomIds.has(r.id));
+                (forceRetry
+                  ? r.status === 'open' || openOrRecentIds.has(r.id)
+                  : !existingApi && r.status === 'open');
 
               let fsMyAttempts: OnlineExamAttempt[] = [];
               let fsAllAttempts: OnlineExamAttempt[] | undefined;
@@ -496,9 +502,9 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         b.createdAt.localeCompare(a.createdAt)
       );
 
-      if (fsQuotaHit) {
+      if (fsQuotaHit && isTeacher && (forceRetry || !apiHasRooms)) {
         setLoadWarning(
-          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều theo giờ Việt Nam, tức 0h giờ Mỹ). Ứng dụng đang chạy qua máy chủ dự phòng Supabase — thầy vẫn có thể bấm "+ Tạo phòng thi mới" và cho học sinh làm bài bình thường.'
+          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều theo giờ Việt Nam, tức 0h giờ Mỹ). Ứng dụng đang chạy mượt qua máy chủ dự phòng Supabase — thầy vẫn tạo phòng thi và cho học sinh làm bài bình thường.'
         );
         if (sorted.length > 0) {
           setRooms((prev) => {

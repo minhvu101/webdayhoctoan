@@ -59,18 +59,58 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+const FS_PERSIST_PREFIX = 'fs_cache_v1:';
 const readCache = new Map<string, CacheEntry<unknown>>();
 const inflightReads = new Map<string, Promise<unknown>>();
 
-function cachedRead<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
+function readPersistedCache<T>(key: string): CacheEntry<T> | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(FS_PERSIST_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CacheEntry<T>;
+    if (!parsed || typeof parsed.expiresAt !== 'number' || !('value' in parsed)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedCache<T>(key: string, entry: CacheEntry<T>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const serialized = JSON.stringify(entry);
+    // Skip oversized entries (e.g. heavy base64 payloads) so we never blow localStorage 5MB quota
+    if (serialized.length > 900_000) return;
+    window.localStorage.setItem(FS_PERSIST_PREFIX + key, serialized);
+  } catch {
+    // Ignore quota/private-mode storage restrictions
+  }
+}
+
+function cachedRead<T>(
+  key: string,
+  ttlMs: number,
+  fetcher: () => Promise<T>,
+  persist = true
+): Promise<T> {
   const now = Date.now();
-  const hit = readCache.get(key);
+  let hit = readCache.get(key) as CacheEntry<T> | undefined;
+  if (!hit && persist) {
+    const disk = readPersistedCache<T>(key);
+    if (disk) {
+      readCache.set(key, disk);
+      hit = disk;
+    }
+  }
   if (hit && hit.expiresAt > now) {
-    return Promise.resolve(hit.value as T);
+    return Promise.resolve(hit.value);
   }
   if (isFirestoreQuotaCircuitOpen()) {
     if (hit) {
-      return Promise.resolve(hit.value as T);
+      return Promise.resolve(hit.value);
     }
     return Promise.reject(
       new Error('Quota limit exceeded (circuit breaker active — skipping redundant Firestore read)')
@@ -82,7 +122,11 @@ function cachedRead<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): P
   }
   const promise = fetcher()
     .then((result) => {
-      readCache.set(key, { value: result, expiresAt: Date.now() + ttlMs });
+      const entry: CacheEntry<T> = { value: result, expiresAt: Date.now() + ttlMs };
+      readCache.set(key, entry);
+      if (persist) {
+        writePersistedCache(key, entry);
+      }
       return result;
     })
     .finally(() => {
@@ -98,6 +142,19 @@ function invalidateReadCache(prefix: string): void {
       readCache.delete(key);
     }
   }
+  if (typeof window !== 'undefined') {
+    try {
+      const fullPrefix = FS_PERSIST_PREFIX + prefix;
+      for (let i = window.localStorage.length - 1; i >= 0; i--) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith(fullPrefix)) {
+          window.localStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function clearFirestoreExamRoomCache(): void {
@@ -110,7 +167,7 @@ export function clearFirestoreExamRoomCache(): void {
 // ================================
 export async function getFirestoreUserProfile(uid: string): Promise<User | null> {
   const path = `users/${uid}`;
-  return cachedRead(`user:${uid}`, 300_000, async () => {
+  return cachedRead(`user:${uid}`, 1_800_000, async () => {
     try {
       const snap = await getDoc(doc(db, 'users', uid));
       if (!snap.exists()) return null;
@@ -206,9 +263,9 @@ export async function updateFirestoreUserProfile(params: {
 // ================================
 export async function listFirestoreQuestions(): Promise<Question[]> {
   const path = 'questions';
-  return cachedRead('questions:all', 300_000, async () => {
+  return cachedRead('questions:all', 1_800_000, async () => {
     try {
-      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(120));
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(80));
       const snap = await getDocs(q);
       return snap.docs.map((d) => {
         const data = d.data();
@@ -237,7 +294,7 @@ export async function getFirestoreQuestionsByIds(ids: string[]): Promise<Questio
       const currentIdx = index++;
       const qId = uniqueIds[currentIdx];
       try {
-        const fetched = await cachedRead<Question | null>(`question:${qId}`, 600_000, async () => {
+        const fetched = await cachedRead<Question | null>(`question:${qId}`, 3_600_000, async () => {
           const snap = await getDoc(doc(db, 'questions', qId));
           if (!snap.exists()) return null;
           const data = snap.data();
@@ -404,14 +461,14 @@ export async function deleteFirestoreQuestion(id: string): Promise<void> {
 // ================================
 export async function listFirestoreMaterials(uid?: string): Promise<DigitalMaterial[]> {
   const path = 'materials';
-  return cachedRead(`materials:${uid || 'anon'}`, 300_000, async () => {
+  return cachedRead(`materials:${uid || 'anon'}`, 1_200_000, async () => {
     try {
-      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(80));
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(50));
       const snap = await getDocs(q);
       const completedSet = new Set<string>();
       if (uid && !isFirestoreQuotaCircuitOpen()) {
-        // Bound per-user completion lookups to avoid N+1 read spikes on large material libraries
-        const toCheck = snap.docs.slice(0, 15);
+        // Bound per-user completion lookups tightly to avoid N+1 read spikes
+        const toCheck = snap.docs.slice(0, 5);
         await Promise.all(
           toCheck.map(async (d) => {
             try {
@@ -552,9 +609,9 @@ export async function deleteFirestoreMaterial(id: string): Promise<void> {
 // ================================
 export async function listFirestoreExams(): Promise<Exam[]> {
   const path = 'exams';
-  return cachedRead('exams:all', 300_000, async () => {
+  return cachedRead('exams:all', 1_800_000, async () => {
     try {
-      const q = query(collection(db, path), where('isPracticePublic', '==', true), limit(100));
+      const q = query(collection(db, path), where('isPracticePublic', '==', true), limit(60));
       const snap = await getDocs(q);
       return snap.docs.map((d) => {
         const data = d.data();
@@ -573,7 +630,7 @@ export async function listFirestoreExams(): Promise<Exam[]> {
 export async function getFirestoreExamById(examId: string): Promise<Exam | null> {
   if (!examId || isFirestoreQuotaCircuitOpen()) return null;
   try {
-    return await cachedRead<Exam | null>(`exam:${examId}`, 600_000, async () => {
+    return await cachedRead<Exam | null>(`exam:${examId}`, 3_600_000, async () => {
       const snap = await getDoc(doc(db, 'exams', examId));
       if (!snap.exists()) return null;
       const data = snap.data();
@@ -708,9 +765,9 @@ export async function listStudentFirestoreExamAttempts(uid: string): Promise<Exa
 // ================================
 export async function listFirestoreAssignments(): Promise<Assignment[]> {
   const path = 'assignments';
-  return cachedRead('assignments:all', 90_000, async () => {
+  return cachedRead('assignments:all', 300_000, async () => {
     try {
-      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(100));
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(40));
       const snap = await getDocs(q);
       return snap.docs.map((d) => {
         const data = d.data();
@@ -806,9 +863,9 @@ export async function listSubmissionsForTeacher(
   ownerId: string
 ): Promise<Submission[]> {
   const path = `assignments/${assignmentId}/submissions`;
-  return cachedRead(`submissions:${assignmentId}:${ownerId}`, 45_000, async () => {
+  return cachedRead(`submissions:${assignmentId}:${ownerId}`, 120_000, async () => {
     try {
-      const q = query(collection(db, path), where('assignmentOwnerId', '==', ownerId), limit(200));
+      const q = query(collection(db, path), where('assignmentOwnerId', '==', ownerId), limit(120));
       const snap = await getDocs(q);
       return snap.docs.map((d) => {
         const data = d.data();
@@ -822,7 +879,7 @@ export async function listSubmissionsForTeacher(
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
-  });
+  }, false);
 }
 
 export async function getStudentSubmission(
@@ -831,15 +888,17 @@ export async function getStudentSubmission(
 ): Promise<Submission | null> {
   const path = `assignments/${assignmentId}/submissions/${studentId}`;
   try {
-    const snap = await getDoc(doc(db, 'assignments', assignmentId, 'submissions', studentId));
-    if (!snap.exists()) return null;
-    const data = snap.data();
-    return {
-      ...(data as Omit<Submission, 'submittedAt' | 'gradedAt'>),
-      id: snap.id,
-      submittedAt: tsToIso(data.submittedAt),
-      gradedAt: data.gradedAt ? tsToIso(data.gradedAt) : undefined,
-    };
+    return await cachedRead<Submission | null>(`sub:${assignmentId}:${studentId}`, 120_000, async () => {
+      const snap = await getDoc(doc(db, 'assignments', assignmentId, 'submissions', studentId));
+      if (!snap.exists()) return null;
+      const data = snap.data();
+      return {
+        ...(data as Omit<Submission, 'submittedAt' | 'gradedAt'>),
+        id: snap.id,
+        submittedAt: tsToIso(data.submittedAt),
+        gradedAt: data.gradedAt ? tsToIso(data.gradedAt) : undefined,
+      };
+    }, false);
   } catch {
     return null;
   }
@@ -1580,9 +1639,9 @@ function mapFirestoreExamRoomAttempt(id: string, roomId: string, d: Record<strin
 
 export async function listFirestoreExamRooms(): Promise<OnlineExamRoom[]> {
   const path = 'examRooms';
-  return cachedRead('examRooms:all', 45_000, async () => {
+  return cachedRead('examRooms:all', 180_000, async () => {
     try {
-      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(60));
+      const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(30));
       const snap = await getDocs(q);
       return snap.docs
         .map((docSnap) => mapFirestoreExamRoom(docSnap.id, docSnap.data() as Record<string, unknown>))
@@ -1745,11 +1804,11 @@ export async function listFirestoreExamRoomAttemptsForTeacher(
   isAdminUser = false
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  return cachedRead(`examRoomAttempts:${roomId}:t:${ownerId}:${isAdminUser ? '1' : '0'}`, 30_000, async () => {
+  return cachedRead(`examRoomAttempts:${roomId}:t:${ownerId}:${isAdminUser ? '1' : '0'}`, 120_000, async () => {
     try {
       const q = isAdminUser
-        ? query(collection(db, path), limit(200))
-        : query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(200));
+        ? query(collection(db, path), limit(120))
+        : query(collection(db, path), where('roomOwnerId', '==', ownerId), limit(120));
       const snap = await getDocs(q);
       return snap.docs
         .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
@@ -1757,7 +1816,7 @@ export async function listFirestoreExamRoomAttemptsForTeacher(
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
-  });
+  }, false);
 }
 
 export async function listFirestoreExamRoomAttemptsForStudent(
@@ -1765,9 +1824,9 @@ export async function listFirestoreExamRoomAttemptsForStudent(
   studentId: string
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  return cachedRead(`examRoomAttempts:${roomId}:s:${studentId}`, 30_000, async () => {
+  return cachedRead(`examRoomAttempts:${roomId}:s:${studentId}`, 120_000, async () => {
     try {
-      const q = query(collection(db, path), where('studentId', '==', studentId), limit(50));
+      const q = query(collection(db, path), where('studentId', '==', studentId), limit(30));
       const snap = await getDocs(q);
       return snap.docs
         .map((d) => mapFirestoreExamRoomAttempt(d.id, roomId, d.data() as Record<string, unknown>))
@@ -1775,7 +1834,7 @@ export async function listFirestoreExamRoomAttemptsForStudent(
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
-  });
+  }, false);
 }
 
 function sanitizeAttemptAnswers(

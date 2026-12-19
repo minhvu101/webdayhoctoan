@@ -50,20 +50,31 @@ export const StudentProgressView: React.FC<StudentProgressViewProps> = ({
       try {
         const apiData = await apiFetch<AnalyticsData>('/api/student/analytics');
 
-        if (!auth.currentUser) {
+        const apiHasData =
+          apiData.examAttempts.length > 0 ||
+          apiData.submissions.length > 0 ||
+          apiData.totalMaterialsCount > 0;
+
+        if (!auth.currentUser || apiHasData) {
           setData(apiData);
           return;
         }
 
         const uid = auth.currentUser.uid;
         const [fsAttempts, fsAssignments, fsMaterials] = await Promise.all([
-          listStudentFirestoreExamAttempts(uid),
-          listFirestoreAssignments(),
-          listFirestoreMaterials(uid),
+          listStudentFirestoreExamAttempts(uid).catch(() => []),
+          listFirestoreAssignments().catch(() => []),
+          listFirestoreMaterials(uid).catch(() => []),
         ]);
 
+        // Cap per-assignment submission reads to 6 most recent assignments not already in API data
+        const existingSubKeys = new Set(apiData.submissions.map((s) => `${s.assignmentId}_${s.studentId}`));
+        const recentAssignments = [...fsAssignments]
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+          .filter((a) => !existingSubKeys.has(`${a.id}_${uid}`))
+          .slice(0, 6);
         const fsSubResults = await Promise.all(
-          fsAssignments.map((a) => getStudentSubmission(a.id, uid))
+          recentAssignments.map((a) => getStudentSubmission(a.id, uid))
         );
         const fsSubmissions = fsSubResults.filter((s): s is Submission => Boolean(s));
 

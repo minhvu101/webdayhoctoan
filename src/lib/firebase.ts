@@ -30,7 +30,7 @@ export function isFirestoreQuotaError(error: unknown): boolean {
   );
 }
 
-export function markFirestoreQuotaExceeded(cooldownMs = 120_000): void {
+export function markFirestoreQuotaExceeded(cooldownMs = 600_000): void {
   firestoreQuotaBlockedUntil = Date.now() + cooldownMs;
 }
 
@@ -131,6 +131,16 @@ export function handleFirestoreError(
 async function testConnection(retryAttempt = 0): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return;
+  }
+  if (retryAttempt === 0 && typeof window !== 'undefined') {
+    try {
+      if (window.sessionStorage.getItem('fb_conn_checked_v1') === '1') {
+        return;
+      }
+      window.sessionStorage.setItem('fb_conn_checked_v1', '1');
+    } catch {
+      // ignore storage errors
+    }
   }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
