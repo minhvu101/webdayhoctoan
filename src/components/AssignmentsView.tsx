@@ -276,26 +276,28 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       const apiHasQuestions = mergedQuestions.length > 0;
       const apiHasExams = mergedExams.length > 0;
 
-      // Supabase-first: students only query Firestore when Express/Supabase returned empty data
-      // (cuts per-student Firestore read units by ~95-99%). Teachers still merge with long-TTL localStorage cache.
+      // Strictly Supabase-first for both students and teachers: only query Firestore when Supabase
+      // returned empty data (cuts daily Firebase read units down to nearly 0).
       const shouldQueryFirestore =
         Boolean(auth.currentUser) &&
         !isFirestoreQuotaCircuitOpen() &&
-        (isTeacher || !apiHasAssignments);
+        (!apiHasAssignments || (isTeacher && (!apiHasQuestions || !apiHasExams)));
 
       if (shouldQueryFirestore && auth.currentUser) {
         const [fsAssignments, fsQuestions, fsExams, fsHomeroom, fsGradebook] = await Promise.all([
-          listFirestoreAssignments().catch(() => []),
-          isTeacher || !apiHasQuestions
+          !apiHasAssignments
+            ? listFirestoreAssignments().catch(() => [])
+            : Promise.resolve([] as Assignment[]),
+          !apiHasQuestions
             ? listFirestoreQuestions().catch(() => [])
             : Promise.resolve([] as Question[]),
-          isTeacher || !apiHasExams
+          !apiHasExams
             ? listFirestoreExams().catch(() => [])
             : Promise.resolve([] as Exam[]),
-          isTeacher
+          isTeacher && mergedHomeroom.length === 0
             ? listFirestoreHomeroomClasses(auth.currentUser.uid).catch(() => [])
             : Promise.resolve([] as HomeroomClass[]),
-          isTeacher
+          isTeacher && mergedGradebook.length === 0
             ? listFirestoreGradebookClasses(auth.currentUser.uid).catch(() => [])
             : Promise.resolve([] as SubjectGradebookClass[]),
         ]);

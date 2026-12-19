@@ -197,6 +197,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   });
   const [loading, setLoading] = useState(true);
   const [loadWarning, setLoadWarning] = useState('');
+  const [loadNoticeKind, setLoadNoticeKind] = useState<'error' | 'info'>('error');
   const [activeCategory, setActiveCategory] = useState<'all' | OnlineExamCategory>('all');
   const [gradeFilter, setGradeFilter] = useState<'all' | GradeLevel>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -375,17 +376,18 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     [resolveRoomQuestions, isTeacher]
   );
 
-  const loadRooms = useCallback(async (forceRetry = false) => {
+  const loadRooms = useCallback(async (forceCloudSync = false) => {
     setLoading(true);
     setLoadWarning('');
-    if (forceRetry) {
+    setLoadNoticeKind('error');
+    if (forceCloudSync) {
       resetFirestoreQuotaCircuit();
       clearFirestoreExamRoomCache();
       syncedRoomQuestionsRef.current.clear();
     }
     let apiFailed = false;
     let fsFailed = false;
-    let fsQuotaHit = !forceRetry && isFirestoreQuotaCircuitOpen();
+    let fsQuotaHit = !forceCloudSync && isFirestoreQuotaCircuitOpen();
 
     try {
       const apiRes = await apiFetch<{ rooms: EnrichedExamRoom[] }>('/api/exam-rooms').catch(() => {
@@ -399,7 +401,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
       const apiHasRooms = (apiRes.rooms || []).length > 0;
       const shouldQueryFirestoreInLobby =
-        Boolean(auth.currentUser) && !fsQuotaHit && (forceRetry || !apiHasRooms);
+        Boolean(auth.currentUser) && !fsQuotaHit && (forceCloudSync || !apiHasRooms);
 
       if (shouldQueryFirestoreInLobby && auth.currentUser) {
         let fsRooms: OnlineExamRoom[] = [];
@@ -438,7 +440,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
             }
           }
 
-          // Only fetch per-room attempts in lobby during explicit manual refresh (forceRetry)
+          // Only fetch per-room attempts in lobby during explicit manual cloud sync (forceCloudSync)
           // or when Supabase has no data yet for that room; Monitor & Excel fetch full attempts on-demand.
           const openOrRecentIds = new Set(fsRooms.slice(0, 3).map((rm) => rm.id));
           await Promise.all(
@@ -446,7 +448,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
               const existingApi = mergedMap.get(r.id);
               const shouldFetchLobbyAttempts =
                 !isFirestoreQuotaCircuitOpen() &&
-                (forceRetry
+                (forceCloudSync
                   ? r.status === 'open' || openOrRecentIds.has(r.id)
                   : !existingApi && r.status === 'open');
 
@@ -502,38 +504,33 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         b.createdAt.localeCompare(a.createdAt)
       );
 
-      if (fsQuotaHit && isTeacher && (forceRetry || !apiHasRooms)) {
-        setLoadWarning(
-          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều theo giờ Việt Nam, tức 0h giờ Mỹ). Ứng dụng đang chạy mượt qua máy chủ dự phòng Supabase — thầy vẫn tạo phòng thi và cho học sinh làm bài bình thường.'
-        );
-        if (sorted.length > 0) {
-          setRooms((prev) => {
-            const keepMap = new Map<string, EnrichedExamRoom>();
-            for (const p of prev) keepMap.set(p.id, p);
-            for (const s of sorted) keepMap.set(s.id, s);
-            return Array.from(keepMap.values()).sort((a, b) =>
-              b.createdAt.localeCompare(a.createdAt)
-            );
-          });
+      if (sorted.length > 0) {
+        setRooms(sorted);
+        try {
+          localStorage.setItem(cacheKey, JSON.stringify(sorted.slice(0, 60)));
+        } catch {
+          // Ignore storage quota issues
         }
-      } else if (fsFailed) {
-        setLoadWarning(
-          'Kết nối tới kho dữ liệu đám mây đang bị gián đoạn tạm thời nên chưa tải đủ phòng thi. Thầy/em bấm "Thử tải lại" nhé.'
-        );
-        // Never silently wipe previously loaded rooms with an empty list on transient error
-        if (sorted.length > 0) {
-          setRooms((prev) => {
-            const keepMap = new Map<string, EnrichedExamRoom>();
-            for (const p of prev) keepMap.set(p.id, p);
-            for (const s of sorted) keepMap.set(s.id, s);
-            return Array.from(keepMap.values()).sort((a, b) =>
-              b.createdAt.localeCompare(a.createdAt)
-            );
-          });
+        if (fsQuotaHit && isTeacher && forceCloudSync) {
+          setLoadNoticeKind('info');
+          setLoadWarning(
+            'Dữ liệu phòng thi đang chạy ổn định từ máy chủ Supabase (không giới hạn lượt đọc). Kho Firebase dự phòng tạm hết lượt miễn phí trong ngày — sẽ tự đặt lại lúc 15:00 chiều theo giờ Việt Nam.'
+          );
         }
+      } else if (fsQuotaHit && isTeacher) {
+        setLoadNoticeKind('error');
+        setLoadWarning(
+          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều giờ Việt Nam) và chưa có dữ liệu phòng thi trên máy chủ dự phòng Supabase.'
+        );
+      } else if (fsFailed && !apiHasRooms) {
+        setLoadNoticeKind('error');
+        setLoadWarning(
+          'Kết nối tới kho dữ liệu đám mây đang bị gián đoạn tạm thời nên chưa tải được phòng thi. Thầy/em bấm "Làm mới" nhé.'
+        );
       } else if (apiFailed && !auth.currentUser) {
+        setLoadNoticeKind('error');
         setLoadWarning(
-          'Không thể kết nối tới máy chủ phòng thi lúc này. Vui lòng kiểm tra mạng và bấm "Thử tải lại".'
+          'Không thể kết nối tới máy chủ phòng thi lúc này. Vui lòng kiểm tra mạng và bấm "Làm mới".'
         );
       } else {
         setRooms(sorted);
@@ -1477,7 +1474,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadRooms(true)}
+              onClick={() => void loadRooms(false)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1577,21 +1574,42 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         </div>
       </div>
 
-      {/* Transient Cloud Connection Warning Banner */}
+      {/* Connection Notice Banner */}
       {loadWarning && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs sm:text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3">
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 ${
+            loadNoticeKind === 'info'
+              ? 'border-sky-200 bg-sky-50 text-sky-950'
+              : 'border-amber-300 bg-amber-50 text-amber-950'
+          }`}
+        >
           <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+            {loadNoticeKind === 'info' ? (
+              <CheckCircle2 className="h-4 w-4 text-sky-700 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" />
+            )}
             <span>{loadWarning}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadRooms(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Thử tải lại
-          </button>
+          {loadNoticeKind === 'info' ? (
+            <button
+              type="button"
+              onClick={() => setLoadWarning('')}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-white px-2.5 py-1 text-xs font-semibold text-sky-800 hover:bg-sky-100 whitespace-nowrap shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+              Ẩn
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void loadRooms(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Thử tải lại
+            </button>
+          )}
         </div>
       )}
 

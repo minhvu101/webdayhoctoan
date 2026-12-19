@@ -219,15 +219,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       let mergedExams: ExamWithQuestions[] = apiExamsRes.exams || [];
       const nextCloudIds = new Set<string>();
 
-      const isTeacherUser = user?.role === 'teacher';
       const apiHasMaterials = allPool.length > 0;
       const apiHasExams = mergedExams.length > 0;
 
-      if (auth.currentUser && (isTeacherUser || !apiHasMaterials)) {
+      if (auth.currentUser && (!apiHasMaterials || !apiHasExams)) {
         try {
           const [fsMats, fsExams] = await Promise.all([
-            listFirestoreMaterials(auth.currentUser.uid),
-            isTeacherUser || !apiHasExams
+            !apiHasMaterials
+              ? listFirestoreMaterials(auth.currentUser.uid)
+              : Promise.resolve([]),
+            !apiHasExams
               ? listFirestoreExams().catch(() => [])
               : Promise.resolve([]),
           ]);

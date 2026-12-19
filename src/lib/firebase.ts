@@ -14,7 +14,24 @@ const app = initializeApp(firebaseConfig);
 export const firebaseProjectId = firebaseConfig.projectId;
 export const firestoreDatabaseId = firebaseConfig.firestoreDatabaseId;
 
+const QUOTA_BLOCK_KEY = 'fb_quota_blocked_until_v1';
 let firestoreQuotaBlockedUntil = 0;
+
+function getQuotaBlockedUntil(): number {
+  let until = firestoreQuotaBlockedUntil;
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = Number(window.localStorage.getItem(QUOTA_BLOCK_KEY) || '0');
+      if (Number.isFinite(stored) && stored > until) {
+        until = stored;
+        firestoreQuotaBlockedUntil = stored;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return until;
+}
 
 export function isFirestoreQuotaError(error: unknown): boolean {
   const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
@@ -31,15 +48,30 @@ export function isFirestoreQuotaError(error: unknown): boolean {
 }
 
 export function markFirestoreQuotaExceeded(cooldownMs = 600_000): void {
-  firestoreQuotaBlockedUntil = Date.now() + cooldownMs;
+  const until = Date.now() + cooldownMs;
+  firestoreQuotaBlockedUntil = until;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(QUOTA_BLOCK_KEY, String(until));
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function resetFirestoreQuotaCircuit(): void {
   firestoreQuotaBlockedUntil = 0;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(QUOTA_BLOCK_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function isFirestoreQuotaCircuitOpen(): boolean {
-  return Date.now() < firestoreQuotaBlockedUntil;
+  return Date.now() < getQuotaBlockedUntil();
 }
 
 function createFirestoreInstance(): Firestore {

@@ -662,12 +662,12 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       if (
         auth.currentUser &&
         !isFirestoreQuotaCircuitOpen() &&
-        (user?.role === 'teacher' || (apiAllQuestions.length === 0 && apiExams.length === 0))
+        (apiAllQuestions.length === 0 || apiExams.length === 0)
       ) {
         try {
           const [fsAllQuestions, fsExams] = await Promise.all([
-            listFirestoreQuestions(),
-            listFirestoreExams(),
+            apiAllQuestions.length === 0 ? listFirestoreQuestions() : Promise.resolve([]),
+            apiExams.length === 0 ? listFirestoreExams() : Promise.resolve([]),
           ]);
 
           fsAllQuestions.forEach((q) => nextCloudQIds.add(q.id));
