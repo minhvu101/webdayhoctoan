@@ -17,6 +17,7 @@ import type {
   Submission,
   User,
 } from '../src/types.ts';
+import type { OmrExam, OmrScanResult } from '../src/lib/omrTypes.ts';
 
 export interface StoredUser extends User {
   passwordHash: string;
@@ -38,6 +39,8 @@ export interface DatabaseSchema {
   onlineExamRooms?: OnlineExamRoom[];
   onlineExamAttempts?: OnlineExamAttempt[];
   onlineExamRoomQuestions?: Record<string, Question[]>;
+  omrExams?: OmrExam[];
+  omrResults?: OmrScanResult[];
   aiPersona?: AIPersonaConfig;
 }
 

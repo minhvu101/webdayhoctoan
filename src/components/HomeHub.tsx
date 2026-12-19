@@ -17,6 +17,7 @@ import {
   Trophy,
   NotebookPen,
   Cloud,
+  ScanLine,
 } from 'lucide-react';
 import type { User } from '../types.ts';
 
@@ -40,6 +41,7 @@ interface HomeHubProps {
   user: User | null;
   onNavigate: (section: AppSection, preferredRole?: 'teacher' | 'student') => void;
   onOpenAuth: (mode: 'login' | 'register', role?: 'teacher' | 'student') => void;
+  onOpenOmrGrading?: () => void;
 }
 
 const containerVariants: Variants = {
@@ -76,7 +78,7 @@ const cardTap = {
   transition: { duration: 0.08 },
 };
 
-export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth }) => {
+export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth, onOpenOmrGrading }) => {
   const [copiedLink, setCopiedLink] = useState(false);
   const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
 
@@ -174,15 +176,28 @@ export const HomeHub: React.FC<HomeHubProps> = ({ user, onNavigate, onOpenAuth }
                 Trợ lý AI đắc lực GDPT 2018 · Bộ Kết nối tri thức
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setSupabaseModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 hover:border-emerald-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
-              title="Quản lý kết nối & đồng bộ cơ sở dữ liệu Supabase"
-            >
-              <Cloud className="h-3.5 w-3.5 text-emerald-300" />
-              Dữ liệu Supabase
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenOmrGrading && (
+                <button
+                  type="button"
+                  onClick={onOpenOmrGrading}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300/50 bg-rose-500/20 px-3 py-1.5 text-xs font-bold text-rose-100 hover:bg-rose-500/35 hover:border-rose-200 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  title="Chấm phiếu trắc nghiệm bằng ảnh chụp (Khối 10–11 trắng đen & Khối 12 bản màu)"
+                >
+                  <ScanLine className="h-3.5 w-3.5 text-rose-200" />
+                  Chấm phiếu T.N
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSupabaseModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 hover:border-emerald-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                title="Quản lý kết nối & đồng bộ cơ sở dữ liệu Supabase"
+              >
+                <Cloud className="h-3.5 w-3.5 text-emerald-300" />
+                Dữ liệu Supabase
+              </button>
+            </div>
           </div>
 
           {/* 2-Column Compact Grid of 6 Core Teacher Tools */}

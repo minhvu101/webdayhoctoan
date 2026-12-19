@@ -27,6 +27,7 @@ import {
   RefreshCw,
   Timer,
   Sparkles,
+  ScanLine,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
@@ -64,6 +65,7 @@ import { MathDiagramPreview, type VisualStyleCategory } from './MathDiagramPrevi
 import { MathFormulaInput } from './MathFormulaInput.tsx';
 import { MathText } from './MathText.tsx';
 import { OnlineExamRoomView } from './OnlineExamRoomView.tsx';
+import { OmrGradingView } from './OmrGradingView.tsx';
 import {
   parseStoredTrueFalseGrid,
   parseTrueFalsePromptBlock,
@@ -86,10 +88,14 @@ import type {
   User,
 } from '../types.ts';
 
+export type ClassroomSubTab = 'assignments' | 'exam-rooms' | 'omr-grading';
+
 interface AssignmentsViewProps {
   user: User | null;
   onOpenAuth: (mode: 'login' | 'register', role?: 'teacher' | 'student') => void;
   onOpenMaterials?: () => void;
+  initialSubTab?: ClassroomSubTab | null;
+  onConsumedInitialSubTab?: () => void;
 }
 
 type EnrichedAssignment = Assignment & {
@@ -147,6 +153,8 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   user,
   onOpenAuth,
   onOpenMaterials,
+  initialSubTab,
+  onConsumedInitialSubTab,
 }) => {
   const [assignments, setAssignments] = useState<EnrichedAssignment[]>([]);
   const [bankQuestions, setBankQuestions] = useState<Question[]>([]);
@@ -156,8 +164,17 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
 
-  // Top sub-section inside Lớp Học Số: Homework/Assignments vs Online Exam Rooms
-  const [classroomSubTab, setClassroomSubTab] = useState<'assignments' | 'exam-rooms'>('assignments');
+  // Top sub-section inside Lớp Học Số: Homework/Assignments vs Online Exam Rooms vs OMR Grading
+  const [classroomSubTab, setClassroomSubTab] = useState<ClassroomSubTab>(
+    initialSubTab || 'assignments'
+  );
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setClassroomSubTab(initialSubTab);
+      onConsumedInitialSubTab?.();
+    }
+  }, [initialSubTab, onConsumedInitialSubTab]);
 
   // 3-Grade Folder Navigation State
   const [selectedGrade, setSelectedGrade] = useState<GradeLevel | null>(null);
@@ -1485,10 +1502,10 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
           <div>
             <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2.5">
               <ClipboardCheck className="h-5 w-5 text-teal-600 shrink-0" />
-              Lớp Học Số — Giao Bài Tập &amp; Phòng Thi Trực Tuyến
+              Lớp Học Số — Giao Bài, Phòng Thi &amp; Chấm Phiếu T.N
             </h1>
             <p className="mt-1 text-xs text-slate-600">
-              Quản lý bài tập theo Khối 10, 11, 12 và tổ chức Phòng Thi Trực Tuyến bấm giờ cho kiểm tra 15–20 phút, Giữa kỳ, Cuối kỳ &amp; THPT Quốc gia.
+              Quản lý bài tập theo Khối 10, 11, 12, tổ chức Phòng Thi Trực Tuyến bấm giờ và chấm phiếu trắc nghiệm bằng ảnh chụp (mẫu trắng đen 10–11 &amp; bản màu 12).
             </p>
           </div>
 
@@ -1519,6 +1536,20 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
                 <Timer className="h-3.5 w-3.5" />
                 Phòng Thi Trực Tuyến
               </button>
+              {isTeacher && (
+                <button
+                  type="button"
+                  onClick={() => setClassroomSubTab('omr-grading')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
+                    classroomSubTab === 'omr-grading'
+                      ? 'bg-rose-600 text-white shadow-2xs'
+                      : 'text-slate-700 hover:text-rose-700'
+                  }`}
+                >
+                  <ScanLine className="h-3.5 w-3.5" />
+                  Chấm phiếu T.N
+                </button>
+              )}
             </div>
 
             {isTeacher && classroomSubTab === 'assignments' && (
@@ -1732,6 +1763,11 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
           classesByGrade={classesByGrade}
           onOpenAuth={onOpenAuth}
         />
+      )}
+
+      {/* CHẤM PHIẾU TRẮC NGHIỆM (OMR) SUB-SECTION */}
+      {classroomSubTab === 'omr-grading' && (
+        <OmrGradingView user={user} classesByGrade={classesByGrade} />
       )}
 
       {/* LEVEL 1: 3 GRADE SUB-SECTIONS (KHỐI 10, KHỐI 11, KHỐI 12) */}

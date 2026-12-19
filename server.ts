@@ -13,18 +13,43 @@ import {
 } from './server/db.ts';
 import {
   checkSupabaseStatus,
+  deleteOmrResultsFromSupabase,
   deleteOnlineExamRoomQuestionsFromSupabase,
+  fetchOmrExamsFromSupabase,
+  fetchOmrResultsFromSupabase,
   fetchOnlineExamDataFromSupabase,
   fetchOnlineExamRoomQuestionsFromSupabase,
   flushAutoSyncNow,
   hydrateDbFromSupabaseOnBoot,
   pullDbFromSupabase,
   pushDbToSupabase,
+  saveOmrExamsToSupabase,
+  saveOmrResultsToSupabase,
   saveOnlineExamRoomQuestionsToSupabase,
   scheduleAutoSyncToSupabase,
   SUPABASE_SCHEMA_SQL,
   syncOnlineExamMutationToSupabase,
 } from './server/supabase.ts';
+import { exportOmrResultsExcel, scanOmrSheetWithAI } from './server/omrGrader.ts';
+import {
+  OMR_TEMPLATES,
+  createEmptyTfAnswer,
+  gradeOmrSheet,
+  normalizeOmrExamCode,
+  normalizeOmrMcq,
+  normalizeOmrSbd,
+  normalizeOmrShortAnswer,
+  normalizeOmrTf,
+  roundOmrScore,
+  type OmrAnswerKey,
+  type OmrExam,
+  type OmrExamWithStats,
+  type OmrMcqChoice,
+  type OmrScanResult,
+  type OmrScoringConfig,
+  type OmrTemplateId,
+  type OmrTfAnswer,
+} from './src/lib/omrTypes.ts';
 import {
   attachUser,
   checkAuthRateLimit,
@@ -5083,6 +5108,530 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           err instanceof Error
             ? err.message
             : 'Không thể tải dữ liệu từ Supabase về ứng dụng.',
+      });
+    }
+  });
+
+  // ==================== CHẤM PHIẾU TRẮC NGHIỆM (OMR) ====================
+  const sanitizeOmrScoring = (raw: unknown, templateId: OmrTemplateId): OmrScoringConfig => {
+    const def = OMR_TEMPLATES[templateId].defaultScoring;
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const clampWeight = (val: unknown, fallback: number) => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0 || n > 10) return fallback;
+      return roundOmrScore(n);
+    };
+    return {
+      part1PerQuestion: clampWeight(obj.part1PerQuestion, def.part1PerQuestion),
+      part2FullScore: clampWeight(obj.part2FullScore, def.part2FullScore),
+      useMoetTieredPart2: obj.useMoetTieredPart2 !== false,
+      part3PerQuestion: clampWeight(obj.part3PerQuestion, def.part3PerQuestion),
+    };
+  };
+
+  const sanitizeOmrAnswerKeys = (raw: unknown, templateId: OmrTemplateId): OmrAnswerKey[] => {
+    if (!Array.isArray(raw)) return [];
+    const tpl = OMR_TEMPLATES[templateId];
+    const seenCodes = new Set<string>();
+    const out: OmrAnswerKey[] = [];
+    for (const entry of raw.slice(0, 24)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      const code = normalizeOmrExamCode(String(obj.examCode || '')).slice(0, 12);
+      if (!code || seenCodes.has(code)) continue;
+      seenCodes.add(code);
+
+      const p1Raw = obj.part1 && typeof obj.part1 === 'object' ? (obj.part1 as Record<string, unknown>) : {};
+      const part1: OmrAnswerKey['part1'] = {};
+      for (let i = 1; i <= tpl.part1Count; i++) {
+        const v = normalizeOmrMcq(p1Raw[String(i)]);
+        part1[String(i)] = v === 'MULTI' ? '' : v;
+      }
+
+      const p2Raw = obj.part2 && typeof obj.part2 === 'object' ? (obj.part2 as Record<string, unknown>) : {};
+      const part2: OmrAnswerKey['part2'] = {};
+      for (let i = 1; i <= tpl.part2Count; i++) {
+        const item = p2Raw[String(i)];
+        const t = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        const normTf = (val: unknown) => {
+          const c = normalizeOmrTf(val);
+          return c === 'MULTI' ? '' : c;
+        };
+        part2[String(i)] = {
+          a: normTf(t.a),
+          b: normTf(t.b),
+          c: normTf(t.c),
+          d: normTf(t.d),
+        };
+      }
+
+      const p3Raw = obj.part3 && typeof obj.part3 === 'object' ? (obj.part3 as Record<string, unknown>) : {};
+      const part3: OmrAnswerKey['part3'] = {};
+      for (let i = 1; i <= tpl.part3Count; i++) {
+        part3[String(i)] = String(p3Raw[String(i)] || '').trim().slice(0, 40);
+      }
+
+      out.push({ examCode: code, part1, part2, part3 });
+    }
+    return out;
+  };
+
+  const loadOmrExams = async (): Promise<OmrExam[]> => {
+    const db = getDb();
+    const remote = await fetchOmrExamsFromSupabase();
+    if (remote !== null) {
+      db.omrExams = remote;
+      return remote;
+    }
+    return Array.isArray(db.omrExams) ? db.omrExams : [];
+  };
+
+  const loadOmrResults = async (examId: string): Promise<OmrScanResult[]> => {
+    const db = getDb();
+    const remote = await fetchOmrResultsFromSupabase(examId);
+    if (remote !== null) {
+      const others = (db.omrResults || []).filter((r) => r.omrExamId !== examId);
+      db.omrResults = [...others, ...remote];
+      return remote;
+    }
+    return (db.omrResults || []).filter((r) => r.omrExamId === examId);
+  };
+
+  const canAccessOmrExam = (exam: OmrExam, user: { id: string; email?: string }) =>
+    exam.createdBy === user.id || isAdminUser(user);
+
+  app.get('/api/omr/exams', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const mine = allExams
+        .filter((e) => canAccessOmrExam(e, req.user!))
+        .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+
+      const enriched: OmrExamWithStats[] = await Promise.all(
+        mine.map(async (exam) => {
+          const results = await loadOmrResults(exam.id);
+          const avgScore =
+            results.length > 0
+              ? roundOmrScore(results.reduce((sum, r) => sum + (Number(r.totalScore) || 0), 0) / results.length)
+              : null;
+          return { ...exam, resultCount: results.length, avgScore };
+        })
+      );
+
+      res.json({ exams: enriched });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể tải danh sách đề chấm phiếu.',
+      });
+    }
+  });
+
+  app.post('/api/omr/exams', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const body = req.body as Partial<OmrExam>;
+      const templateId: OmrTemplateId = body.templateId === 'color_12' ? 'color_12' : 'bw_10_11';
+      const title = String(body.title || '').trim().slice(0, 140);
+      if (!title) {
+        res.status(400).json({ error: 'Thầy vui lòng nhập tên đợt kiểm tra / đề chấm phiếu.' });
+        return;
+      }
+      const grade: '10' | '11' | '12' =
+        body.grade === '10' || body.grade === '11' || body.grade === '12'
+          ? body.grade
+          : templateId === 'color_12'
+            ? '12'
+            : '10';
+      const targetClass = String(body.targetClass || '').trim().slice(0, 40);
+      const scoring = sanitizeOmrScoring(body.scoring, templateId);
+      const answerKeys = sanitizeOmrAnswerKeys(body.answerKeys, templateId);
+      if (answerKeys.length === 0) {
+        res.status(400).json({ error: 'Thầy cần ít nhất 1 Mã đề có đáp án hợp lệ.' });
+        return;
+      }
+
+      const allExams = await loadOmrExams();
+      const now = new Date().toISOString();
+      const incomingId = typeof body.id === 'string' ? body.id.trim().slice(0, 80) : '';
+      const existingIdx = incomingId ? allExams.findIndex((e) => e.id === incomingId) : -1;
+
+      let savedExam: OmrExam;
+      if (existingIdx >= 0) {
+        const existing = allExams[existingIdx];
+        if (!canAccessOmrExam(existing, req.user!)) {
+          res.status(403).json({ error: 'Thầy không có quyền chỉnh sửa đề chấm này.' });
+          return;
+        }
+        savedExam = {
+          ...existing,
+          title,
+          grade,
+          targetClass,
+          templateId,
+          scoring,
+          answerKeys,
+          updatedAt: now,
+        };
+        allExams[existingIdx] = savedExam;
+      } else {
+        savedExam = {
+          id: `omr_${crypto.randomBytes(6).toString('hex')}`,
+          title,
+          grade,
+          targetClass,
+          templateId,
+          scoring,
+          answerKeys,
+          createdBy: req.user!.id,
+          createdByName: req.user!.name || 'Giáo viên',
+          createdAt: now,
+          updatedAt: now,
+        };
+        allExams.unshift(savedExam);
+      }
+
+      const db = getDb();
+      db.omrExams = allExams;
+      saveDbLocalOnly(db);
+      await saveOmrExamsToSupabase(allExams);
+
+      // Re-grade existing results for this exam when answer keys or scoring change
+      const existingResults = await loadOmrResults(savedExam.id);
+      if (existingResults.length > 0) {
+        const regraded = existingResults.map((r) => {
+          const g = gradeOmrSheet({
+            exam: savedExam,
+            examCode: r.matchedExamCode || r.examCode,
+            part1: r.part1,
+            part2: r.part2,
+            part3: r.part3,
+          });
+          return {
+            ...r,
+            matchedExamCode: g.matchedExamCode,
+            part1Correct: g.part1Correct,
+            part1Total: g.part1Total,
+            part1Score: g.part1Score,
+            part1Max: g.part1Max,
+            part2Score: g.part2Score,
+            part2Max: g.part2Max,
+            part3Correct: g.part3Correct,
+            part3Total: g.part3Total,
+            part3Score: g.part3Score,
+            part3Max: g.part3Max,
+            totalScore: g.totalScore,
+            maxTotalScore: g.maxTotalScore,
+          };
+        });
+        await saveOmrResultsToSupabase(savedExam.id, regraded);
+      }
+
+      res.json({ exam: savedExam });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể lưu đề chấm phiếu.',
+      });
+    }
+  });
+
+  app.delete('/api/omr/exams/:examId', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const target = allExams.find((e) => e.id === req.params.examId);
+      if (!target) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(target, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền xóa đề chấm này.' });
+        return;
+      }
+      const nextExams = allExams.filter((e) => e.id !== target.id);
+      const db = getDb();
+      db.omrExams = nextExams;
+      db.omrResults = (db.omrResults || []).filter((r) => r.omrExamId !== target.id);
+      saveDbLocalOnly(db);
+      await Promise.all([
+        saveOmrExamsToSupabase(nextExams),
+        deleteOmrResultsFromSupabase(target.id),
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể xóa đề chấm phiếu.',
+      });
+    }
+  });
+
+  app.get('/api/omr/exams/:examId/results', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const exam = allExams.find((e) => e.id === req.params.examId);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(exam, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền xem bảng điểm này.' });
+        return;
+      }
+      const results = await loadOmrResults(exam.id);
+      res.json({ exam, results });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể tải danh sách bài đã chấm.',
+      });
+    }
+  });
+
+  app.post('/api/omr/exams/:examId/scan', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const exam = allExams.find((e) => e.id === req.params.examId);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(exam, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền chấm bài vào đề này.' });
+        return;
+      }
+
+      const { imageBase64, mimeType, examCodeOverride } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        examCodeOverride?: string;
+      };
+      if (!imageBase64 || typeof imageBase64 !== 'string') {
+        res.status(400).json({ error: 'Chưa có ảnh phiếu bài làm gửi lên.' });
+        return;
+      }
+
+      const scanned = await scanOmrSheetWithAI({
+        imageBase64,
+        mimeType: mimeType || 'image/jpeg',
+        templateId: exam.templateId,
+      });
+
+      const effectiveExamCode = examCodeOverride
+        ? normalizeOmrExamCode(examCodeOverride)
+        : scanned.examCode;
+
+      const graded = gradeOmrSheet({
+        exam,
+        examCode: effectiveExamCode,
+        part1: scanned.part1,
+        part2: scanned.part2,
+        part3: scanned.part3,
+      });
+
+      const warnings = [...scanned.warnings, ...graded.warnings];
+      if (!scanned.sbd) {
+        warnings.push('Chưa đọc được Số báo danh — thầy điền bổ sung giúp em nếu cần.');
+      }
+
+      const result: OmrScanResult = {
+        id: `omr_res_${crypto.randomBytes(6).toString('hex')}`,
+        omrExamId: exam.id,
+        sbd: scanned.sbd,
+        studentName: scanned.studentName,
+        studentClass: scanned.studentClass || exam.targetClass || '',
+        examCode: effectiveExamCode,
+        matchedExamCode: graded.matchedExamCode,
+        detectedTemplate: scanned.detectedTemplate,
+        part1: scanned.part1,
+        part2: scanned.part2,
+        part3: scanned.part3,
+        part1Correct: graded.part1Correct,
+        part1Total: graded.part1Total,
+        part1Score: graded.part1Score,
+        part1Max: graded.part1Max,
+        part2Score: graded.part2Score,
+        part2Max: graded.part2Max,
+        part3Correct: graded.part3Correct,
+        part3Total: graded.part3Total,
+        part3Score: graded.part3Score,
+        part3Max: graded.part3Max,
+        totalScore: graded.totalScore,
+        maxTotalScore: graded.maxTotalScore,
+        warnings: [...new Set(warnings)],
+        createdAt: new Date().toISOString(),
+        createdBy: req.user!.id,
+      };
+
+      const existingResults = await loadOmrResults(exam.id);
+      const nextResults = [result, ...existingResults].slice(0, 500);
+      const db = getDb();
+      db.omrResults = [...(db.omrResults || []).filter((r) => r.omrExamId !== exam.id), ...nextResults];
+      saveDbLocalOnly(db);
+      await saveOmrResultsToSupabase(exam.id, nextResults);
+
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Lỗi nhận diện và chấm phiếu trắc nghiệm.',
+      });
+    }
+  });
+
+  app.put('/api/omr/exams/:examId/results/:resultId', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const exam = allExams.find((e) => e.id === req.params.examId);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(exam, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền chỉnh sửa bài này.' });
+        return;
+      }
+
+      const existingResults = await loadOmrResults(exam.id);
+      const idx = existingResults.findIndex((r) => r.id === req.params.resultId);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Không tìm thấy bài đã chấm.' });
+        return;
+      }
+
+      const prev = existingResults[idx];
+      const tpl = OMR_TEMPLATES[exam.templateId];
+      const body = req.body as Partial<OmrScanResult>;
+
+      const part1: Record<string, OmrMcqChoice> = { ...prev.part1 };
+      if (body.part1 && typeof body.part1 === 'object') {
+        for (let i = 1; i <= tpl.part1Count; i++) {
+          part1[String(i)] = normalizeOmrMcq((body.part1 as Record<string, unknown>)[String(i)]);
+        }
+      }
+      const part2: Record<string, OmrTfAnswer> = { ...prev.part2 };
+      if (body.part2 && typeof body.part2 === 'object') {
+        for (let i = 1; i <= tpl.part2Count; i++) {
+          const item = (body.part2 as Record<string, unknown>)[String(i)];
+          if (item && typeof item === 'object') {
+            const t = item as Record<string, unknown>;
+            part2[String(i)] = {
+              a: normalizeOmrTf(t.a),
+              b: normalizeOmrTf(t.b),
+              c: normalizeOmrTf(t.c),
+              d: normalizeOmrTf(t.d),
+            };
+          } else if (!part2[String(i)]) {
+            part2[String(i)] = createEmptyTfAnswer();
+          }
+        }
+      }
+      const part3: Record<string, string> = { ...prev.part3 };
+      if (body.part3 && typeof body.part3 === 'object') {
+        for (let i = 1; i <= tpl.part3Count; i++) {
+          part3[String(i)] = normalizeOmrShortAnswer(
+            String((body.part3 as Record<string, unknown>)[String(i)] || '')
+          ).slice(0, 12);
+        }
+      }
+
+      const examCode = normalizeOmrExamCode(
+        typeof body.examCode === 'string' ? body.examCode : prev.matchedExamCode || prev.examCode
+      ).slice(0, 12);
+
+      const graded = gradeOmrSheet({ exam, examCode, part1, part2, part3 });
+      const updated: OmrScanResult = {
+        ...prev,
+        sbd: normalizeOmrSbd(typeof body.sbd === 'string' ? body.sbd : prev.sbd).slice(0, 16),
+        studentName: String(typeof body.studentName === 'string' ? body.studentName : prev.studentName).trim().slice(0, 80),
+        studentClass: String(typeof body.studentClass === 'string' ? body.studentClass : prev.studentClass).trim().slice(0, 24),
+        examCode,
+        matchedExamCode: graded.matchedExamCode,
+        part1,
+        part2,
+        part3,
+        part1Correct: graded.part1Correct,
+        part1Total: graded.part1Total,
+        part1Score: graded.part1Score,
+        part1Max: graded.part1Max,
+        part2Score: graded.part2Score,
+        part2Max: graded.part2Max,
+        part3Correct: graded.part3Correct,
+        part3Total: graded.part3Total,
+        part3Score: graded.part3Score,
+        part3Max: graded.part3Max,
+        totalScore: graded.totalScore,
+        maxTotalScore: graded.maxTotalScore,
+        warnings: graded.warnings,
+        manuallyEdited: true,
+      };
+
+      const nextResults = [...existingResults];
+      nextResults[idx] = updated;
+      const db = getDb();
+      db.omrResults = [...(db.omrResults || []).filter((r) => r.omrExamId !== exam.id), ...nextResults];
+      saveDbLocalOnly(db);
+      await saveOmrResultsToSupabase(exam.id, nextResults);
+
+      res.json({ result: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể lưu chỉnh sửa bài chấm.',
+      });
+    }
+  });
+
+  app.delete('/api/omr/exams/:examId/results/:resultId', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const exam = allExams.find((e) => e.id === req.params.examId);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(exam, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền xóa bài này.' });
+        return;
+      }
+      const existingResults = await loadOmrResults(exam.id);
+      const nextResults = existingResults.filter((r) => r.id !== req.params.resultId);
+      const db = getDb();
+      db.omrResults = [...(db.omrResults || []).filter((r) => r.omrExamId !== exam.id), ...nextResults];
+      saveDbLocalOnly(db);
+      await saveOmrResultsToSupabase(exam.id, nextResults);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể xóa kết quả chấm.',
+      });
+    }
+  });
+
+  app.post('/api/omr/exams/:examId/export-excel', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const allExams = await loadOmrExams();
+      const exam = allExams.find((e) => e.id === req.params.examId);
+      if (!exam) {
+        res.status(404).json({ error: 'Không tìm thấy đề chấm phiếu.' });
+        return;
+      }
+      if (!canAccessOmrExam(exam, req.user!)) {
+        res.status(403).json({ error: 'Thầy không có quyền xuất Excel đề này.' });
+        return;
+      }
+      const results = await loadOmrResults(exam.id);
+      const buffer = await exportOmrResultsExcel({ exam, results });
+      const safeTitle = exam.title
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .replace(/Đ/g, 'D')
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'BangDiem_OMR';
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="OMR_${safeTitle}.xlsx"`);
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể xuất tệp Excel bảng điểm.',
       });
     }
   });

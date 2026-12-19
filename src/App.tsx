@@ -159,6 +159,7 @@ export default function App() {
   const [pendingGoogle, setPendingGoogle] = useState<PendingGoogleProfile | null>(null);
   const [pendingSection, setPendingSection] = useState<AppSection | null>(null);
   const [pendingPracticeExamId, setPendingPracticeExamId] = useState<string | null>(null);
+  const [pendingClassroomSubTab, setPendingClassroomSubTab] = useState<'assignments' | 'exam-rooms' | 'omr-grading' | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const userRef = useRef<User | null>(null);
@@ -621,7 +622,15 @@ export default function App() {
 
             <Suspense fallback={<SectionLoader />}>
               {section === 'home' && (
-                <HomeHub user={user} onNavigate={handleNav} onOpenAuth={openAuth} />
+                <HomeHub
+                  user={user}
+                  onNavigate={handleNav}
+                  onOpenAuth={openAuth}
+                  onOpenOmrGrading={() => {
+                    setPendingClassroomSubTab('omr-grading');
+                    handleNav('assignments', 'teacher');
+                  }}
+                />
               )}
               {section === 'ai-chat' && (
                 <div className="text-slate-900">
@@ -675,6 +684,8 @@ export default function App() {
                     user={user}
                     onOpenAuth={openAuth}
                     onOpenMaterials={() => handleNav('materials')}
+                    initialSubTab={pendingClassroomSubTab}
+                    onConsumedInitialSubTab={() => setPendingClassroomSubTab(null)}
                   />
                 </div>
               )}

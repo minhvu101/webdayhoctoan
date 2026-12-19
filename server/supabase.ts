@@ -15,6 +15,7 @@ import type {
   SubjectGradebookStudent,
   Submission,
 } from '../src/types.ts';
+import type { OmrExam, OmrScanResult } from '../src/lib/omrTypes.ts';
 
 export const SUPABASE_TABLE_NAMES = [
   'app_users',
@@ -823,8 +824,13 @@ async function reconcileTable(
     .map((r) => String(r[idColumn]))
     .filter((id) => {
       if (keepIds.has(id)) return false;
-      // Preserve per-room online exam question snapshots managed separately via room sync/delete helpers
-      if (table === 'app_settings' && id.startsWith('exam_room_questions_')) return false;
+      // Preserve per-room online exam question snapshots & OMR grading keys managed separately
+      if (
+        table === 'app_settings' &&
+        (id.startsWith('exam_room_questions_') || id.startsWith('omr_'))
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -1478,3 +1484,108 @@ export async function deleteOnlineExamRoomQuestionsFromSupabase(roomId: string):
     // Ignore cleanup errors
   }
 }
+
+const OMR_EXAMS_SETTING_KEY = 'omr_exams_v1';
+
+function getOmrResultsSettingKey(examId: string): string {
+  const safeId = String(examId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  return `omr_results_${safeId}`;
+}
+
+export async function fetchOmrExamsFromSupabase(): Promise<OmrExam[] | null> {
+  const client = getServerSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('app_settings')
+      .select('data')
+      .eq('key', OMR_EXAMS_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data) return [];
+    const list = (data as { data?: unknown }).data;
+    return Array.isArray(list) ? (list as OmrExam[]) : [];
+  } catch (err) {
+    console.warn('Supabase OMR exams fetch error:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+export async function saveOmrExamsToSupabase(exams: OmrExam[]): Promise<boolean> {
+  const client = getServerSupabaseClient();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('app_settings').upsert(
+      {
+        key: OMR_EXAMS_SETTING_KEY,
+        data: exams,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.warn('Supabase OMR exams save error:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Supabase OMR exams save error:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export async function fetchOmrResultsFromSupabase(examId: string): Promise<OmrScanResult[] | null> {
+  const client = getServerSupabaseClient();
+  if (!client || !examId) return null;
+  try {
+    const key = getOmrResultsSettingKey(examId);
+    const { data, error } = await client
+      .from('app_settings')
+      .select('data')
+      .eq('key', key)
+      .maybeSingle();
+    if (error || !data) return [];
+    const list = (data as { data?: unknown }).data;
+    return Array.isArray(list) ? (list as OmrScanResult[]) : [];
+  } catch (err) {
+    console.warn('Supabase OMR results fetch error:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+export async function saveOmrResultsToSupabase(
+  examId: string,
+  results: OmrScanResult[]
+): Promise<boolean> {
+  const client = getServerSupabaseClient();
+  if (!client || !examId) return false;
+  try {
+    const key = getOmrResultsSettingKey(examId);
+    const { error } = await client.from('app_settings').upsert(
+      {
+        key,
+        data: results,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.warn('Supabase OMR results save error:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('Supabase OMR results save error:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export async function deleteOmrResultsFromSupabase(examId: string): Promise<void> {
+  const client = getServerSupabaseClient();
+  if (!client || !examId) return;
+  try {
+    await client.from('app_settings').delete().eq('key', getOmrResultsSettingKey(examId));
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
