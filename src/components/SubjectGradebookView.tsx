@@ -19,7 +19,7 @@ import {
   Pencil,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   batchCreateFirestoreGradebookStudents,
   batchDeleteFirestoreGradebookStudents,
@@ -353,56 +353,60 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     if (!isTeacher || !user) return;
     setLoading(true);
     try {
-      if (useFirestore) {
-        let loaded = await listFirestoreGradebookClasses(user.id);
-        const seedKey = `gb_seeded_v1_${user.id}`;
-        if (loaded.length === 0) {
-          let alreadySeeded = false;
-          try {
-            alreadySeeded = Boolean(localStorage.getItem(seedKey));
-          } catch {
-            alreadySeeded = false;
-          }
-          if (!alreadySeeded) {
+      if (useFirestore && !isFirestoreQuotaCircuitOpen()) {
+        try {
+          let loaded = await listFirestoreGradebookClasses(user.id);
+          const seedKey = `gb_seeded_v1_${user.id}`;
+          if (loaded.length === 0) {
+            let alreadySeeded = false;
+            try {
+              alreadySeeded = Boolean(localStorage.getItem(seedKey));
+            } catch {
+              alreadySeeded = false;
+            }
+            if (!alreadySeeded) {
+              try {
+                localStorage.setItem(seedKey, '1');
+              } catch {
+                // ignore storage quota
+              }
+              const starter = await createFirestoreGradebookClass({
+                className: '12A1',
+                subjectName: 'Toán',
+                schoolYear: '2025-2026',
+                term: 'HK2',
+                teacherId: user.id,
+                teacherName: user.name,
+              });
+              await batchCreateFirestoreGradebookStudents(
+                starter.id,
+                user.id,
+                starter.term,
+                STARTER_SAMPLE_ROWS
+              );
+              loaded = [starter];
+            }
+          } else {
             try {
               localStorage.setItem(seedKey, '1');
             } catch {
-              // ignore storage quota
+              // ignore
             }
-            const starter = await createFirestoreGradebookClass({
-              className: '12A1',
-              subjectName: 'Toán',
-              schoolYear: '2025-2026',
-              term: 'HK2',
-              teacherId: user.id,
-              teacherName: user.name,
-            });
-            await batchCreateFirestoreGradebookStudents(
-              starter.id,
-              user.id,
-              starter.term,
-              STARTER_SAMPLE_ROWS
-            );
-            loaded = [starter];
           }
-        } else {
-          try {
-            localStorage.setItem(seedKey, '1');
-          } catch {
-            // ignore
-          }
+          setClasses(loaded);
+          setSelectedClassId((prev) =>
+            prev && loaded.some((c) => c.id === prev) ? prev : loaded[0]?.id ?? ''
+          );
+          return;
+        } catch {
+          // Fall back to Express/Supabase API when Firestore quota is exceeded
         }
-        setClasses(loaded);
-        setSelectedClassId((prev) =>
-          prev && loaded.some((c) => c.id === prev) ? prev : loaded[0]?.id ?? ''
-        );
-      } else {
-        const res = await apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes');
-        setClasses(res.classes);
-        setSelectedClassId((prev) =>
-          prev && res.classes.some((c) => c.id === prev) ? prev : res.classes[0]?.id ?? ''
-        );
       }
+      const res = await apiFetch<{ classes: SubjectGradebookClass[] }>('/api/gradebook/classes');
+      setClasses(res.classes);
+      setSelectedClassId((prev) =>
+        prev && res.classes.some((c) => c.id === prev) ? prev : res.classes[0]?.id ?? ''
+      );
     } catch (err) {
       showToast({
         variant: 'error',
@@ -418,20 +422,24 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
     async (classId: string) => {
       if (!isTeacher || !user || !classId) return;
       try {
-        if (useFirestore) {
-          const list = await listFirestoreGradebookStudents(classId, user.id);
-          setStudents(list);
-          setScoreDrafts({});
-          dirtyIdsRef.current.clear();
-          setSaveStatus((prev) => (prev === 'error' ? 'idle' : prev));
-        } else {
-          const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
-            `/api/gradebook/classes/${classId}/students`
-          );
-          setStudents(res.students);
-          setScoreDrafts({});
-          dirtyIdsRef.current.clear();
+        if (useFirestore && !isFirestoreQuotaCircuitOpen()) {
+          try {
+            const list = await listFirestoreGradebookStudents(classId, user.id);
+            setStudents(list);
+            setScoreDrafts({});
+            dirtyIdsRef.current.clear();
+            setSaveStatus((prev) => (prev === 'error' ? 'idle' : prev));
+            return;
+          } catch {
+            // Fall back to Express/Supabase API when Firestore quota is exceeded
+          }
         }
+        const res = await apiFetch<{ students: SubjectGradebookStudent[] }>(
+          `/api/gradebook/classes/${classId}/students`
+        );
+        setStudents(res.students);
+        setScoreDrafts({});
+        dirtyIdsRef.current.clear();
       } catch (err) {
         showToast({
           variant: 'error',

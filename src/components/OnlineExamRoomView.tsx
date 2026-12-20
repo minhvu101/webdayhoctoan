@@ -235,6 +235,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   const [enteringRoomId, setEnteringRoomId] = useState<string | null>(null);
   const [loadedRoomQuestions, setLoadedRoomQuestions] = useState<Record<string, Question[]>>({});
   const syncedRoomQuestionsRef = useRef<Set<string>>(new Set());
+  const syncedRoomBatchRef = useRef(false);
 
   // Student Access Code Gate Modal
   const [codeGateRoom, setCodeGateRoom] = useState<EnrichedExamRoom | null>(null);
@@ -399,6 +400,75 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         mergedMap.set(r.id, r);
       }
 
+      // Read browser-cached rooms as a rescue source (e.g. rooms still visible on teacher's browser
+      // when Supabase app_settings was previously empty and Firebase hit daily quota).
+      let localCachedRooms: EnrichedExamRoom[] = [];
+      try {
+        const rawCache = localStorage.getItem(cacheKey);
+        if (rawCache) {
+          const parsed = JSON.parse(rawCache) as EnrichedExamRoom[];
+          if (Array.isArray(parsed)) localCachedRooms = parsed;
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+
+      const missingRoomsToBackup: EnrichedExamRoom[] = [];
+      const missingAttemptsToBackup: OnlineExamAttempt[] = [];
+      for (const cached of localCachedRooms) {
+        if (!cached?.id) continue;
+        const existing = mergedMap.get(cached.id);
+        if (!existing) {
+          mergedMap.set(cached.id, cached);
+          if (isTeacher && !apiFailed) {
+            missingRoomsToBackup.push(cached);
+            if (Array.isArray(cached.attempts) && cached.attempts.length > 0) {
+              missingAttemptsToBackup.push(...cached.attempts);
+            }
+          }
+        } else {
+          // Merge any cached attempts missing from Supabase response
+          const existingAttempts = existing.attempts || [];
+          const cachedAttempts = Array.isArray(cached.attempts) ? cached.attempts : [];
+          if (cachedAttempts.length > 0) {
+            const existingAttemptIds = new Set(existingAttempts.map((a) => a.id));
+            const extraAttempts = cachedAttempts.filter((a) => a?.id && !existingAttemptIds.has(a.id));
+            if (extraAttempts.length > 0) {
+              const mergedAtts = mergeRoomAttempts(existingAttempts, cachedAttempts);
+              mergedMap.set(cached.id, {
+                ...existing,
+                attempts: mergedAtts,
+                attemptCount: Math.max(existing.attemptCount, mergedAtts.length),
+                uniqueStudentCount: Math.max(
+                  existing.uniqueStudentCount,
+                  new Set(mergedAtts.map((a) => a.studentId)).size
+                ),
+              });
+              if (isTeacher && !apiFailed) {
+                missingAttemptsToBackup.push(...extraAttempts);
+              }
+            }
+          }
+        }
+      }
+
+      // One-time silent rescue of cached teacher rooms & attempts into Supabase
+      if (
+        isTeacher &&
+        !apiFailed &&
+        !syncedRoomBatchRef.current &&
+        (missingRoomsToBackup.length > 0 || missingAttemptsToBackup.length > 0)
+      ) {
+        syncedRoomBatchRef.current = true;
+        void apiFetch('/api/exam-rooms/sync-batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            rooms: missingRoomsToBackup,
+            attempts: missingAttemptsToBackup,
+          }),
+        }).catch(() => undefined);
+      }
+
       const apiHasRooms = (apiRes.rooms || []).length > 0;
       const shouldQueryFirestoreInLobby =
         Boolean(auth.currentUser) && !fsQuotaHit && (forceCloudSync || !apiHasRooms);
@@ -425,27 +495,18 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
         const uid = auth.currentUser.uid;
         if (!fsFailed) {
-          // Silently mirror Firestore rooms that are not yet backed up in Express/Supabase (teacher only)
-          if (isTeacher && !apiFailed) {
-            const missingInBackup = fsRooms.filter((rm) => !mergedMap.has(rm.id)).slice(0, 10);
-            if (missingInBackup.length > 0) {
-              void Promise.all(
-                missingInBackup.map((rm) =>
-                  apiFetch('/api/exam-rooms', {
-                    method: 'POST',
-                    body: JSON.stringify(rm),
-                  }).catch(() => undefined)
-                )
-              );
-            }
-          }
-
           // Only fetch per-room attempts in lobby during explicit manual cloud sync (forceCloudSync)
           // or when Supabase has no data yet for that room; Monitor & Excel fetch full attempts on-demand.
           const openOrRecentIds = new Set(fsRooms.slice(0, 3).map((rm) => rm.id));
+          const fsRoomsMissingInApi: OnlineExamRoom[] = [];
+          const fsAttemptsToBackup: OnlineExamAttempt[] = [];
+
           await Promise.all(
             fsRooms.map(async (r) => {
-              const existingApi = mergedMap.get(r.id);
+              const existingApi = (apiRes.rooms || []).find((x) => x.id === r.id);
+              const existingMerged = mergedMap.get(r.id);
+              if (!existingApi) fsRoomsMissingInApi.push(r);
+
               const shouldFetchLobbyAttempts =
                 !isFirestoreQuotaCircuitOpen() &&
                 (forceCloudSync
@@ -465,6 +526,10 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                   fsMyAttempts = fsAllAttempts.filter(
                     (a) => a.studentId === uid || a.studentId === user?.id
                   );
+                  if (fsAllAttempts.length > 0 && !apiFailed) {
+                    const existingIds = new Set((existingApi?.attempts || []).map((a) => a.id));
+                    fsAttemptsToBackup.push(...fsAllAttempts.filter((a) => !existingIds.has(a.id)));
+                  }
                 } else {
                   fsMyAttempts = await listFirestoreExamRoomAttemptsForStudent(r.id, uid).catch(
                     () => []
@@ -473,20 +538,23 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
               }
 
               const mergedAllAttempts =
-                fsAllAttempts || existingApi?.attempts
-                  ? mergeRoomAttempts(fsAllAttempts || [], existingApi?.attempts || [])
+                fsAllAttempts || existingMerged?.attempts
+                  ? mergeRoomAttempts(fsAllAttempts || [], existingMerged?.attempts || [])
                   : undefined;
               const mergedMyAttempts = mergeRoomAttempts(
                 fsMyAttempts,
-                existingApi?.myAttempts || []
+                existingMerged?.myAttempts || []
               ).sort((a, b) => a.attemptNumber - b.attemptNumber);
 
               const attemptCount = mergedAllAttempts
                 ? mergedAllAttempts.length
-                : Math.max(existingApi?.attemptCount ?? 0, mergedMyAttempts.length);
+                : Math.max(existingMerged?.attemptCount ?? 0, mergedMyAttempts.length);
               const uniqueStudentCount = mergedAllAttempts
                 ? new Set(mergedAllAttempts.map((a) => a.studentId)).size
-                : Math.max(existingApi?.uniqueStudentCount ?? 0, mergedMyAttempts.length > 0 ? 1 : 0);
+                : Math.max(
+                    existingMerged?.uniqueStudentCount ?? 0,
+                    mergedMyAttempts.length > 0 ? 1 : 0
+                  );
 
               mergedMap.set(r.id, {
                 ...r,
@@ -497,6 +565,21 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
               });
             })
           );
+
+          // Batch-mirror any Firestore rooms/attempts missing from Supabase in a single request
+          if (
+            isTeacher &&
+            !apiFailed &&
+            (fsRoomsMissingInApi.length > 0 || fsAttemptsToBackup.length > 0)
+          ) {
+            void apiFetch('/api/exam-rooms/sync-batch', {
+              method: 'POST',
+              body: JSON.stringify({
+                rooms: fsRoomsMissingInApi,
+                attempts: fsAttemptsToBackup,
+              }),
+            }).catch(() => undefined);
+          }
         }
       }
 
@@ -511,16 +594,17 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         } catch {
           // Ignore storage quota issues
         }
+        // Never show an alarming empty-backup error when rooms are visible on screen.
         if (fsQuotaHit && isTeacher && forceCloudSync) {
           setLoadNoticeKind('info');
           setLoadWarning(
-            'Dữ liệu phòng thi đang chạy ổn định từ máy chủ Supabase (không giới hạn lượt đọc). Kho Firebase dự phòng tạm hết lượt miễn phí trong ngày — sẽ tự đặt lại lúc 15:00 chiều theo giờ Việt Nam.'
+            'Các phòng thi đang hiển thị và hoạt động bình thường trên Supabase / bộ nhớ máy. Lượt đọc miễn phí của Firebase tạm đầy trong ngày — sẽ tự đặt lại lúc 15:00 chiều giờ Việt Nam.'
           );
         }
       } else if (fsQuotaHit && isTeacher) {
         setLoadNoticeKind('error');
         setLoadWarning(
-          'Hạn mức lượt đọc miễn phí trong ngày của Firebase đã tạm đầy (tự làm mới vào 15:00 chiều giờ Việt Nam) và chưa có dữ liệu phòng thi trên máy chủ dự phòng Supabase.'
+          'Kho Firebase tạm hết lượt đọc miễn phí trong ngày (tự làm mới lúc 15:00 chiều giờ Việt Nam) và trên Supabase chưa có phòng thi nào. Thầy hãy mở trang này trên trình duyệt đang lưu phòng cũ để hệ thống tự đồng bộ, hoặc bấm "Tạo phòng thi mới".'
         );
       } else if (fsFailed && !apiHasRooms) {
         setLoadNoticeKind('error');
@@ -569,8 +653,17 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
         if (syncedRoomQuestionsRef.current.has(room.id)) continue;
         syncedRoomQuestionsRef.current.add(room.id);
         const resolved = await ensureRoomQuestionsLoaded(room).catch(() => [] as Question[]);
+        if (cancelled) break;
+        // Always back up room metadata & cached attempts to Supabase even if questions could not be resolved due to quota
+        await apiFetch('/api/exam-rooms/sync-batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            rooms: [room],
+            attempts: Array.isArray(room.attempts) ? room.attempts : [],
+          }),
+        }).catch(() => undefined);
         if (cancelled || resolved.length === 0) continue;
-        // Also ensure room metadata exists on Express/Supabase backup
+        // Mirror full question snapshot so students never hit missing questions
         await apiFetch('/api/exam-rooms', {
           method: 'POST',
           body: JSON.stringify({
@@ -601,9 +694,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
             createdAt: room.createdAt,
             questionsSnapshot: compactQuestionsForBackup(resolved),
           }),
-        }).catch(() => {
-          syncedRoomQuestionsRef.current.delete(room.id);
-        });
+        }).catch(() => undefined);
       }
     })();
 
@@ -727,25 +818,21 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     setCreateError('');
     try {
       let created: OnlineExamRoom | null = null;
-      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
-        try {
-          created = await saveFirestoreExamRoom(roomInput);
-          // Mirror immediately to Express + Supabase backup with full question snapshot so students never hit missing questions
-          await apiFetch('/api/exam-rooms', {
-            method: 'POST',
-            body: JSON.stringify({ ...created, questionsSnapshot }),
-          }).catch(() => undefined);
-        } catch {
-          // Firestore unavailable or daily quota exceeded — fall back directly to Express + Supabase
-          created = null;
-        }
-      }
-      if (!created) {
+      // Supabase-first: always save directly to Express + Supabase so rooms never depend on Firebase daily quota
+      try {
         const res = await apiFetch<{ room: OnlineExamRoom }>('/api/exam-rooms', {
           method: 'POST',
           body: JSON.stringify({ ...roomInput, questionsSnapshot }),
         });
         created = res.room;
+      } catch {
+        created = null;
+      }
+      if (!created && auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+        created = await saveFirestoreExamRoom(roomInput);
+      }
+      if (!created) {
+        throw new Error('Không thể lưu phòng thi lúc này. Vui lòng thử lại.');
       }
 
       if (resolvedChosenQuestions.length > 0) {
@@ -1062,8 +1149,23 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     };
 
     let saved: OnlineExamAttempt;
-    if (auth.currentUser) {
-      try {
+    // Supabase-first: student submissions land directly in Supabase with zero Firebase quota consumption
+    try {
+      const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
+        `/api/exam-rooms/${room.id}/attempts`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            ...payload,
+            studentClass: user.className || room.targetClass || '',
+            roomSnapshot,
+            gradedSnapshot,
+          }),
+        }
+      );
+      saved = res.attempt;
+    } catch (apiErr) {
+      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
         saved = await saveFirestoreExamRoomAttempt(
           {
             roomId: room.id,
@@ -1097,47 +1199,9 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           },
           !room.allowRetake
         );
-        // Mirror non-blockingly to Express + Supabase backup
-        void apiFetch(`/api/exam-rooms/${room.id}/attempts`, {
-          method: 'POST',
-          body: JSON.stringify({
-            ...payload,
-            attemptId: saved.id,
-            studentClass: user.className || room.targetClass || '',
-            roomSnapshot,
-            gradedSnapshot,
-          }),
-        }).catch(() => undefined);
-      } catch {
-        // Resilient fallback to Express API + Supabase if Firestore is transiently unreachable or room only exists on Express
-        const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
-          `/api/exam-rooms/${room.id}/attempts`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              ...payload,
-              studentClass: user.className || room.targetClass || '',
-              roomSnapshot,
-              gradedSnapshot,
-            }),
-          }
-        );
-        saved = res.attempt;
+      } else {
+        throw apiErr;
       }
-    } else {
-      const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
-        `/api/exam-rooms/${room.id}/attempts`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ...payload,
-            studentClass: user.className || room.targetClass || '',
-            roomSnapshot,
-            gradedSnapshot,
-          }),
-        }
-      );
-      saved = res.attempt;
     }
 
     setRooms((prev) =>
@@ -1170,17 +1234,34 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
   const fetchMergedRoomAttempts = useCallback(
     async (room: EnrichedExamRoom): Promise<OnlineExamAttempt[]> => {
-      const [fsList, apiRes] = await Promise.all([
-        auth.currentUser
-          ? listFirestoreExamRoomAttemptsForTeacher(room.id, room.createdBy, isAdmin).catch(
-              () => [] as OnlineExamAttempt[]
-            )
-          : Promise.resolve([] as OnlineExamAttempt[]),
-        apiFetch<{ attempts: OnlineExamAttempt[] }>(`/api/exam-rooms/${room.id}/attempts`).catch(
-          () => ({ attempts: [] as OnlineExamAttempt[] })
-        ),
-      ]);
-      return mergeRoomAttempts(fsList, apiRes.attempts || []);
+      // Supabase-first: if Supabase already has attempts for this room, skip Firestore completely (0 reads).
+      const apiRes = await apiFetch<{ attempts: OnlineExamAttempt[] }>(
+        `/api/exam-rooms/${room.id}/attempts`
+      ).catch(() => ({ attempts: [] as OnlineExamAttempt[] }));
+      if ((apiRes.attempts || []).length > 0) {
+        return apiRes.attempts;
+      }
+
+      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+        const fsList = await listFirestoreExamRoomAttemptsForTeacher(
+          room.id,
+          room.createdBy,
+          isAdmin
+        ).catch(() => [] as OnlineExamAttempt[]);
+        if (fsList.length > 0) {
+          // Silently rescue Firestore-only attempts into Supabase so future opens use 0 Firebase reads
+          void apiFetch('/api/exam-rooms/sync-batch', {
+            method: 'POST',
+            body: JSON.stringify({
+              rooms: [room],
+              attempts: fsList,
+            }),
+          }).catch(() => undefined);
+          return mergeRoomAttempts(fsList, apiRes.attempts || []);
+        }
+      }
+
+      return Array.isArray(room.attempts) ? room.attempts : [];
     },
     [isAdmin]
   );

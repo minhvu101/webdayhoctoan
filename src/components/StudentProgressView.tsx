@@ -10,7 +10,7 @@ import {
   Tooltip,
 } from 'recharts';
 import { apiFetch } from '../lib/api.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   getStudentSubmission,
   listFirestoreAssignments,
@@ -55,7 +55,7 @@ export const StudentProgressView: React.FC<StudentProgressViewProps> = ({
           apiData.submissions.length > 0 ||
           apiData.totalMaterialsCount > 0;
 
-        if (!auth.currentUser || apiHasData) {
+        if (!auth.currentUser || apiHasData || isFirestoreQuotaCircuitOpen()) {
           setData(apiData);
           return;
         }

@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
 import { detectDocTypeFromMaterial, type DocSubTypeLabel } from '../lib/autoClassify.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   deleteFirestoreMaterial,
   listFirestoreExams,
@@ -222,7 +222,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       const apiHasMaterials = allPool.length > 0;
       const apiHasExams = mergedExams.length > 0;
 
-      if (auth.currentUser && (!apiHasMaterials || !apiHasExams)) {
+      if (auth.currentUser && !isFirestoreQuotaCircuitOpen() && (!apiHasMaterials || !apiHasExams)) {
         try {
           const [fsMats, fsExams] = await Promise.all([
             !apiHasMaterials

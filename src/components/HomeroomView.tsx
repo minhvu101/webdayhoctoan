@@ -19,7 +19,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile } from '../lib/api.ts';
-import { auth } from '../lib/firebase.ts';
+import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
 import {
   createFirestoreHomeroomClass,
   deleteFirestoreHomeroomStudent,
@@ -222,24 +222,30 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
 
   const loadClasses = async () => {
     if (!isTeacher) return;
-    if (auth.currentUser) {
-      let fsClasses = await listFirestoreHomeroomClasses(auth.currentUser.uid);
-      if (fsClasses.length === 0 && user) {
-        const created = await createFirestoreHomeroomClass({
-          name: '12A1',
-          schoolYear: '2026 - 2027',
-          teacherId: auth.currentUser.uid,
-          teacherName: user.name,
-        });
-        fsClasses = [created];
+    if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+      try {
+        let fsClasses = await listFirestoreHomeroomClasses(auth.currentUser.uid);
+        if (fsClasses.length === 0 && user) {
+          const created = await createFirestoreHomeroomClass({
+            name: '12A1',
+            schoolYear: '2026 - 2027',
+            teacherId: auth.currentUser.uid,
+            teacherName: user.name,
+          });
+          fsClasses = [created];
+        }
+        setClasses(fsClasses);
+        if (fsClasses.length > 0 && !activeClassId) {
+          setActiveClassId(fsClasses[0].id);
+        }
+        return;
+      } catch {
+        // Fall back to Express/Supabase API when Firestore is unavailable or quota is full
       }
-      setClasses(fsClasses);
-      if (fsClasses.length > 0 && !activeClassId) {
-        setActiveClassId(fsClasses[0].id);
-      }
-      return;
     }
-    const res = await apiFetch<{ classes: HomeroomClass[] }>('/api/homeroom/classes');
+    const res = await apiFetch<{ classes: HomeroomClass[] }>('/api/homeroom/classes').catch(() => ({
+      classes: [] as HomeroomClass[],
+    }));
     setClasses(res.classes);
     if (res.classes.length > 0 && !activeClassId) {
       setActiveClassId(res.classes[0].id);
@@ -248,14 +254,18 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
 
   const loadStudents = async (classId: string) => {
     if (!isTeacher || !classId) return;
-    if (auth.currentUser) {
-      const fsStudents = await listFirestoreHomeroomStudents(classId, auth.currentUser.uid);
-      setStudents(fsStudents);
-      return;
+    if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+      try {
+        const fsStudents = await listFirestoreHomeroomStudents(classId, auth.currentUser.uid);
+        setStudents(fsStudents);
+        return;
+      } catch {
+        // Fall back to Express/Supabase API when Firestore is unavailable or quota is full
+      }
     }
     const res = await apiFetch<{ students: HomeroomStudent[] }>(
       `/api/homeroom/classes/${classId}/students`
-    );
+    ).catch(() => ({ students: [] as HomeroomStudent[] }));
     setStudents(res.students);
   };
 

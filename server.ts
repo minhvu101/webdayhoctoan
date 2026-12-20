@@ -28,6 +28,7 @@ import {
   saveOnlineExamRoomQuestionsToSupabase,
   scheduleAutoSyncToSupabase,
   SUPABASE_SCHEMA_SQL,
+  syncOnlineExamBatchToSupabase,
   syncOnlineExamMutationToSupabase,
 } from './server/supabase.ts';
 import { exportOmrResultsExcel, scanOmrSheetWithAI } from './server/omrGrader.ts';
@@ -4300,13 +4301,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     const db = getDb();
     db.onlineExamRooms = db.onlineExamRooms ?? [];
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
-    if (IS_VERCEL) {
-      const remote = await fetchOnlineExamDataFromSupabase();
-      if (remote) {
-        db.onlineExamRooms = remote.rooms;
-        db.onlineExamAttempts = remote.attempts;
-        saveDbLocalOnly(db);
-      }
+    const remote = await fetchOnlineExamDataFromSupabase();
+    if (remote) {
+      db.onlineExamRooms = remote.rooms;
+      db.onlineExamAttempts = remote.attempts;
+      saveDbLocalOnly(db);
     }
     const uid = req.user?.id;
     const isTeacherUser = req.user?.role === 'teacher';
@@ -4521,6 +4520,146 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.status(201).json({ room, snapshotSavedCount: sanitizedSnapshot.length });
   });
 
+  app.post('/api/exam-rooms/sync-batch', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        rooms?: unknown;
+        attempts?: unknown;
+      };
+      const db = getDb();
+      db.onlineExamRooms = db.onlineExamRooms ?? [];
+      db.onlineExamAttempts = db.onlineExamAttempts ?? [];
+
+      const admin = isAdminUser(req.user);
+      const safeRooms: OnlineExamRoom[] = [];
+      const rawRooms = Array.isArray(body.rooms) ? body.rooms.slice(0, 60) : [];
+      for (const item of rawRooms) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Partial<OnlineExamRoom>;
+        const id = typeof r.id === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(r.id) ? r.id : '';
+        const title = String(r.title || '').trim().slice(0, 240);
+        if (!id || !title) continue;
+        const ownerId =
+          typeof r.createdBy === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(r.createdBy)
+            ? r.createdBy
+            : req.user!.id;
+        if (!admin && ownerId !== req.user!.id) continue;
+
+        const qIds = Array.isArray(r.questionIds)
+          ? r.questionIds.map(String).filter(Boolean).slice(0, 120)
+          : [];
+        safeRooms.push({
+          id,
+          title,
+          category:
+            r.category === 'quick_test' || r.category === 'midterm_final' || r.category === 'thpt_qg'
+              ? r.category
+              : 'midterm_final',
+          mode: r.mode === 'exam' ? 'exam' : 'practice',
+          grade: r.grade === '10' || r.grade === '11' ? r.grade : '12',
+          targetClass: String(r.targetClass || 'Tất cả').trim().slice(0, 40) || 'Tất cả',
+          termLabel: String(r.termLabel || 'Ôn thi').trim().slice(0, 80) || 'Ôn thi',
+          examId: String(r.examId || 'exam_synced').slice(0, 128),
+          examTitle: String(r.examTitle || title).trim().slice(0, 240),
+          questionIds: qIds,
+          durationMinutes: Math.min(240, Math.max(5, Math.round(Number(r.durationMinutes) || 20))),
+          accessCode: String(r.accessCode || '')
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9_-]/g, '')
+            .slice(0, 16),
+          shuffleQuestions: Boolean(r.shuffleQuestions),
+          shuffleOptions: Boolean(r.shuffleOptions),
+          allowRetake: Boolean(r.allowRetake),
+          showSolutionsAfterSubmit: r.showSolutionsAfterSubmit !== false,
+          detectTabSwitch: Boolean(r.detectTabSwitch),
+          status: r.status === 'waiting' || r.status === 'closed' ? r.status : 'open',
+          scheduledStartAt: r.scheduledStartAt ? String(r.scheduledStartAt).slice(0, 40) : undefined,
+          scheduledEndAt: r.scheduledEndAt ? String(r.scheduledEndAt).slice(0, 40) : undefined,
+          startedAt: r.startedAt ? String(r.startedAt).slice(0, 40) : undefined,
+          instructions: String(r.instructions || '').trim().slice(0, 1000),
+          createdBy: ownerId,
+          createdByName: String(r.createdByName || req.user!.name).trim().slice(0, 120),
+          createdAt:
+            typeof r.createdAt === 'string' && !Number.isNaN(Date.parse(r.createdAt))
+              ? r.createdAt
+              : new Date().toISOString(),
+        });
+      }
+
+      const safeAttempts: OnlineExamAttempt[] = [];
+      const rawAttempts = Array.isArray(body.attempts) ? body.attempts.slice(0, 500) : [];
+      for (const item of rawAttempts) {
+        if (!item || typeof item !== 'object') continue;
+        const a = item as Partial<OnlineExamAttempt>;
+        const id = typeof a.id === 'string' && /^[a-zA-Z0-9_-]{3,160}$/.test(a.id) ? a.id : '';
+        const roomId = typeof a.roomId === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(a.roomId) ? a.roomId : '';
+        if (!id || !roomId) continue;
+        const ownerId = typeof a.roomOwnerId === 'string' ? a.roomOwnerId : req.user!.id;
+        if (!admin && ownerId !== req.user!.id) continue;
+
+        const safeNum = (v: unknown, fallback = 0) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? n : fallback;
+        };
+        safeAttempts.push({
+          id,
+          roomId,
+          roomOwnerId: ownerId,
+          roomTitle: String(a.roomTitle || 'Phòng thi').trim().slice(0, 240),
+          examId: String(a.examId || 'exam_synced').slice(0, 128),
+          studentId: String(a.studentId || 'unknown').slice(0, 128),
+          studentName: String(a.studentName || 'Học sinh').trim().slice(0, 120),
+          studentClass: String(a.studentClass || '').trim().slice(0, 32),
+          attemptNumber: Math.max(1, Math.min(200, Math.round(safeNum(a.attemptNumber, 1)))),
+          answers: a.answers && typeof a.answers === 'object' ? a.answers : {},
+          part1Score: Math.max(0, Math.min(100, safeNum(a.part1Score, 0))),
+          part1Max: Math.max(0, Math.min(100, safeNum(a.part1Max, 0))),
+          part2Score: Math.max(0, Math.min(100, safeNum(a.part2Score, 0))),
+          part2Max: Math.max(0, Math.min(100, safeNum(a.part2Max, 0))),
+          part3Score: Math.max(0, Math.min(100, safeNum(a.part3Score, 0))),
+          part3Max: Math.max(0, Math.min(100, safeNum(a.part3Max, 0))),
+          part4Score: Math.max(0, Math.min(100, safeNum(a.part4Score, 0))),
+          part4Max: Math.max(0, Math.min(100, safeNum(a.part4Max, 0))),
+          essayScores: a.essayScores && typeof a.essayScores === 'object' ? a.essayScores : {},
+          essayFeedback: String(a.essayFeedback || '').slice(0, 2000),
+          totalScore: Math.max(0, Math.min(100, safeNum(a.totalScore, 0))),
+          maxTotalScore: Math.max(1, Math.min(100, safeNum(a.maxTotalScore, 10))),
+          correctCount: Math.max(0, Math.round(safeNum(a.correctCount, 0))),
+          totalQuestions: Math.max(1, Math.round(safeNum(a.totalQuestions, 1))),
+          durationUsedSec: Math.max(0, Math.min(86400, Math.round(safeNum(a.durationUsedSec, 0)))),
+          tabSwitchCount: Math.max(0, Math.min(500, Math.round(safeNum(a.tabSwitchCount, 0)))),
+          autoSubmitted: Boolean(a.autoSubmitted),
+          status: a.status === 'pending_grading' ? 'pending_grading' : 'graded',
+          submittedAt:
+            typeof a.submittedAt === 'string' && !Number.isNaN(Date.parse(a.submittedAt))
+              ? a.submittedAt
+              : new Date().toISOString(),
+          gradedAt:
+            typeof a.gradedAt === 'string' && !Number.isNaN(Date.parse(a.gradedAt))
+              ? a.gradedAt
+              : undefined,
+        });
+      }
+
+      if (safeRooms.length === 0 && safeAttempts.length === 0) {
+        res.json({ ok: true, roomsCount: db.onlineExamRooms.length, attemptsCount: db.onlineExamAttempts.length, saved: true });
+        return;
+      }
+
+      const result = await syncOnlineExamBatchToSupabase(db, {
+        rooms: safeRooms,
+        attempts: safeAttempts,
+      });
+      saveDbLocalOnly(db);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể đồng bộ hàng loạt phòng thi lên Supabase.',
+      });
+    }
+  });
+
   app.get('/api/exam-rooms/:roomId/questions', requireAuth, async (req: AuthedRequest, res) => {
     const roomId = String(req.params.roomId || '').trim();
     if (!/^[a-zA-Z0-9_-]{3,128}$/.test(roomId)) {
@@ -4722,13 +4861,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   app.get('/api/exam-rooms/:roomId/attempts', requireAuth, async (req: AuthedRequest, res) => {
     const db = getDb();
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
-    if (IS_VERCEL) {
-      const remote = await fetchOnlineExamDataFromSupabase();
-      if (remote) {
-        db.onlineExamRooms = remote.rooms;
-        db.onlineExamAttempts = remote.attempts;
-        saveDbLocalOnly(db);
-      }
+    const remote = await fetchOnlineExamDataFromSupabase();
+    if (remote) {
+      db.onlineExamRooms = remote.rooms;
+      db.onlineExamAttempts = remote.attempts;
+      saveDbLocalOnly(db);
     }
     const roomId = req.params.roomId;
     const allForRoom = db.onlineExamAttempts.filter((a) => a.roomId === roomId);

@@ -1353,6 +1353,84 @@ export async function syncOnlineExamMutationToSupabase(
   }
 }
 
+export async function syncOnlineExamBatchToSupabase(
+  localDb: DatabaseSchema,
+  batch: {
+    rooms: OnlineExamRoom[];
+    attempts: OnlineExamAttempt[];
+  }
+): Promise<{ roomsCount: number; attemptsCount: number; saved: boolean }> {
+  const client = getServerSupabaseClient();
+  if (!client) {
+    return {
+      roomsCount: (localDb.onlineExamRooms ?? []).length,
+      attemptsCount: (localDb.onlineExamAttempts ?? []).length,
+      saved: false,
+    };
+  }
+  try {
+    const remote = await fetchOnlineExamDataFromSupabase();
+    const roomsMap = new Map<string, OnlineExamRoom>();
+    for (const r of remote?.rooms ?? []) roomsMap.set(r.id, r);
+    for (const r of localDb.onlineExamRooms ?? []) {
+      if (!roomsMap.has(r.id)) roomsMap.set(r.id, r);
+    }
+    for (const r of batch.rooms) {
+      if (!r || !r.id) continue;
+      if (!roomsMap.has(r.id)) {
+        roomsMap.set(r.id, r);
+      }
+    }
+
+    const attemptsMap = new Map<string, OnlineExamAttempt>();
+    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, a);
+    for (const a of localDb.onlineExamAttempts ?? []) {
+      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, a);
+    }
+    for (const a of batch.attempts) {
+      if (!a || !a.id || !a.roomId) continue;
+      const existing = attemptsMap.get(a.id);
+      if (!existing || (existing.status !== 'graded' && a.status === 'graded')) {
+        attemptsMap.set(a.id, a);
+      }
+    }
+
+    const mergedRooms = Array.from(roomsMap.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    const mergedAttempts = Array.from(attemptsMap.values()).sort((a, b) =>
+      String(b.submittedAt || '').localeCompare(String(a.submittedAt || ''))
+    );
+
+    localDb.onlineExamRooms = mergedRooms;
+    localDb.onlineExamAttempts = mergedAttempts;
+
+    const nowIso = new Date().toISOString();
+    const { error } = await client.from('app_settings').upsert(
+      [
+        { key: 'online_exam_rooms', data: mergedRooms, updated_at: nowIso },
+        { key: 'online_exam_attempts', data: mergedAttempts, updated_at: nowIso },
+      ],
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.warn('Supabase online-exam batch sync warning:', error.message);
+      return { roomsCount: mergedRooms.length, attemptsCount: mergedAttempts.length, saved: false };
+    }
+    return { roomsCount: mergedRooms.length, attemptsCount: mergedAttempts.length, saved: true };
+  } catch (err) {
+    console.warn(
+      'Supabase online-exam batch sync error:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      roomsCount: (localDb.onlineExamRooms ?? []).length,
+      attemptsCount: (localDb.onlineExamAttempts ?? []).length,
+      saved: false,
+    };
+  }
+}
+
 const ROOM_QUESTIONS_KEY_PREFIX = 'exam_room_questions_';
 
 function getRoomQuestionsSettingKey(roomId: string): string {

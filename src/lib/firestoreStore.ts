@@ -1639,7 +1639,7 @@ function mapFirestoreExamRoomAttempt(id: string, roomId: string, d: Record<strin
 
 export async function listFirestoreExamRooms(): Promise<OnlineExamRoom[]> {
   const path = 'examRooms';
-  return cachedRead('examRooms:all', 180_000, async () => {
+  return cachedRead('examRooms:all', 900_000, async () => {
     try {
       const q = query(collection(db, path), where('grade', 'in', ['10', '11', '12']), limit(30));
       const snap = await getDocs(q);
@@ -1804,7 +1804,7 @@ export async function listFirestoreExamRoomAttemptsForTeacher(
   isAdminUser = false
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  return cachedRead(`examRoomAttempts:${roomId}:t:${ownerId}:${isAdminUser ? '1' : '0'}`, 120_000, async () => {
+  return cachedRead(`examRoomAttempts:${roomId}:t:${ownerId}:${isAdminUser ? '1' : '0'}`, 300_000, async () => {
     try {
       const q = isAdminUser
         ? query(collection(db, path), limit(120))
@@ -1816,7 +1816,7 @@ export async function listFirestoreExamRoomAttemptsForTeacher(
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
-  }, false);
+  });
 }
 
 export async function listFirestoreExamRoomAttemptsForStudent(
@@ -1824,7 +1824,7 @@ export async function listFirestoreExamRoomAttemptsForStudent(
   studentId: string
 ): Promise<OnlineExamAttempt[]> {
   const path = `examRooms/${roomId}/attempts`;
-  return cachedRead(`examRoomAttempts:${roomId}:s:${studentId}`, 120_000, async () => {
+  return cachedRead(`examRoomAttempts:${roomId}:s:${studentId}`, 300_000, async () => {
     try {
       const q = query(collection(db, path), where('studentId', '==', studentId), limit(30));
       const snap = await getDocs(q);
@@ -1834,7 +1834,7 @@ export async function listFirestoreExamRoomAttemptsForStudent(
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, path);
     }
-  }, false);
+  });
 }
 
 function sanitizeAttemptAnswers(
