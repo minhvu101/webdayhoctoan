@@ -29,6 +29,7 @@ import {
   Sparkles,
   ScanLine,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import { apiFetch } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial } from '../lib/autoClassify.ts';
 import { auth, isFirestoreQuotaCircuitOpen } from '../lib/firebase.ts';
@@ -89,6 +90,29 @@ import type {
 } from '../types.ts';
 
 export type ClassroomSubTab = 'assignments' | 'exam-rooms' | 'omr-grading';
+
+const SEED_EXAM_IDS = new Set(['exam_12_gk1']);
+const SEED_QUESTION_IDS = new Set([
+  'q_12_01',
+  'q_12_02',
+  'q_12_03',
+  'q_12_04',
+  'q_12_05',
+  'q_11_01',
+  'q_11_02',
+  'q_10_01',
+]);
+
+function readCachedFsList<T>(key: string): T[] {
+  try {
+    const raw = localStorage.getItem(`fs_cache_v1:${key}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as { value?: unknown };
+    return Array.isArray(parsed?.value) ? (parsed.value as T[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface AssignmentsViewProps {
   user: User | null;
@@ -289,26 +313,55 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
       let mergedHomeroom: HomeroomClass[] = [...(hrApiRes.classes || [])];
       let mergedGradebook: SubjectGradebookClass[] = [...(gbRes.classes || [])];
 
-      const apiHasAssignments = mergedAssignments.length > 0;
-      const apiHasQuestions = mergedQuestions.length > 0;
-      const apiHasExams = mergedExams.length > 0;
+      const apiHasAssignments = mergedAssignments.some((a) => a.id !== 'assign_01');
+      const apiHasRealQuestions = mergedQuestions.some((q) => !SEED_QUESTION_IDS.has(q.id));
+      const apiHasRealExams = mergedExams.some((ex) => !SEED_EXAM_IDS.has(ex.id));
 
-      // Strictly Supabase-first for both students and teachers: only query Firestore when Supabase
-      // returned empty data (cuts daily Firebase read units down to nearly 0).
+      // Rescue any exams/questions already cached in browser storage (0 Firestore reads)
+      const cachedFsQuestions = readCachedFsList<Question>('questions:all');
+      const cachedFsExams = readCachedFsList<Exam>('exams:all');
+      const apiQIdSet = new Set(mergedQuestions.map((q) => q.id));
+      const apiExIdSet = new Set(mergedExams.map((ex) => ex.id));
+
+      if (cachedFsQuestions.length > 0) {
+        const seenQ = new Set(mergedQuestions.map((q) => q.id));
+        mergedQuestions = [
+          ...cachedFsQuestions.filter((q) => q?.id && !seenQ.has(q.id)),
+          ...mergedQuestions,
+        ];
+      }
+      if (cachedFsExams.length > 0) {
+        const qMapCached = new Map(mergedQuestions.map((q) => [q.id, q]));
+        const seenEx = new Set(mergedExams.map((ex) => ex.id));
+        const extraCachedExams: ExamWithQuestions[] = cachedFsExams
+          .filter((ex) => ex?.id && !seenEx.has(ex.id))
+          .map((ex) => ({
+            ...ex,
+            questions: (ex.questionIds || [])
+              .map((id) => qMapCached.get(id))
+              .filter((q): q is Question => Boolean(q)),
+          }));
+        if (extraCachedExams.length > 0) {
+          mergedExams = [...extraCachedExams, ...mergedExams];
+        }
+      }
+
+      // Strictly Supabase-first once real teacher data exists in Supabase:
+      // ignore default seed rows so Khối 10/11/12 exams created earlier in Firestore still appear & auto-sync!
       const shouldQueryFirestore =
         Boolean(auth.currentUser) &&
         !isFirestoreQuotaCircuitOpen() &&
-        (!apiHasAssignments || (isTeacher && (!apiHasQuestions || !apiHasExams)));
+        (!apiHasAssignments || (isTeacher && (!apiHasRealQuestions || !apiHasRealExams)));
 
       if (shouldQueryFirestore && auth.currentUser) {
         const [fsAssignments, fsQuestions, fsExams, fsHomeroom, fsGradebook] = await Promise.all([
           !apiHasAssignments
             ? listFirestoreAssignments().catch(() => [])
             : Promise.resolve([] as Assignment[]),
-          !apiHasQuestions
+          !apiHasRealQuestions
             ? listFirestoreQuestions().catch(() => [])
             : Promise.resolve([] as Question[]),
-          !apiHasExams
+          !apiHasRealExams
             ? listFirestoreExams().catch(() => [])
             : Promise.resolve([] as Exam[]),
           isTeacher && mergedHomeroom.length === 0
@@ -323,8 +376,14 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         mergedQuestions = [...fsQuestions, ...mergedQuestions.filter((q) => !seenQ.has(q.id))];
         const qMap = new Map(mergedQuestions.map((q) => [q.id, q]));
 
-        const seenEx = new Set(fsExams.map((ex) => ex.id));
-        mergedExams = [...fsExams, ...mergedExams.filter((ex) => !seenEx.has(ex.id))];
+        const enrichedFsExams: ExamWithQuestions[] = fsExams.map((ex) => ({
+          ...ex,
+          questions: (ex.questionIds || [])
+            .map((id) => qMap.get(id))
+            .filter((q): q is Question => Boolean(q)),
+        }));
+        const seenEx = new Set(enrichedFsExams.map((ex) => ex.id));
+        mergedExams = [...enrichedFsExams, ...mergedExams.filter((ex) => !seenEx.has(ex.id))];
 
         const seenHr = new Set(fsHomeroom.map((c) => c.id));
         mergedHomeroom = [...fsHomeroom, ...mergedHomeroom.filter((c) => !seenHr.has(c.id))];
@@ -426,6 +485,25 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
         String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
 
+      // Silently sync any real exams & questions rescued from browser cache or Firestore to Supabase
+      if (isTeacher) {
+        const missingExams = mergedExams
+          .filter((ex) => ex?.id && !SEED_EXAM_IDS.has(ex.id) && !apiExIdSet.has(ex.id))
+          .map(({ questions: _q, ...rest }) => rest);
+        const missingQuestions = mergedQuestions.filter(
+          (q) => q?.id && !SEED_QUESTION_IDS.has(q.id) && !apiQIdSet.has(q.id)
+        );
+        if (missingExams.length > 0 || missingQuestions.length > 0) {
+          void apiFetch('/api/exams/sync-batch', {
+            method: 'POST',
+            body: JSON.stringify({
+              exams: missingExams,
+              questions: missingQuestions,
+            }),
+          }).catch(() => undefined);
+        }
+      }
+
       setAssignments(mergedAssignments);
       setBankQuestions(mergedQuestions);
       setAvailableExams(mergedExams);
@@ -438,6 +516,19 @@ export const AssignmentsView: React.FC<AssignmentsViewProps> = ({
 
   useEffect(() => {
     void loadAll();
+  }, [user?.id]);
+
+  // If Firebase Auth restores right after initial mount, reload once so real Firestore exams appear if Supabase only had seed rows
+  useEffect(() => {
+    let lastUid = auth.currentUser?.uid || '';
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      const nextUid = fbUser?.uid || '';
+      if (nextUid && nextUid !== lastUid) {
+        lastUid = nextUid;
+        void loadAll();
+      }
+    });
+    return () => unsub();
   }, [user?.id]);
 
   // All classes the teacher created from the start of the school year, grouped by Khối 10 / 11 / 12

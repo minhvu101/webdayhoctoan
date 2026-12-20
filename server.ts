@@ -3019,6 +3019,88 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     res.json({ ok: true, addedAssignments, addedQuestions });
   });
 
+  app.post('/api/exams/sync-batch', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        exams?: Exam[];
+        questions?: Question[];
+      };
+      const incomingExams = Array.isArray(body.exams) ? body.exams.slice(0, 120) : [];
+      const incomingQuestions = Array.isArray(body.questions) ? body.questions.slice(0, 500) : [];
+      const db = getDb();
+      let addedExams = 0;
+      let addedQuestions = 0;
+
+      const existingQIds = new Set(db.questions.map((q) => q.id));
+      for (const q of incomingQuestions) {
+        if (
+          q &&
+          typeof q.id === 'string' &&
+          q.id.trim() &&
+          typeof q.content === 'string' &&
+          q.content.trim() &&
+          !existingQIds.has(q.id)
+        ) {
+          db.questions.push({
+            ...q,
+            grade: q.grade === '10' || q.grade === '11' ? q.grade : '12',
+            createdBy: q.createdBy || req.user!.id,
+            createdByName: q.createdByName || req.user!.name,
+            createdAt:
+              typeof q.createdAt === 'string' && !Number.isNaN(Date.parse(q.createdAt))
+                ? q.createdAt
+                : new Date().toISOString(),
+          });
+          existingQIds.add(q.id);
+          addedQuestions += 1;
+        }
+      }
+
+      const existingExIds = new Set(db.exams.map((ex) => ex.id));
+      for (const ex of incomingExams) {
+        if (
+          ex &&
+          typeof ex.id === 'string' &&
+          ex.id.trim() &&
+          typeof ex.title === 'string' &&
+          ex.title.trim() &&
+          !existingExIds.has(ex.id)
+        ) {
+          const qIds = Array.isArray(ex.questionIds)
+            ? ex.questionIds.map(String).filter(Boolean).slice(0, 150)
+            : [];
+          db.exams.push({
+            id: ex.id.trim().slice(0, 128),
+            title: ex.title.trim().slice(0, 240),
+            grade: ex.grade === '10' || ex.grade === '11' ? ex.grade : '12',
+            durationMinutes: Math.min(240, Math.max(5, Math.round(Number(ex.durationMinutes) || 45))),
+            matrixSummary: Array.isArray(ex.matrixSummary) ? ex.matrixSummary.slice(0, 50) : [],
+            questionIds: qIds,
+            createdBy: ex.createdBy || req.user!.id,
+            createdByName: ex.createdByName || req.user!.name,
+            createdAt:
+              typeof ex.createdAt === 'string' && !Number.isNaN(Date.parse(ex.createdAt))
+                ? ex.createdAt
+                : new Date().toISOString(),
+            isPracticePublic: ex.isPracticePublic !== false,
+          });
+          existingExIds.add(ex.id);
+          addedExams += 1;
+        }
+      }
+
+      if (addedExams > 0 || addedQuestions > 0) {
+        saveDb(db);
+        await flushAutoSyncNow(db);
+      }
+      res.json({ ok: true, addedExams, addedQuestions, totalExams: db.exams.length });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể đồng bộ đề thi lên Supabase.',
+      });
+    }
+  });
+
   app.delete('/api/assignments/:id', requireTeacher, async (req: AuthedRequest, res) => {
     const db = getDb();
     const target = db.assignments.find((a) => a.id === req.params.id);

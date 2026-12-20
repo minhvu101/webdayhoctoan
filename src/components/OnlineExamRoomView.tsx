@@ -738,8 +738,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
   };
 
   const examsForSelectedGrade = useMemo(() => {
-    const filtered = availableExams.filter((ex) => ex.grade === formGrade);
-    return filtered.length > 0 ? filtered : availableExams;
+    return availableExams.filter((ex) => ex.grade === formGrade);
   }, [availableExams, formGrade]);
 
   const openCreateModal = (presetCategory?: OnlineExamCategory) => {
@@ -747,8 +746,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
     applyCategoryDefaults(cat);
     const targetGrade: GradeLevel = cat === 'thpt_qg' ? '12' : gradeFilter === 'all' ? '12' : gradeFilter;
     setFormGrade(targetGrade);
-    const firstExam =
-      availableExams.find((ex) => ex.grade === targetGrade) ?? availableExams[0] ?? null;
+    const firstExam = availableExams.find((ex) => ex.grade === targetGrade) ?? null;
     setFormExamId(firstExam?.id || '');
     setFormTitle(firstExam ? firstExam.title : '');
     setFormTargetClass('Tất cả');
@@ -2052,10 +2050,8 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                       const nextG = e.target.value as GradeLevel;
                       setFormGrade(nextG);
                       const first = availableExams.find((ex) => ex.grade === nextG);
-                      if (first) {
-                        setFormExamId(first.id);
-                        setFormTitle(first.title);
-                      }
+                      setFormExamId(first?.id || '');
+                      setFormTitle(first?.title || '');
                     }}
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
                   >
@@ -2067,7 +2063,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
 
                 <div className="sm:col-span-9 space-y-1.5">
                   <label className="block text-xs font-bold text-slate-800">
-                    2. Chọn đề thi từ Ngân hàng đề ({examsForSelectedGrade.length} đề sẵn có)
+                    2. Chọn đề thi từ Ngân hàng đề ({examsForSelectedGrade.length} đề Khối {formGrade})
                   </label>
                   <select
                     value={formExamId}
@@ -2080,7 +2076,7 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
                   >
                     {examsForSelectedGrade.length === 0 ? (
-                      <option value="">Chưa có đề trong Ngân hàng đề</option>
+                      <option value="">Chưa có đề Khối {formGrade} trong Ngân hàng đề</option>
                     ) : (
                       examsForSelectedGrade.map((ex) => (
                         <option key={ex.id} value={ex.id}>
@@ -2089,6 +2085,11 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
                       ))
                     )}
                   </select>
+                  {examsForSelectedGrade.length === 0 && (
+                    <p className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      Chưa thấy đề Khối {formGrade} đã đồng bộ trên máy chủ. Thầy vui lòng mở tab <strong>Ngân hàng đề</strong> để hệ thống tự đồng bộ đề Khối {formGrade} (hoặc tạo đề Khối {formGrade} mới) rồi quay lại giao đề nhé.
+                    </p>
+                  )}
                 </div>
               </div>
 

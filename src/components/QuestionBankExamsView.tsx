@@ -659,15 +659,29 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
       const nextCloudQIds = new Set<string>();
       const nextCloudExIds = new Set<string>();
 
+      const seedExamIds = new Set(['exam_12_gk1']);
+      const seedQuestionIds = new Set([
+        'q_12_01',
+        'q_12_02',
+        'q_12_03',
+        'q_12_04',
+        'q_12_05',
+        'q_11_01',
+        'q_11_02',
+        'q_10_01',
+      ]);
+      const apiHasRealQuestions = apiAllQuestions.some((q) => !seedQuestionIds.has(q.id));
+      const apiHasRealExams = apiExams.some((ex) => !seedExamIds.has(ex.id));
+
       if (
         auth.currentUser &&
         !isFirestoreQuotaCircuitOpen() &&
-        (apiAllQuestions.length === 0 || apiExams.length === 0)
+        (!apiHasRealQuestions || !apiHasRealExams)
       ) {
         try {
           const [fsAllQuestions, fsExams] = await Promise.all([
-            apiAllQuestions.length === 0 ? listFirestoreQuestions() : Promise.resolve([]),
-            apiExams.length === 0 ? listFirestoreExams() : Promise.resolve([]),
+            !apiHasRealQuestions ? listFirestoreQuestions() : Promise.resolve([]),
+            !apiHasRealExams ? listFirestoreExams() : Promise.resolve([]),
           ]);
 
           fsAllQuestions.forEach((q) => nextCloudQIds.add(q.id));
@@ -709,6 +723,23 @@ export const QuestionBankExamsView: React.FC<QuestionBankExamsViewProps> = ({
 
           const seenEx = new Set(enrichedFsExams.map((e) => e.id));
           mergedExams = [...enrichedFsExams, ...mergedExams.filter((e) => !seenEx.has(e.id))];
+
+          // Silently mirror real exams & questions from Firestore into Supabase so Phòng Thi Trực Tuyến sees them instantly
+          if (isTeacher && (fsExams.length > 0 || fsAllQuestions.length > 0)) {
+            const existingApiQIds = new Set(apiAllQuestions.map((q) => q.id));
+            const existingApiExIds = new Set(apiExams.map((ex) => ex.id));
+            const missingExams = fsExams.filter((ex) => !existingApiExIds.has(ex.id));
+            const missingQuestions = fsAllQuestions.filter((q) => !existingApiQIds.has(q.id));
+            if (missingExams.length > 0 || missingQuestions.length > 0) {
+              void apiFetch('/api/exams/sync-batch', {
+                method: 'POST',
+                body: JSON.stringify({
+                  exams: missingExams,
+                  questions: missingQuestions,
+                }),
+              }).catch(() => undefined);
+            }
+          }
         } catch {
           // Non-fatal: continue with API pool
         }
