@@ -1146,25 +1146,38 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       status: gradeRes.status,
     };
 
-    let saved: OnlineExamAttempt;
-    // Supabase-first: student submissions land directly in Supabase with zero Firebase quota consumption
+    let saved: OnlineExamAttempt | null = null;
+    let persistedAnywhere = false;
+    let lastError: unknown = null;
+
+    // 1. Primary save: Express + Supabase
     try {
-      const res = await apiFetch<{ attempt: OnlineExamAttempt }>(
-        `/api/exam-rooms/${room.id}/attempts`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ...payload,
-            studentClass: user.className || room.targetClass || '',
-            roomSnapshot,
-            gradedSnapshot,
-          }),
-        }
-      );
+      const res = await apiFetch<{
+        attempt: OnlineExamAttempt;
+        persistedToSupabase?: boolean;
+        syncError?: string;
+      }>(`/api/exam-rooms/${room.id}/attempts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...payload,
+          studentClass: user.className || room.targetClass || '',
+          roomSnapshot,
+          gradedSnapshot,
+        }),
+      });
       saved = res.attempt;
+      if (res.persistedToSupabase === true) {
+        persistedAnywhere = true;
+      }
     } catch (apiErr) {
-      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
-        saved = await saveFirestoreExamRoomAttempt(
+      lastError = apiErr;
+    }
+
+    // 2. Guaranteed cloud safety net: if Supabase did not confirm persistence (e.g. missing env/error/offline),
+    // also write directly to Firestore so no student submission is ever stranded in ephemeral server memory!
+    if (!persistedAnywhere && auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
+      try {
+        const fsSaved = await saveFirestoreExamRoomAttempt(
           {
             roomId: room.id,
             roomOwnerId: room.createdBy,
@@ -1197,17 +1210,39 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
           },
           !room.allowRetake
         );
-      } else {
-        throw apiErr;
+        if (!saved) saved = fsSaved;
+        persistedAnywhere = true;
+      } catch (fsErr) {
+        if (!lastError) lastError = fsErr;
       }
+    }
+
+    if (!saved) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('Không thể lưu bài làm lên máy chủ. Vui lòng chụp màn hình gửi thầy/cô và thử nộp lại.');
+    }
+
+    // 3. Store student receipt in localStorage so teacher can always recover if needed
+    try {
+      const receiptKey = `my_exam_attempts_v1_${user.id}`;
+      const prevRaw = localStorage.getItem(receiptKey);
+      const prevList = prevRaw ? (JSON.parse(prevRaw) as OnlineExamAttempt[]) : [];
+      const nextList = [
+        saved,
+        ...(Array.isArray(prevList) ? prevList : []).filter((a) => a?.id !== saved!.id),
+      ].slice(0, 40);
+      localStorage.setItem(receiptKey, JSON.stringify(nextList));
+    } catch {
+      // Ignore storage quota issues
     }
 
     setRooms((prev) =>
       prev.map((r) => {
         if (r.id !== room.id) return r;
-        const nextMine = [...r.myAttempts.filter((a) => a.id !== saved.id), saved];
+        const nextMine = [...r.myAttempts.filter((a) => a.id !== saved!.id), saved!];
         const nextAll = r.attempts
-          ? [saved, ...r.attempts.filter((a) => a.id !== saved.id)]
+          ? [saved!, ...r.attempts.filter((a) => a.id !== saved!.id)]
           : undefined;
         return {
           ...r,
@@ -1221,47 +1256,65 @@ export const OnlineExamRoomView: React.FC<OnlineExamRoomViewProps> = ({
       })
     );
 
-    showToast({
-      variant: 'success',
-      title: payload.autoSubmitted ? 'Hết giờ — Đã tự động nộp bài' : 'Đã nộp bài thành công',
-      description: `Điểm hiện tại: ${saved.totalScore}/${saved.maxTotalScore}.`,
-    });
+    if (!persistedAnywhere) {
+      showToast({
+        variant: 'info',
+        title: 'Đã ghi nhận tạm thời trên máy — chưa đồng bộ được kho lưu trữ',
+        description: `Điểm hiện tại: ${saved.totalScore}/${saved.maxTotalScore}. Em hãy chụp màn hình kết quả gửi thầy/cô để tránh thất lạc nhé.`,
+      });
+    } else {
+      showToast({
+        variant: 'success',
+        title: payload.autoSubmitted ? 'Hết giờ — Đã tự động nộp bài' : 'Đã nộp bài thành công',
+        description: `Điểm hiện tại: ${saved.totalScore}/${saved.maxTotalScore}.`,
+      });
+    }
 
     return saved;
   };
 
   const fetchMergedRoomAttempts = useCallback(
     async (room: EnrichedExamRoom): Promise<OnlineExamAttempt[]> => {
-      // Supabase-first: if Supabase already has attempts for this room, skip Firestore completely (0 reads).
-      const apiRes = await apiFetch<{ attempts: OnlineExamAttempt[] }>(
-        `/api/exam-rooms/${room.id}/attempts`
-      ).catch(() => ({ attempts: [] as OnlineExamAttempt[] }));
-      if ((apiRes.attempts || []).length > 0) {
-        return apiRes.attempts;
-      }
+      // ALWAYS merge all 3 sources (Express/Supabase + Firestore cache/cloud + room.attempts)
+      // so Monitor & Excel export NEVER drop a student who submitted to a different backend!
+      const [apiRes, fsList] = await Promise.all([
+        apiFetch<{ attempts: OnlineExamAttempt[]; supabaseBacked?: boolean }>(
+          `/api/exam-rooms/${room.id}/attempts`
+        ).catch(() => ({ attempts: [] as OnlineExamAttempt[], supabaseBacked: false })),
+        auth.currentUser && !isFirestoreQuotaCircuitOpen()
+          ? listFirestoreExamRoomAttemptsForTeacher(
+              room.id,
+              room.createdBy,
+              isAdmin
+            ).catch(() => [] as OnlineExamAttempt[])
+          : Promise.resolve([] as OnlineExamAttempt[]),
+      ]);
 
-      if (auth.currentUser && !isFirestoreQuotaCircuitOpen()) {
-        const fsList = await listFirestoreExamRoomAttemptsForTeacher(
-          room.id,
-          room.createdBy,
-          isAdmin
-        ).catch(() => [] as OnlineExamAttempt[]);
-        if (fsList.length > 0) {
-          // Silently rescue Firestore-only attempts into Supabase so future opens use 0 Firebase reads
+      const apiAttempts = apiRes.attempts || [];
+      const cachedAttempts = Array.isArray(room.attempts) ? room.attempts : [];
+      const merged = mergeRoomAttempts(
+        mergeRoomAttempts(apiAttempts, fsList),
+        cachedAttempts
+      );
+
+      // Silently rescue any missing attempts into Supabase in one batch request
+      if (merged.length > 0 && isTeacher) {
+        const apiIds = new Set(apiAttempts.map((a) => a.id));
+        const missingInApi = merged.filter((a) => a?.id && !apiIds.has(a.id));
+        if (missingInApi.length > 0) {
           void apiFetch('/api/exam-rooms/sync-batch', {
             method: 'POST',
             body: JSON.stringify({
               rooms: [room],
-              attempts: fsList,
+              attempts: missingInApi,
             }),
           }).catch(() => undefined);
-          return mergeRoomAttempts(fsList, apiRes.attempts || []);
         }
       }
 
-      return Array.isArray(room.attempts) ? room.attempts : [];
+      return merged;
     },
-    [isAdmin]
+    [isAdmin, isTeacher]
   );
 
   const openTeacherMonitor = async (room: EnrichedExamRoom) => {

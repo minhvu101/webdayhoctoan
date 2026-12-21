@@ -161,17 +161,29 @@ export async function exportOnlineExamRoomExcel(params: {
     });
   });
 
-  // Summary rating footer
+  // Summary rating footer (merged pairs so no label or count is clipped)
   ws.addRow([]);
   const summaryRow = ws.addRow([
     '',
-    'PHÂN LOẠI PHỔ ĐIỂM (QUY ĐỔI THANG 10)',
+    'PHÂN LOẠI PHỔ ĐIỂM (THANG 10):',
+    '',
     `Tốt (≥8,0): ${analytics.ratingCounts.tot}`,
+    '',
     `Khá (6,5–7,9): ${analytics.ratingCounts.kha}`,
+    '',
     `Đạt (5,0–6,4): ${analytics.ratingCounts.dat}`,
+    '',
     `Chưa đạt (<5,0): ${analytics.ratingCounts.chuaDat}`,
   ]);
+  const sRowIdx = summaryRow.number;
+  ws.mergeCells(`B${sRowIdx}:C${sRowIdx}`);
+  ws.mergeCells(`D${sRowIdx}:E${sRowIdx}`);
+  ws.mergeCells(`F${sRowIdx}:G${sRowIdx}`);
+  ws.mergeCells(`H${sRowIdx}:I${sRowIdx}`);
+  ws.mergeCells(`J${sRowIdx}:K${sRowIdx}`);
+  summaryRow.height = 22;
   summaryRow.font = { name: 'Times New Roman', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+  summaryRow.alignment = { vertical: 'middle', horizontal: 'left' };
 
   ws.columns = [
     { width: 6 },

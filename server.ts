@@ -4385,8 +4385,14 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
     const remote = await fetchOnlineExamDataFromSupabase();
     if (remote) {
-      db.onlineExamRooms = remote.rooms;
-      db.onlineExamAttempts = remote.attempts;
+      const roomsMap = new Map<string, OnlineExamRoom>();
+      for (const r of db.onlineExamRooms) roomsMap.set(r.id, r);
+      for (const r of remote.rooms) roomsMap.set(r.id, r);
+      const attemptsMap = new Map<string, OnlineExamAttempt>();
+      for (const a of db.onlineExamAttempts) attemptsMap.set(a.id, a);
+      for (const a of remote.attempts) attemptsMap.set(a.id, a);
+      db.onlineExamRooms = Array.from(roomsMap.values());
+      db.onlineExamAttempts = Array.from(attemptsMap.values());
       saveDbLocalOnly(db);
     }
     const uid = req.user?.id;
@@ -4945,8 +4951,14 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     db.onlineExamAttempts = db.onlineExamAttempts ?? [];
     const remote = await fetchOnlineExamDataFromSupabase();
     if (remote) {
-      db.onlineExamRooms = remote.rooms;
-      db.onlineExamAttempts = remote.attempts;
+      const roomsMap = new Map<string, OnlineExamRoom>();
+      for (const r of db.onlineExamRooms ?? []) roomsMap.set(r.id, r);
+      for (const r of remote.rooms) roomsMap.set(r.id, r);
+      const attemptsMap = new Map<string, OnlineExamAttempt>();
+      for (const a of db.onlineExamAttempts) attemptsMap.set(a.id, a);
+      for (const a of remote.attempts) attemptsMap.set(a.id, a);
+      db.onlineExamRooms = Array.from(roomsMap.values());
+      db.onlineExamAttempts = Array.from(attemptsMap.values());
       saveDbLocalOnly(db);
     }
     const roomId = req.params.roomId;
@@ -4955,7 +4967,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       req.user!.role === 'teacher'
         ? allForRoom
         : allForRoom.filter((a) => a.studentId === req.user!.id);
-    res.json({ attempts: filtered });
+    res.json({ attempts: filtered, supabaseBacked: Boolean(remote) });
   });
 
   app.post('/api/exam-rooms/:roomId/attempts', requireAuth, async (req: AuthedRequest, res) => {
@@ -5119,12 +5131,16 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     };
 
     db.onlineExamAttempts.unshift(attempt);
-    await syncOnlineExamMutationToSupabase(db, {
+    const syncRes = await syncOnlineExamMutationToSupabase(db, {
       upsertRoom: room,
       upsertAttempt: attempt,
     });
     saveDbLocalOnly(db);
-    res.status(201).json({ attempt });
+    res.status(201).json({
+      attempt,
+      persistedToSupabase: syncRes.saved,
+      syncError: syncRes.error,
+    });
   });
 
   app.post('/api/exam-rooms/:roomId/attempts/:attemptId/grade', requireTeacher, async (req: AuthedRequest, res) => {
@@ -5180,15 +5196,19 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       let dbRooms = db.onlineExamRooms ?? [];
       let dbAttempts = db.onlineExamAttempts ?? [];
 
-      // Hydrate latest rooms/attempts from Supabase if client didn't provide them (important on Vercel serverless)
-      if (!body.room || !Array.isArray(body.attempts)) {
-        const remote = await fetchOnlineExamDataFromSupabase();
-        if (remote) {
-          dbRooms = remote.rooms;
-          dbAttempts = remote.attempts;
-          db.onlineExamRooms = dbRooms;
-          db.onlineExamAttempts = dbAttempts;
-        }
+      // Always hydrate & merge latest attempts from Supabase so Excel export never drops any student
+      const remote = await fetchOnlineExamDataFromSupabase();
+      if (remote) {
+        const roomsMap = new Map<string, OnlineExamRoom>();
+        for (const r of dbRooms) roomsMap.set(r.id, r);
+        for (const r of remote.rooms) roomsMap.set(r.id, r);
+        dbRooms = Array.from(roomsMap.values());
+        const attemptsMap = new Map<string, OnlineExamAttempt>();
+        for (const a of dbAttempts) attemptsMap.set(a.id, a);
+        for (const a of remote.attempts) attemptsMap.set(a.id, a);
+        dbAttempts = Array.from(attemptsMap.values());
+        db.onlineExamRooms = dbRooms;
+        db.onlineExamAttempts = dbAttempts;
       }
 
       const room =
@@ -5198,9 +5218,18 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         return;
       }
 
-      const attempts = Array.isArray(body.attempts)
-        ? body.attempts
-        : dbAttempts.filter((a) => a.roomId === room.id);
+      const serverAttemptsForRoom = dbAttempts.filter((a) => a.roomId === room.id);
+      const clientAttemptsForRoom = Array.isArray(body.attempts) ? body.attempts : [];
+      const mergedExportMap = new Map<string, OnlineExamAttempt>();
+      for (const a of serverAttemptsForRoom) mergedExportMap.set(a.id, a);
+      for (const a of clientAttemptsForRoom) {
+        if (!a?.id) continue;
+        const existing = mergedExportMap.get(a.id);
+        if (!existing || (existing.status !== 'graded' && a.status === 'graded')) {
+          mergedExportMap.set(a.id, a);
+        }
+      }
+      const attempts = Array.from(mergedExportMap.values());
 
       const qMap = new Map((db.questions || []).map((q) => [q.id, q]));
       const roomQuestionIds = Array.isArray(room.questionIds) ? room.questionIds : [];
@@ -5859,6 +5888,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      supabaseConfigured: Boolean(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) &&
+        Boolean(
+          process.env.SUPABASE_SERVICE_ROLE_KEY ||
+            process.env.VITE_SUPABASE_ANON_KEY ||
+            process.env.SUPABASE_ANON_KEY
+        ),
       uptimeSeconds: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
     });

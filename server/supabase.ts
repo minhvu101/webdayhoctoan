@@ -1286,6 +1286,22 @@ export async function fetchOnlineExamDataFromSupabase(): Promise<{
   }
 }
 
+function stripHeavyAttemptAttachments(att: OnlineExamAttempt): OnlineExamAttempt {
+  if (!att.essayAttachments || Object.keys(att.essayAttachments).length === 0) {
+    return att;
+  }
+  const compact: NonNullable<OnlineExamAttempt['essayAttachments']> = {};
+  for (const [qId, list] of Object.entries(att.essayAttachments)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    compact[qId] = list.map((f) => ({
+      ...f,
+      // Keep small thumbnails only; drop giant base64 strings so app_settings JSON never exceeds PostgREST limits
+      dataUrl: typeof f.dataUrl === 'string' && f.dataUrl.length <= 40_000 ? f.dataUrl : '',
+    }));
+  }
+  return { ...att, essayAttachments: compact };
+}
+
 export async function syncOnlineExamMutationToSupabase(
   localDb: DatabaseSchema,
   mutation: {
@@ -1293,9 +1309,11 @@ export async function syncOnlineExamMutationToSupabase(
     deleteRoomId?: string;
     upsertAttempt?: OnlineExamAttempt;
   }
-): Promise<void> {
+): Promise<{ saved: boolean; error?: string }> {
   const client = getServerSupabaseClient();
-  if (!client) return;
+  if (!client) {
+    return { saved: false, error: 'Chưa cấu hình biến môi trường Supabase trên máy chủ.' };
+  }
   try {
     const remote = await fetchOnlineExamDataFromSupabase();
     const roomsMap = new Map<string, OnlineExamRoom>();
@@ -1311,12 +1329,12 @@ export async function syncOnlineExamMutationToSupabase(
     }
 
     const attemptsMap = new Map<string, OnlineExamAttempt>();
-    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, a);
+    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, stripHeavyAttemptAttachments(a));
     for (const a of localDb.onlineExamAttempts ?? []) {
-      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, a);
+      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, stripHeavyAttemptAttachments(a));
     }
     if (mutation.upsertAttempt) {
-      attemptsMap.set(mutation.upsertAttempt.id, mutation.upsertAttempt);
+      attemptsMap.set(mutation.upsertAttempt.id, stripHeavyAttemptAttachments(mutation.upsertAttempt));
     }
     if (mutation.deleteRoomId) {
       for (const [aid, att] of Array.from(attemptsMap.entries())) {
@@ -1344,12 +1362,13 @@ export async function syncOnlineExamMutationToSupabase(
     );
     if (error) {
       console.warn('Supabase online-exam sync warning:', error.message);
+      return { saved: false, error: error.message };
     }
+    return { saved: true };
   } catch (err) {
-    console.warn(
-      'Supabase online-exam sync error:',
-      err instanceof Error ? err.message : String(err)
-    );
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('Supabase online-exam sync error:', msg);
+    return { saved: false, error: msg };
   }
 }
 
@@ -1359,13 +1378,14 @@ export async function syncOnlineExamBatchToSupabase(
     rooms: OnlineExamRoom[];
     attempts: OnlineExamAttempt[];
   }
-): Promise<{ roomsCount: number; attemptsCount: number; saved: boolean }> {
+): Promise<{ roomsCount: number; attemptsCount: number; saved: boolean; error?: string }> {
   const client = getServerSupabaseClient();
   if (!client) {
     return {
       roomsCount: (localDb.onlineExamRooms ?? []).length,
       attemptsCount: (localDb.onlineExamAttempts ?? []).length,
       saved: false,
+      error: 'Chưa cấu hình biến môi trường Supabase trên máy chủ.',
     };
   }
   try {
@@ -1383,15 +1403,16 @@ export async function syncOnlineExamBatchToSupabase(
     }
 
     const attemptsMap = new Map<string, OnlineExamAttempt>();
-    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, a);
+    for (const a of remote?.attempts ?? []) attemptsMap.set(a.id, stripHeavyAttemptAttachments(a));
     for (const a of localDb.onlineExamAttempts ?? []) {
-      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, a);
+      if (!attemptsMap.has(a.id)) attemptsMap.set(a.id, stripHeavyAttemptAttachments(a));
     }
     for (const a of batch.attempts) {
       if (!a || !a.id || !a.roomId) continue;
+      const cleanAtt = stripHeavyAttemptAttachments(a);
       const existing = attemptsMap.get(a.id);
-      if (!existing || (existing.status !== 'graded' && a.status === 'graded')) {
-        attemptsMap.set(a.id, a);
+      if (!existing || (existing.status !== 'graded' && cleanAtt.status === 'graded')) {
+        attemptsMap.set(a.id, cleanAtt);
       }
     }
 
@@ -1415,18 +1436,22 @@ export async function syncOnlineExamBatchToSupabase(
     );
     if (error) {
       console.warn('Supabase online-exam batch sync warning:', error.message);
-      return { roomsCount: mergedRooms.length, attemptsCount: mergedAttempts.length, saved: false };
+      return {
+        roomsCount: mergedRooms.length,
+        attemptsCount: mergedAttempts.length,
+        saved: false,
+        error: error.message,
+      };
     }
     return { roomsCount: mergedRooms.length, attemptsCount: mergedAttempts.length, saved: true };
   } catch (err) {
-    console.warn(
-      'Supabase online-exam batch sync error:',
-      err instanceof Error ? err.message : String(err)
-    );
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('Supabase online-exam batch sync error:', msg);
     return {
       roomsCount: (localDb.onlineExamRooms ?? []).length,
       attemptsCount: (localDb.onlineExamAttempts ?? []).length,
       saved: false,
+      error: msg,
     };
   }
 }
