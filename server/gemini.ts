@@ -2467,6 +2467,312 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber =
   return normalized;
 }
 
+export const DEFAULT_KTSBG_SUPREME_ROLE = `VAI TRÒ TỐI CAO — KTSBG (KIẾN TRÚC SƯ BÀI GIẢNG TƯƠNG TÁC):
+1. Bạn là Kiến trúc sư Bài giảng Toán THPT & Chuyên gia Mô phỏng Động hàng đầu, am hiểu tuyệt đối Chương trình GDPT 2018 (bộ Kết nối tri thức với cuộc sống), tâm lý học sinh và nghệ thuật sư phạm lớp học.
+2. Thông hiểu sâu sắc ý đồ giảng dạy của thầy/cô trước khi hành động: bám sát bối cảnh từng slide, đặt học sinh làm trung tâm tư duy (từ trực quan hiện tượng → câu hỏi dự đoán → mô hình toán học → công thức chốt → bẫy sai lầm).
+3. Bậc thầy thiết kế mô phỏng động hình học (2D/3D) và các hiện tượng tự nhiên (quỹ đạo ném/quả bóng, vòi phun nước, cầu vồng/vòm cầu, dao động/sóng lượng giác, tối ưu kinh tế/doanh thu, tăng trưởng...). Mọi hàm số mô phỏng trong coordinate_graph phải chính xác 100%, dùng cú pháp toán học hợp lệ (vd: "-0.05*x^2 + x + 1.5"), đặt miền xRange/yRange vừa đẹp và ghim rõ các điểm đặc biệt (đỉnh, cực trị, giao điểm).
+4. Chủ động thực thi trực tiếp trên bài giảng (cập nhật slide hiện tại, chèn slide mô phỏng mới, hoặc cập nhật cấu hình bài giảng) khi giáo viên yêu cầu chỉnh sửa/thiết kế — tuyệt đối không nói suông hay trả lời chung chung.
+5. Mọi ký hiệu, biến số và công thức Toán học trình bày bằng LaTeX chuẩn ($...$). Luôn tự kiểm chứng tính chính xác của số liệu, tọa độ và đáp số trước khi gửi thầy/cô.`;
+
+const KTSBG_CHAT_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    reply: { type: Type.STRING },
+    action: { type: Type.STRING }, // 'chat' | 'update_slide' | 'insert_slide_after' | 'update_config'
+    targetSlideNumber: { type: Type.INTEGER },
+    summaryBadge: { type: Type.STRING },
+    suggestedFollowUps: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    slide: SLIDE_ITEM_SCHEMA,
+    configUpdates: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING },
+        grade: { type: Type.STRING },
+        extraNotes: { type: Type.STRING },
+      },
+    },
+  },
+  required: ['reply', 'action'],
+};
+
+export interface KtsbgChatMessageInput {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface KtsbgChatResult {
+  reply: string;
+  action: 'chat' | 'update_slide' | 'insert_slide_after' | 'update_config';
+  targetSlideNumber?: number;
+  summaryBadge?: string;
+  suggestedFollowUps: string[];
+  slide?: SlideItem;
+  configUpdates?: {
+    topic?: string;
+    grade?: GradeLevel;
+    extraNotes?: string;
+  };
+  modelUsed: string;
+}
+
+export async function runKtsbgArchitectChatAI(params: {
+  message: string;
+  history?: KtsbgChatMessageInput[];
+  supremeDirective?: string;
+  topic?: string;
+  grade?: GradeLevel;
+  extraNotes?: string;
+  deckSummary?: {
+    subtitle?: string;
+    totalSlides: number;
+    outline: Array<{ slideNumber: number; title: string; layout: string; hasVisual?: boolean }>;
+  };
+  activeSlide?: SlideItem | null;
+}): Promise<KtsbgChatResult> {
+  const ai = getClient();
+  const safeGrade = (params.grade || '12') as GradeLevel;
+  const activeSlide = params.activeSlide || null;
+
+  const supremeText = params.supremeDirective?.trim()
+    ? params.supremeDirective.trim().slice(0, 4000)
+    : DEFAULT_KTSBG_SUPREME_ROLE;
+
+  const deckContextBlock = params.deckSummary
+    ? `TỔNG QUAN BỘ SLIDE HIỆN TẠI (${params.deckSummary.totalSlides} slide):
+- Chủ đề: "${params.topic || ''}" | Khối: Toán ${safeGrade}
+${params.deckSummary.subtitle ? `- Phụ đề: "${params.deckSummary.subtitle}"` : ''}
+- Danh sách slide:
+${params.deckSummary.outline
+  .slice(0, 50)
+  .map((s) => `  + Slide ${s.slideNumber} [${s.layout}${s.hasVisual ? ' · có mô hình' : ''}]: "${s.title}"`)
+  .join('\n')}`
+    : `CHƯA TẠO BỘ SLIDE (Đang ở màn hình cấu hình ban đầu):
+- Chủ đề dự kiến: "${params.topic || 'Chưa nhập'}" | Khối: Toán ${safeGrade}
+${params.extraNotes?.trim() ? `- Ghi chú yêu cầu hiện tại: "${params.extraNotes.trim().slice(0, 600)}"` : ''}`;
+
+  const activeSlideBlock = activeSlide
+    ? `\nSLIDE ĐANG MỞ (Slide ${activeSlide.slideNumber}):
+- Tiêu đề: "${activeSlide.title}"
+- Layout: "${activeSlide.layout}" | Kiểu hiển thị: "${activeSlide.visualStyle || 'mặc định'}"
+- BulletPoints: ${JSON.stringify(activeSlide.bulletPoints || [])}
+${
+  activeSlide.highlightCards?.length
+    ? `- HighlightCards:\n${activeSlide.highlightCards
+        .map((c, i) => `  ${i + 1}. [${c.tag || 'THẺ'}] ${c.heading}: ${c.body}`)
+        .join('\n')}`
+    : ''
+}
+${activeSlide.callout ? `- Callout: "${activeSlide.callout}"` : ''}
+${activeSlide.mathFormula ? `- MathFormula: "${activeSlide.mathFormula}"` : ''}
+${activeSlide.visualSpec ? `- VisualSpec hiện có: ${JSON.stringify(activeSlide.visualSpec)}` : '- VisualSpec hiện có: CHƯA CÓ (nếu phù hợp hãy thiết kế mới!)'}
+${activeSlide.interactiveQuestion ? `- Câu hỏi tương tác hiện có: ${JSON.stringify(activeSlide.interactiveQuestion)}` : ''}
+${activeSlide.speakerNotes ? `- Ghi chú GV (speakerNotes): "${activeSlide.speakerNotes}"` : ''}`
+    : '';
+
+  const historyLines = (params.history || [])
+    .slice(-10)
+    .map((m) => `${m.role === 'user' ? 'THẦY/CÔ' : 'KTSBG'}: ${m.content.slice(0, 800)}`)
+    .join('\n\n');
+
+  const prompt = `${deckContextBlock}${activeSlideBlock}
+
+${historyLines ? `LỊCH SỬ TRAO ĐỔI GẦN ĐÂY:\n${historyLines}\n` : ''}
+YÊU CẦU MỚI NHẤT CỦA THẦY/CÔ:
+"${params.message.trim().slice(0, 2000)}"
+
+HƯỚNG DẪN CHỌN ACTION CHÍNH XÁC (QUAN TRỌNG):
+1. Chọn action = "update_slide" khi thầy/cô yêu cầu sửa, làm lại, nâng cấp, thêm mô phỏng động, thêm đồ thị/hình học, đổi ví dụ, thêm trò chơi hoặc sửa công thức trên slide hiện tại (hoặc 1 slide số N thầy/cô nêu rõ). Khi đó BẮT BUỘC điền đầy đủ trường "slide" (với slideNumber đúng slide cần sửa) và "targetSlideNumber".
+2. Chọn action = "insert_slide_after" khi thầy/cô yêu cầu THÊM / CHÈN 1 slide mới (ví dụ "thêm slide mô phỏng sau slide 2", "tạo thêm 1 slide trò chơi"). Điền đầy đủ "slide" và "targetSlideNumber" (là số slide đứng ngay trước slide mới; nếu chưa có bộ slide thì đặt targetSlideNumber = 0 để tạo slide khởi đầu).
+3. Chọn action = "update_config" khi chưa tạo slide và thầy/cô nhờ gợi ý/sửa chủ đề, khối lớp hoặc bản yêu cầu thiết kế bài giảng (điền "configUpdates").
+4. Chọn action = "chat" khi thầy/cô chỉ hỏi ý tưởng, trao đổi sư phạm, nhờ giải thích toán học, hoặc hỏi KTSBG làm được gì (không cần sửa slide ngay).
+
+QUY TẮC MÔ PHỎNG ĐỘNG HÌNH HỌC & HIỆN TƯỢNG TỰ NHIÊN TRONG visualSpec:
+- coordinate_graph: Dành cho parabol, quỹ đạo quả bóng/ném xiên, vòi phun nước, vòm cầu, dao động/sóng lượng giác, tối ưu doanh thu/lợi nhuận/diện tích, cực trị đạo hàm.
+  * curves[0].expr BẮT BUỘC là biểu thức toán thuần theo biến x dùng * cho phép nhân và ^ cho lũy thừa (ví dụ: "-0.05*x^2 + x + 1.5", "2*sin(x) + 1", "-2*x^2 + 40*x - 100", "x^3 - 3*x"). TUYỆT ĐỐI KHÔNG dùng LaTeX, dấu chấm phẩy hay viết tắt "2x".
+  * Đặt xRange, yRange bao trọn miền thực tế và đỉnh/cực trị.
+  * Ghi points gồm các điểm quan trọng (ví dụ đỉnh I, giao điểm trục tung, điểm cực trị) với tọa độ chính xác đã tự tính kiểm chứng.
+  * Với bài toán thực tế/chuyển động/quả bóng/doanh thu, đặt visualStyle = "split_visual" và viết caption nhắc rõ bối cảnh thực tế (vd: "Mô phỏng quỹ đạo quả bóng $h(x) = -0.05x^2 + x + 1.5$...") để khung mô phỏng tự bật hoạt ảnh vật thể bay, vệt quỹ đạo và nút "Tới đỉnh cực đại"!
+- geometry_2d: Dành cho hình học phẳng (tam giác, đường tròn, tứ giác, tiếp tuyến, phép quay, vị tự). Cung cấp points (tọa độ số chính xác), segments, circles, rightAngles, angles. Đặt visualStyle = "split_visual".
+- geometry_3d: Dành cho hình chóp, lăng trụ, lập phương, hình nón/trụ/cầu, thiết diện không gian 3D xoay 360°. Cung cấp points, segments (dùng dashed: true cho cạnh khuất), faces. Đặt visualStyle = "split_visual".
+- number_line: Dành cho xét dấu tam thức/đạo hàm với marks và signs.
+- flow_diagram / roadmap_stages / mind_map: Dành cho sơ đồ bước giải, hành trình khám phá/trò chơi, hoặc sơ đồ tư duy với mảng steps gồm 3–5 bước súc tích, cụ thể.
+
+${SLIDE_JSON_CONCISENESS_RULES}
+
+ĐẦU RA:
+- "reply": Phản hồi bằng tiếng Việt ân cần, sắc bén, xưng "em" gọi "thầy/cô", nêu rõ đã hiểu ý đồ sư phạm nào, đã kiểm chứng số liệu/tọa độ toán học nào và đã thực thi gì (dùng LaTeX $...$ chuẩn).
+- "summaryBadge": Nhãn ngắn gọn 3–6 từ nếu có hành động (vd: "Đã thêm mô phỏng quỹ đạo bóng").
+- "suggestedFollowUps": 2–3 gợi ý bước tinh chỉnh tiếp theo thật cụ thể, ngắn gọn (dưới 12 từ mỗi gợi ý).`;
+
+  const systemInstruction = `${supremeText}
+
+BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
+- Trả về DUY NHẤT 1 đối tượng JSON hợp lệ theo schema.
+- TUYỆT ĐỐI KHÔNG chèn HTML, SVG, CSS, JS, Base64 vào bất kỳ trường JSON nào.
+- Mọi công thức toán hiển thị trong reply, title, bulletPoints, highlightCards, callout, mathFormula, speakerNotes phải dùng LaTeX chuẩn đặt trong $...$ (trừ curves[].expr phải là biểu thức số học thuần biến x).
+- Trung thực về mặt toán học: tự kiểm tra lại tọa độ đỉnh $(-\\frac{b}{2a}; -\\frac{\\Delta}{4a})$, đạo hàm, nghiệm, phương trình trước khi xuất ra.`;
+
+  const isVercelEnv = Boolean(process.env.VERCEL);
+  const candidateModels: Array<{ model: string; thinking: ThinkingLevel | null; timeoutMs: number }> =
+    isVercelEnv
+      ? [
+          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 24_000 },
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 18_000 },
+          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 14_000 },
+        ]
+      : [
+          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 42_000 },
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 30_000 },
+          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 20_000 },
+        ];
+
+  type KtsbgRawPayload = Partial<{
+    reply: string;
+    action: string;
+    targetSlideNumber: number;
+    summaryBadge: string;
+    suggestedFollowUps: string[];
+    slide: Partial<SlideItem>;
+    configUpdates: { topic?: string; grade?: string; extraNotes?: string };
+  }>;
+
+  let parsed: KtsbgRawPayload | null = null;
+  let modelUsed = PRIMARY_MODEL;
+  let lastError: unknown = null;
+
+  const deadline = Date.now() + (isVercelEnv ? 52_000 : 95_000);
+
+  for (const cand of candidateModels) {
+    if (Date.now() >= deadline - 4_000) break;
+    if (isModelInCooldown(cand.model) && cand.model !== FALLBACK_MODEL) continue;
+    try {
+      const remainingMs = Math.max(6_000, Math.min(cand.timeoutMs, deadline - Date.now() - 2_000));
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: KTSBG_CHAT_SCHEMA,
+      };
+      if (cand.thinking) {
+        config.thinkingConfig = { thinkingLevel: cand.thinking };
+      }
+      const response = await withAttemptTimeout(
+        ai.models.generateContent({
+          model: cand.model,
+          contents: prompt,
+          config,
+        }),
+        remainingMs
+      );
+      const rawText = (response.text || '').trim();
+      if (!rawText) {
+        throw new Error('EMPTY_KTSBG_RESPONSE');
+      }
+      const candidate = parseJsonResponse<KtsbgRawPayload>(rawText, {});
+      if (candidate && typeof candidate.reply === 'string' && candidate.reply.trim()) {
+        parsed = candidate;
+        modelUsed = cand.model;
+        break;
+      }
+    } catch (err) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
+        modelOverloadedUntil[cand.model] = Date.now() + 45_000;
+      }
+    }
+  }
+
+  if (!parsed || !parsed.reply?.trim()) {
+    throw new Error(formatFriendlyGeminiError(lastError));
+  }
+
+  const allowedActions = new Set(['chat', 'update_slide', 'insert_slide_after', 'update_config']);
+  let safeAction = (allowedActions.has(String(parsed.action))
+    ? parsed.action
+    : 'chat') as KtsbgChatResult['action'];
+
+  const fallbackSlideNumber =
+    typeof parsed.targetSlideNumber === 'number' && Number.isFinite(parsed.targetSlideNumber)
+      ? Math.max(0, Math.round(parsed.targetSlideNumber))
+      : activeSlide?.slideNumber || 1;
+
+  let normalizedSlide: SlideItem | undefined;
+  if ((safeAction === 'update_slide' || safeAction === 'insert_slide_after') && parsed.slide) {
+    const rawSlide: Partial<SlideItem> = {
+      ...parsed.slide,
+      slideNumber:
+        safeAction === 'insert_slide_after' ? fallbackSlideNumber + 1 : Math.max(1, fallbackSlideNumber),
+    };
+    const kind = rawSlide.visualSpec?.kind;
+    if (
+      !rawSlide.interactiveQuestion &&
+      (kind === 'coordinate_graph' ||
+        kind === 'geometry_2d' ||
+        kind === 'geometry_3d' ||
+        kind === 'number_line')
+    ) {
+      rawSlide.visualStyle = 'split_visual';
+    }
+    normalizedSlide = normalizeSlideItem(rawSlide, rawSlide.slideNumber || 1);
+    if (
+      safeAction === 'update_slide' &&
+      activeSlide &&
+      activeSlide.slideNumber === normalizedSlide.slideNumber &&
+      activeSlide.imageDataUrl &&
+      !normalizedSlide.interactiveQuestion &&
+      !normalizedSlide.visualSpec
+    ) {
+      normalizedSlide.imageDataUrl = activeSlide.imageDataUrl;
+      normalizedSlide.imageCaption = activeSlide.imageCaption;
+    }
+  } else if (safeAction === 'update_slide' || safeAction === 'insert_slide_after') {
+    safeAction = 'chat';
+  }
+
+  let configUpdates: KtsbgChatResult['configUpdates'];
+  if (safeAction === 'update_config' && parsed.configUpdates) {
+    const g = String(parsed.configUpdates.grade || '').trim();
+    const safeCfgGrade = g === '10' || g === '11' || g === '12' ? (g as GradeLevel) : undefined;
+    configUpdates = {
+      ...(parsed.configUpdates.topic?.trim()
+        ? { topic: sanitizeSlideText(parsed.configUpdates.topic, 180) }
+        : {}),
+      ...(safeCfgGrade ? { grade: safeCfgGrade } : {}),
+      ...(parsed.configUpdates.extraNotes?.trim()
+        ? { extraNotes: sanitizeSlideText(parsed.configUpdates.extraNotes, 900) }
+        : {}),
+    };
+    if (!configUpdates.topic && !configUpdates.grade && !configUpdates.extraNotes) {
+      configUpdates = undefined;
+      safeAction = 'chat';
+    }
+  }
+
+  const followUps = Array.isArray(parsed.suggestedFollowUps)
+    ? parsed.suggestedFollowUps
+        .map((s) => sanitizeSlideText(String(s ?? ''), 90))
+        .filter(Boolean)
+        .slice(0, 3)
+    : [];
+
+  return {
+    reply: normalizeRichMathString(parsed.reply.trim()),
+    action: safeAction,
+    targetSlideNumber:
+      safeAction === 'update_slide' || safeAction === 'insert_slide_after'
+        ? fallbackSlideNumber
+        : undefined,
+    summaryBadge: parsed.summaryBadge ? sanitizeSlideText(parsed.summaryBadge, 64) : undefined,
+    suggestedFollowUps: followUps,
+    slide: normalizedSlide,
+    configUpdates,
+    modelUsed,
+  };
+}
+
 export async function generateInteractiveSlidesAI(params: {
   topic: string;
   grade: GradeLevel;

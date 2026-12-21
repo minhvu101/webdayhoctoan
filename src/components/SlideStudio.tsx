@@ -42,6 +42,7 @@ import {
   SlidersHorizontal,
   recommendPresetsForSlide,
 } from './InteractiveMathSimCanvas.tsx';
+import { KtsbgChatPanel } from './KtsbgChatPanel.tsx';
 import {
   SLIDE_THEMES,
   SlideCanvasStage,
@@ -1337,11 +1338,12 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
   const hasAnyReference = attachedFiles.length > 0 || referenceText.trim().length > 0;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      {/* Left Config */}
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Left Config + KTSBG Architect Chat */}
+      <div className="lg:col-span-4 space-y-4 h-fit">
       <form
         onSubmit={handleGenerate}
-        className="lg:col-span-4 rounded-2xl border border-blue-200/80 bg-white p-5 shadow-sm space-y-4 h-fit"
+        className="rounded-2xl border border-blue-200/80 bg-white p-5 shadow-sm space-y-4"
       >
         <div>
           <h1 className="text-xl font-bold text-slate-900">Tạo Bài Giảng Tương Tác AI</h1>
@@ -1632,6 +1634,116 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 : 'Tạo Bài Giảng'}
         </button>
       </form>
+
+      <KtsbgChatPanel
+        isTeacher={isTeacher}
+        onRequireTeacherLogin={onRequireTeacherLogin}
+        deck={deck}
+        activeSlideIndex={activeSlide}
+        topic={topic}
+        grade={grade}
+        extraNotes={extraNotes}
+        onApplySlideUpdate={(targetSlideNumber, updatedSlide) => {
+          const targetIdx = deck
+            ? deck.slides.findIndex((s) => s.slideNumber === targetSlideNumber)
+            : -1;
+          setDeck((prev) => {
+            if (!prev) {
+              return {
+                topic: topic.trim() || updatedSlide.title,
+                grade,
+                subtitle: `Bài giảng tương tác Toán ${grade}`,
+                theme: selectedTheme,
+                slides: [{ ...updatedSlide, slideNumber: 1 }],
+              };
+            }
+            const idx =
+              targetIdx !== -1
+                ? targetIdx
+                : Math.min(activeSlide, Math.max(0, prev.slides.length - 1));
+            return {
+              ...prev,
+              slides: prev.slides.map((s, i) =>
+                i === idx ? { ...updatedSlide, slideNumber: s.slideNumber } : s
+              ),
+            };
+          });
+          if (targetIdx !== -1) {
+            setActiveSlide(targetIdx);
+          } else if (!deck) {
+            setActiveSlide(0);
+          }
+          setSelectedQuizAnswer(null);
+          setSavedNotice(
+            `KTSBG đã thiết kế lại Slide ${targetSlideNumber} theo đúng ý đồ sư phạm của thầy/cô!`
+          );
+          showToast({
+            variant: 'success',
+            title: `KTSBG đã cập nhật Slide ${targetSlideNumber}`,
+            description: updatedSlide.visualSpec
+              ? 'Mô hình tương tác động đã sẵn sàng trình chiếu ngay.'
+              : 'Nội dung và cấu trúc sư phạm đã được cập nhật.',
+          });
+        }}
+        onInsertSlideAfter={(afterSlideNumber, newSlide) => {
+          const afterIdx = deck
+            ? deck.slides.findIndex((s) => s.slideNumber === afterSlideNumber)
+            : -1;
+          const jumpIdx = !deck
+            ? 0
+            : afterIdx === -1
+              ? deck.slides.length
+              : afterIdx + 1;
+          setDeck((prev) => {
+            if (!prev) {
+              return {
+                topic: topic.trim() || newSlide.title,
+                grade,
+                subtitle: `Bài giảng tương tác Toán ${grade}`,
+                theme: selectedTheme,
+                slides: [{ ...newSlide, slideNumber: 1 }],
+              };
+            }
+            const idx = prev.slides.findIndex((s) => s.slideNumber === afterSlideNumber);
+            const insertAt = idx === -1 ? prev.slides.length : idx + 1;
+            const nextSlides = [
+              ...prev.slides.slice(0, insertAt),
+              newSlide,
+              ...prev.slides.slice(insertAt),
+            ].map((s, i) => ({ ...s, slideNumber: i + 1 }));
+            return { ...prev, slides: nextSlides };
+          });
+          setActiveSlide(jumpIdx);
+          setSelectedQuizAnswer(null);
+          setSavedNotice(
+            `KTSBG đã chèn thêm Slide mới "${newSlide.title}" kèm mô hình trực quan!`
+          );
+          showToast({
+            variant: 'success',
+            title: 'KTSBG đã chèn slide mới',
+            description: `Đã thêm "${newSlide.title}" vào bài giảng.`,
+          });
+        }}
+        onUpdateConfig={(updates) => {
+          if (updates.topic) setTopic(updates.topic);
+          if (updates.grade) setGrade(updates.grade);
+          if (updates.extraNotes) setExtraNotes(updates.extraNotes);
+          showToast({
+            variant: 'success',
+            title: 'KTSBG đã cập nhật cấu hình bài giảng',
+            description: 'Thầy/cô có thể bấm Tạo Bài Giảng / Phân tích & Tối ưu bất cứ lúc nào.',
+          });
+        }}
+        onJumpToSlide={(slideNumber) => {
+          if (!deck) return;
+          const idx = deck.slides.findIndex((s) => s.slideNumber === slideNumber);
+          if (idx !== -1) {
+            setActiveSlide(idx);
+            setSelectedQuizAnswer(null);
+          }
+        }}
+      />
+      </div>
 
       {/* Right Interactive Slide Player */}
       <section className="lg:col-span-8 rounded-2xl border border-blue-200/80 bg-white p-6 shadow-sm flex flex-col justify-between min-h-[540px]">

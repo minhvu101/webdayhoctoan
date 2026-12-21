@@ -173,6 +173,9 @@ const generateSlideChunkAI = async (...args: Parameters<GeminiModule['generateSl
   (await loadGemini()).generateSlideChunkAI(...args);
 const enrichSingleSlideAI = async (...args: Parameters<GeminiModule['enrichSingleSlideAI']>) =>
   (await loadGemini()).enrichSingleSlideAI(...args);
+const runKtsbgArchitectChatAI = async (
+  ...args: Parameters<GeminiModule['runKtsbgArchitectChatAI']>
+) => (await loadGemini()).runKtsbgArchitectChatAI(...args);
 const generateQuestionsAI = async (...args: Parameters<GeminiModule['generateQuestionsAI']>) =>
   (await loadGemini()).generateQuestionsAI(...args);
 const generateMultiSlotQuestionsAI = async (
@@ -1319,6 +1322,93 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Không thể nâng cấp slide bằng AI lúc này.',
+      });
+    }
+  });
+
+  app.post('/api/ai/slides/ktsbg-chat', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        message,
+        history,
+        supremeDirective,
+        topic,
+        grade,
+        extraNotes,
+        deckSummary,
+        activeSlide,
+      } = req.body as {
+        message?: string;
+        history?: Array<{ role?: string; content?: string }>;
+        supremeDirective?: string;
+        topic?: string;
+        grade?: GradeLevel;
+        extraNotes?: string;
+        deckSummary?: {
+          subtitle?: string;
+          totalSlides?: number;
+          outline?: Array<{ slideNumber: number; title: string; layout: string; hasVisual?: boolean }>;
+        };
+        activeSlide?: SlideItem | null;
+      };
+
+      if (!message || typeof message !== 'string' || !message.trim()) {
+        res.status(400).json({ error: 'Vui lòng nhập yêu cầu gửi KTSBG.' });
+        return;
+      }
+
+      const safeHistory = Array.isArray(history)
+        ? history
+            .filter(
+              (m) =>
+                m &&
+                (m.role === 'user' || m.role === 'assistant') &&
+                typeof m.content === 'string' &&
+                m.content.trim()
+            )
+            .slice(-10)
+            .map((m) => ({
+              role: m.role as 'user' | 'assistant',
+              content: String(m.content).trim().slice(0, 1200),
+            }))
+        : [];
+
+      const safeDeckSummary =
+        deckSummary && Array.isArray(deckSummary.outline)
+          ? {
+              subtitle:
+                typeof deckSummary.subtitle === 'string'
+                  ? deckSummary.subtitle.slice(0, 220)
+                  : undefined,
+              totalSlides: Number(deckSummary.totalSlides) || deckSummary.outline.length,
+              outline: deckSummary.outline.slice(0, 50).map((s) => ({
+                slideNumber: Number(s.slideNumber) || 1,
+                title: String(s.title || '').slice(0, 180),
+                layout: String(s.layout || 'concept').slice(0, 30),
+                hasVisual: Boolean(s.hasVisual),
+              })),
+            }
+          : undefined;
+
+      const safeGrade = grade === '10' || grade === '11' || grade === '12' ? grade : '12';
+
+      const result = await runKtsbgArchitectChatAI({
+        message: message.trim().slice(0, 2000),
+        history: safeHistory,
+        supremeDirective:
+          typeof supremeDirective === 'string' ? supremeDirective.trim().slice(0, 4000) : undefined,
+        topic: typeof topic === 'string' ? topic.trim().slice(0, 200) : undefined,
+        grade: safeGrade,
+        extraNotes: typeof extraNotes === 'string' ? extraNotes.trim().slice(0, 800) : undefined,
+        deckSummary: safeDeckSummary,
+        activeSlide: activeSlide && typeof activeSlide === 'object' ? activeSlide : null,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'KTSBG chưa phản hồi được lúc này. Thầy/cô thử lại giúp em nhé.',
       });
     }
   });
