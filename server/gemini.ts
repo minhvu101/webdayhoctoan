@@ -2296,32 +2296,125 @@ export async function enrichSingleSlideAI(params: {
   topic: string;
   grade: GradeLevel;
   extraNotes?: string;
-  goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example';
+  goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example' | 'simulation';
+  teacherInstruction?: string;
+  preferredVisualKind?:
+    | 'auto'
+    | 'coordinate_graph'
+    | 'geometry_2d'
+    | 'geometry_3d'
+    | 'roadmap_stages'
+    | 'flow_diagram'
+    | 'mind_map'
+    | 'number_line';
+  prevSlideTitle?: string;
+  nextSlideTitle?: string;
 }): Promise<SlideItem> {
   const ai = getClient();
   const goalInstructions: Record<NonNullable<typeof params.goal>, string> = {
-    auto: 'Làm giàu toàn diện: biến slide hiện tại thành một slide infographic cực kỳ lôi cuốn gồm 3–4 thẻ highlightCards rõ nét, 3–4 bulletPoints súc tích, 1 callout tương tác, công thức toán nổi bật (nếu phù hợp) và 1 hình minh họa visualSpec (roadmap_stages / mind_map / coordinate_graph / geometry_2d / flow_diagram) phù hợp nhất.',
+    auto: 'Làm giàu toàn diện ĐÚNG THEO NỘI DUNG SẴN CÓ TRÊN SLIDE: giữ trọn ý tưởng chính từ tiêu đề, highlightCards, callout và ghi chú GV; nâng cấp thành slide trực quan sâu sắc, giàu tính sư phạm gồm 3–4 thẻ highlightCards rõ nét theo tiến trình tư duy học sinh (từ trực quan/tình huống → mô hình toán học → nhận xét/công thức chốt), 3–4 bulletPoints cô đọng, 1 callout đặt câu hỏi dự đoán/phản biện, mathFormula chuẩn LaTeX, và 1 hình minh họa/mô phỏng visualSpec sát thực tế nhất.',
     more_visual:
-      'Ưu tiên tối đa tính trực quan: bổ sung hình minh họa visualSpec thật đẹp (đồ thị, hình học, sơ đồ tư duy mind_map hoặc bản đồ hành trình roadmap_stages) + 3 thẻ highlightCards cô đọng.',
+      'Ưu tiên tối đa tính trực quan hóa theo đúng bài toán trên slide: thiết kế visualSpec cụ thể có số liệu/hàm số/điểm đặc biệt rõ ràng (coordinate_graph cho quỹ đạo/tối ưu/hàm số, geometry_2d/geometry_3d cho hình học, flow_diagram/roadmap_stages cho quy trình giải, mind_map cho hệ thống hóa) đi kèm 3 thẻ highlightCards hướng dẫn học sinh quan sát từng bước trên hình.',
     gamify:
-      'Biến slide này thành hoạt động trò chơi / thử thách tương tác hấp dẫn học sinh (nếu là slide kịch bản thì thiết kế visualStyle="story_journey" với 4 cửa ải/chặng + roadmap_stages; nếu là câu hỏi thì thiết kế visualStyle="quiz_arena" với interactiveQuestion 4 đáp án A/B/C/D kịch tính).',
+      'Biến chính nội dung trên slide này thành hoạt động trò chơi / thử thách tương tác gắn sát kiến thức bài học (nếu là tình huống/lộ trình thì dùng visualStyle="story_journey" với 4 cửa ải dẫn học sinh khám phá lời giải + roadmap_stages; nếu là câu hỏi dự đoán/luyện tập thì dùng visualStyle="quiz_arena" với interactiveQuestion 4 đáp án A/B/C/D hấp dẫn kèm lời giải chi tiết).',
     add_example:
-      'Chuyển thành slide ví dụ minh họa giải từng bước trực quan (visualStyle="step_solution"): nêu rõ Đề bài, 3–4 thẻ highlightCards tương ứng từng bước giải ngắn gọn, công thức chốt mathFormula và callout lưu ý tránh sai lầm.',
+      'Chuyển chính ý tưởng/bài toán đang nhắc đến trên slide thành 1 VÍ DỤ THỰC TẾ CỤ THỂ có số liệu đẹp, giải từng bước trực quan (visualStyle="step_solution" hoặc "split_visual" nếu có đồ thị/hình minh họa): nêu rõ đề bài cụ thể, 3–4 thẻ highlightCards tương ứng từng bước giải (Đặt ẩn & điều kiện → Thiết lập hàm số/mô hình → Tìm giá trị đặc biệt/tính toán → Kết luận thực tế), mathFormula chốt và callout cảnh báo sai lầm thường gặp.',
+    simulation:
+      'Tạo MÔ HÌNH MÔ PHỎNG TƯƠNG TÁC CỤ THỂ sát 100% nội dung slide (bắt buộc visualStyle="split_visual" và có visualSpec chi tiết). Với bài toán thực tế hàm bậc hai/quỹ đạo quả bóng/ném xiên/doanh thu/lợi nhuận/tối ưu: bắt buộc dùng kind="coordinate_graph", đặt curve có biểu thức parse được bằng JS/evalMathExpr (chỉ dùng biến x, toán tử + - * / ^, ví dụ "-0.05*x^2 + x + 1.5" hoặc "-2*x^2 + 40*x - 100"), đặt xRange và yRange vừa khít vùng thực tế (x >= 0 nếu là khoảng cách/thời gian/giá bán), ghi rõ ít nhất 1–2 points quan trọng như đỉnh cực đại I(x; y) hoặc giao điểm trục tung, và viết 3–4 highlightCards ngắn hướng dẫn học sinh bấm "Chạy" quan sát vật thể chuyển động từng bước.',
+  };
+
+  const visualKindInstructions: Record<NonNullable<typeof params.preferredVisualKind>, string> = {
+    auto: 'Tự chọn visualSpec.kind phù hợp nhất với bài toán trên slide (ưu tiên coordinate_graph nếu có hàm số, parabol, quỹ đạo, chuyển động, tối ưu, doanh thu, cực trị; flow_diagram/roadmap_stages nếu là quy trình/hành trình; geometry_2d/3d nếu là hình học).',
+    coordinate_graph:
+      'BẮT BUỘC đặt visualSpec.kind = "coordinate_graph". Cung cấp curves[0].expr là biểu thức hàm số tường minh chỉ theo biến x, dùng dấu * cho phép nhân và ^ cho lũy thừa (ví dụ: "-0.05*x^2 + x + 1.5" hoặc "-2*x^2 + 40*x - 100"), đặt xRange/yRange hợp lý chứa trọn đỉnh và miền xét, và liệt kê các điểm đặc biệt trong points (ví dụ đỉnh I, giao điểm). Đặt visualStyle = "split_visual" để hiện trực tiếp khung mô phỏng tương tác động.',
+    geometry_2d:
+      'BẮT BUỘC đặt visualSpec.kind = "geometry_2d" với đầy đủ points (tọa độ số chính xác), segments/circles/rightAngles phù hợp đề bài trên slide. Đặt visualStyle = "split_visual".',
+    geometry_3d:
+      'BẮT BUỘC đặt visualSpec.kind = "geometry_3d" với points/segments/faces chuẩn hình không gian sát nội dung slide. Đặt visualStyle = "split_visual".',
+    roadmap_stages:
+      'BẮT BUỘC đặt visualSpec.kind = "roadmap_stages" với mảng steps gồm 3–5 chặng rõ ràng, ngắn gọn, có hành động cụ thể cho học sinh.',
+    flow_diagram:
+      'BẮT BUỘC đặt visualSpec.kind = "flow_diagram" với mảng steps gồm 3–5 bước tư duy giải quyết vấn đề từng bước một.',
+    mind_map:
+      'BẮT BUỘC đặt visualSpec.kind = "mind_map" với mảng steps gồm 3–5 nhánh kiến thức trọng tâm liên kết logic.',
+    number_line:
+      'BẮT BUỘC đặt visualSpec.kind = "number_line" với marks (các mốc nghiệm tăng dần) và signs (dấu +, - tương ứng từng khoảng).',
   };
 
   const goalText = goalInstructions[params.goal || 'auto'];
-  const prompt = `NÂNG CẤP CHẤT LƯỢNG TỐI ĐA CHO 1 SLIDE BÀI GIẢNG TOÁN LỚP ${params.grade} — CHỦ ĐỀ "${params.topic}":
+  const kindKey = params.preferredVisualKind || 'auto';
+  const kindText = visualKindInstructions[kindKey];
 
-SLIDE HIỆN TẠI (đang quá đơn điệu/ít nội dung, cần lột xác sinh động):
-- Số slide: ${params.slide.slideNumber}
-- Tiêu đề: "${params.slide.title}"
-- Loại layout: "${params.slide.layout}"
-- Nội dung hiện có: ${JSON.stringify(params.slide.bulletPoints)}
-${params.slide.mathFormula ? `- Công thức hiện có: ${params.slide.mathFormula}` : ''}
-${params.extraNotes?.trim() ? `- Bối cảnh/yêu cầu giáo viên: ${params.extraNotes.trim().slice(0, 400)}` : ''}
+  const slideContextLines: string[] = [
+    `- Số slide: ${params.slide.slideNumber}`,
+    `- Tiêu đề: "${params.slide.title}"`,
+    `- Loại layout: "${params.slide.layout}"${params.slide.visualStyle ? ` | Kiểu hiển thị hiện tại: "${params.slide.visualStyle}"` : ''}`,
+  ];
+  if (params.prevSlideTitle?.trim()) {
+    slideContextLines.push(`- Slide ngay trước: "${params.prevSlideTitle.trim()}"`);
+  }
+  if (params.nextSlideTitle?.trim()) {
+    slideContextLines.push(`- Slide ngay sau: "${params.nextSlideTitle.trim()}"`);
+  }
+  slideContextLines.push(`- Các gạch đầu dòng hiện có: ${JSON.stringify(params.slide.bulletPoints || [])}`);
+  if (Array.isArray(params.slide.highlightCards) && params.slide.highlightCards.length > 0) {
+    slideContextLines.push(
+      `- Các thẻ nội dung (highlightCards) HIỆN CÓ trên slide:\n${params.slide.highlightCards
+        .map((c, i) => `  ${i + 1}. [${c.tag || 'THẺ'}] ${c.heading}: ${c.body}`)
+        .join('\n')}`
+    );
+  }
+  if (params.slide.callout?.trim()) {
+    slideContextLines.push(`- Hộp gợi mở / ứng dụng thực tế (callout): "${params.slide.callout.trim()}"`);
+  }
+  if (params.slide.mathFormula?.trim()) {
+    slideContextLines.push(`- Công thức toán hiện có: ${params.slide.mathFormula.trim()}`);
+  }
+  if (params.slide.visualSpec) {
+    slideContextLines.push(
+      `- Minh họa / mô phỏng hiện có: kind="${params.slide.visualSpec.kind}", caption="${params.slide.visualSpec.caption || ''}"${
+        params.slide.visualSpec.curves?.length
+          ? `, curves=${JSON.stringify(params.slide.visualSpec.curves)}`
+          : ''
+      }${
+        params.slide.visualSpec.steps?.length
+          ? `, steps=${JSON.stringify(params.slide.visualSpec.steps)}`
+          : ''
+      }`
+    );
+  }
+  if (params.slide.interactiveQuestion?.question) {
+    slideContextLines.push(
+      `- Câu hỏi tương tác hiện có: "${params.slide.interactiveQuestion.question}"`
+    );
+  }
+  if (params.slide.speakerNotes?.trim()) {
+    slideContextLines.push(`- Ghi chú sư phạm của giáo viên (speakerNotes): "${params.slide.speakerNotes.trim()}"`);
+  }
+  if (params.extraNotes?.trim()) {
+    slideContextLines.push(`- Bối cảnh chung của toàn bài giảng: ${params.extraNotes.trim().slice(0, 400)}`);
+  }
 
+  const teacherDirectiveBlock = params.teacherInstruction?.trim()
+    ? `\nCHỈ ĐẠO SƯ PHẠM TRỰC TIẾP CỦA GIÁO VIÊN (ƯU TIÊN CAO NHẤT — BẮT BUỘC LÀM ĐÚNG Ý THẦY/CÔ):\n"${params.teacherInstruction.trim()}"\n`
+    : '';
+
+  const prompt = `THIẾT KẾ LẠI & NÂNG CẤP SƯ PHẠM CHO 1 SLIDE BÀI GIẢNG TOÁN LỚP ${params.grade} — CHỦ ĐỀ "${params.topic}":
+
+TOÀN BỘ NỘI DUNG HIỆN TẠI TRÊN SLIDE (BẮT BUỘC ĐỌC KỸ TẤT CẢ CÁC TRƯỜNG ĐỂ HIỂU ĐÚNG BÀI TOÁN ĐANG NÓI GÌ):
+${slideContextLines.join('\n')}
+${teacherDirectiveBlock}
 MỤC TIÊU NÂNG CẤP:
 ${goalText}
+
+YÊU CẦU MÔ HÌNH TRỰC QUAN / MÔ PHỎNG:
+${kindText}
+
+NGUYÊN TẮC SƯ PHẠM:
+- Không viết chung chung, sáo rỗng hay lặp lại tiêu đề. Phải đưa ra mô hình, số liệu hoặc bước quan sát cụ thể giúp học sinh THPT hiểu ngay bằng trực giác.
+- Nếu slide gốc nhắc đến bài toán thực tế (quả bóng, quỹ đạo ném, cầu vồng/vòm cầu, tối ưu giá bán/doanh thu/diện tích, vận tốc...), hãy bám sát ĐÚNG bối cảnh đó và cụ thể hóa bằng con số đẹp, dễ tính nhẩm trên lớp.
+- Nếu tạo visualSpec.kind = "coordinate_graph", đảm bảo curves[0].expr dùng cú pháp toán học hợp lệ (vd: "-0.05*x^2 + x + 1.5", không dùng LaTeX, không dùng ký hiệu ẩn phép nhân như "2x" hay "-x²").
+- Viết speakerNotes ngắn gọn hướng dẫn giáo viên cách dẫn dắt học sinh tương tác từng bước với mô hình/slide này trên lớp.
 
 ${SLIDE_JSON_CONCISENESS_RULES}
 
@@ -2333,7 +2426,7 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber =
       contents: prompt,
       config: {
         systemInstruction: buildMasterSystemInstruction(
-          `Chuyên gia thiết kế bài giảng PowerPoint THPT đạt giải Nhất giáo viên dạy giỏi cấp Quốc gia. Lột xác 1 slide đơn điệu thành slide tương tác trực quan, sinh động, lôi cuốn học sinh với thẻ infographic (highlightCards), sơ đồ/đồ thị (visualSpec), câu hỏi kích thích tư duy (callout) và công thức LaTeX chuẩn 100%. Trả về JSON đúng schema.`,
+          `Chuyên gia sư phạm Toán THPT và thiết kế bài giảng tương tác đạt giải Nhất giáo viên dạy giỏi cấp Quốc gia. Đọc sâu từng chi tiết trên slide (highlightCards, callout, speakerNotes, công thức, mô hình hiện có) và tuân thủ TUYỆT ĐỐI chỉ đạo sư phạm riêng của giáo viên để tạo ra slide có mô hình trực quan, số liệu thực tế đẹp, dẫn dắt từng bước sắc bén và công thức LaTeX chuẩn 100%. Trả về JSON đúng schema.`,
           'teacher',
           { compactForJson: true }
         ),
@@ -2345,15 +2438,27 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber =
     { fallback: params.slide, maxFieldLen: 5000 }
   );
 
-  const normalized = normalizeSlideItem(
-    {
-      ...upgraded,
-      slideNumber: params.slide.slideNumber,
-    },
-    params.slide.slideNumber
-  );
+  const mergedForNorm: Partial<SlideItem> = {
+    ...upgraded,
+    slideNumber: params.slide.slideNumber,
+  };
 
-  // Preserve custom uploaded image if teacher had one and didn't switch to quiz
+  // Enforce split_visual when teacher explicitly wants a simulation / interactive graph/geometry model
+  if (
+    (params.goal === 'simulation' ||
+      kindKey === 'coordinate_graph' ||
+      kindKey === 'geometry_2d' ||
+      kindKey === 'geometry_3d' ||
+      kindKey === 'number_line') &&
+    !mergedForNorm.interactiveQuestion &&
+    mergedForNorm.visualSpec
+  ) {
+    mergedForNorm.visualStyle = 'split_visual';
+  }
+
+  const normalized = normalizeSlideItem(mergedForNorm, params.slide.slideNumber);
+
+  // Preserve custom uploaded image if teacher had one and didn't switch to quiz or new visualSpec
   if (params.slide.imageDataUrl && !normalized.interactiveQuestion && !normalized.visualSpec) {
     normalized.imageDataUrl = params.slide.imageDataUrl;
     normalized.imageCaption = params.slide.imageCaption;

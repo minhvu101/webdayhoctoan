@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Pause, RotateCcw, Eye, EyeOff, CircleDot, SlidersHorizontal } from 'lucide-react';
 import { evalMathExpr } from '../lib/mathDiagramSvg.ts';
 import { MathText } from './MathText.tsx';
-import type { SlideVisualSpec } from '../types.ts';
+import type { SlideItem, SlideVisualSpec } from '../types.ts';
 
 interface InteractiveMathSimCanvasProps {
   spec: SlideVisualSpec;
@@ -41,6 +41,18 @@ function hasTrigCurve(spec: SlideVisualSpec): boolean {
   return (spec.curves || []).some((c) => /sin|cos|tan|cot/i.test(c.expr || ''));
 }
 
+function isRealWorldMotionSpec(spec: SlideVisualSpec): boolean {
+  const txt = `${spec.caption || ''} ${(spec.curves || []).map((c) => c.label || c.expr || '').join(' ')}`.toLowerCase();
+  return /quả bóng|bóng bay|quỹ đạo|ném|đá bóng|chuyển động|độ cao|vòm cầu|cổng vòm|doanh thu|lợi nhuận|tối ưu|cực đại thực tế|chiều cao/.test(
+    txt
+  );
+}
+
+function isBallTrajectorySpec(spec: SlideVisualSpec): boolean {
+  const txt = `${spec.caption || ''} ${(spec.curves || []).map((c) => c.label || '').join(' ')}`.toLowerCase();
+  return /quả bóng|bóng bay|quỹ đạo|ném|đá bóng|chuyển động|vật thể|độ cao|chiều cao|vòm/.test(txt);
+}
+
 function formatNum(v: number, digits = 2): string {
   if (!Number.isFinite(v)) return '—';
   const rounded = Math.abs(v) < 1e-9 ? 0 : v;
@@ -70,13 +82,18 @@ const CoordinateGraphSim: React.FC<{
   }, [spec.curves]);
 
   const trigAvailable = useMemo(() => hasTrigCurve(spec), [spec]);
+  const realWorldDetected = useMemo(() => isRealWorldMotionSpec(spec), [spec]);
+  const ballDetected = useMemo(() => isBallTrajectorySpec(spec), [spec]);
 
   const [paramA, setParamA] = useState(1);
   const [paramW, setParamW] = useState(1);
   const [paramH, setParamH] = useState(0);
   const [paramK, setParamK] = useState(0);
-  const [x0, setX0] = useState(() => Number(((xMin + xMax) / 2 + 0.5).toFixed(2)));
-  const [showTangent, setShowTangent] = useState(true);
+  const [x0, setX0] = useState(() =>
+    realWorldDetected ? Number((xMin + (xMax - xMin) * 0.12).toFixed(2)) : Number(((xMin + xMax) / 2 + 0.5).toFixed(2))
+  );
+  const [showTangent, setShowTangent] = useState(() => !realWorldDetected);
+  const [motionMode, setMotionMode] = useState(() => realWorldDetected);
   const [trigCircleMode, setTrigCircleMode] = useState(false);
   const [playing, setPlaying] = useState(false);
 
@@ -86,10 +103,16 @@ const CoordinateGraphSim: React.FC<{
     setParamW(1);
     setParamH(0);
     setParamK(0);
-    setX0(Number(((xMin + xMax) / 2 + 0.5).toFixed(2)));
+    setX0(
+      realWorldDetected
+        ? Number((xMin + (xMax - xMin) * 0.12).toFixed(2))
+        : Number(((xMin + xMax) / 2 + 0.5).toFixed(2))
+    );
+    setShowTangent(!realWorldDetected);
+    setMotionMode(realWorldDetected);
     setTrigCircleMode(false);
     setPlaying(false);
-  }, [spec, xMin, xMax]);
+  }, [spec, xMin, xMax, realWorldDetected]);
 
   // Animation loop for Play/Pause sweep
   useEffect(() => {
@@ -101,16 +124,18 @@ const CoordinateGraphSim: React.FC<{
       last = now;
       setX0((prev) => {
         const span = Math.max(1, xMax - xMin);
-        const speed = span * 0.22;
+        const speed = span * (motionMode ? 0.28 : 0.22);
         let next = prev + speed * dt;
-        if (next > xMax - span * 0.06) next = xMin + span * 0.06;
+        const hi = motionMode ? xMax - span * 0.02 : xMax - span * 0.06;
+        const lo = motionMode ? xMin + span * 0.02 : xMin + span * 0.06;
+        if (next > hi) next = lo;
         return Number(next.toFixed(3));
       });
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [playing, xMin, xMax]);
+  }, [playing, xMin, xMax, motionMode]);
 
   const primaryExpr = curves[0]?.expr || 'x^2';
   const evalTransformed = (expr: string, x: number): number => {
@@ -119,12 +144,46 @@ const CoordinateGraphSim: React.FC<{
     return Number.isFinite(base) ? paramA * base + paramK : Number.NaN;
   };
 
+  // Detect interior maximum/peak point on primary curve for step-by-step guidance
+  const peakPoint = useMemo(() => {
+    const steps = 240;
+    let bestX = Number.NaN;
+    let bestY = -Infinity;
+    for (let i = 0; i <= steps; i += 1) {
+      const xv = xMin + (i / steps) * (xMax - xMin);
+      const inner = paramW * (xv - paramH);
+      const base = evalMathExpr(primaryExpr, inner);
+      const yv = Number.isFinite(base) ? paramA * base + paramK : Number.NaN;
+      if (Number.isFinite(yv) && yv >= yMin - 1e6 && yv > bestY) {
+        bestY = yv;
+        bestX = xv;
+      }
+    }
+    if (!Number.isFinite(bestX) || !Number.isFinite(bestY)) return null;
+    const isInterior = bestX > xMin + (xMax - xMin) * 0.04 && bestX < xMax - (xMax - xMin) * 0.04;
+    if (!isInterior) return null;
+    return { x: bestX, y: bestY };
+  }, [primaryExpr, xMin, xMax, yMin, paramA, paramW, paramH, paramK]);
+
   const y0 = evalTransformed(primaryExpr, x0);
   const eps = 1e-4;
   const yPlus = evalTransformed(primaryExpr, x0 + eps);
   const yMinus = evalTransformed(primaryExpr, x0 - eps);
   const slope =
     Number.isFinite(yPlus) && Number.isFinite(yMinus) ? (yPlus - yMinus) / (2 * eps) : Number.NaN;
+
+  const isNearPeak = Boolean(
+    peakPoint && Math.abs(x0 - peakPoint.x) <= Math.max(0.25, (xMax - xMin) * 0.025)
+  );
+  const phaseLabel = !Number.isFinite(slope)
+    ? ''
+    : isNearPeak
+      ? 'Đạt cực đại'
+      : slope > 0.02
+        ? 'Đang tăng ↑'
+        : slope < -0.02
+          ? 'Đang giảm ↓'
+          : 'Điểm dừng';
 
   const isTransformed =
     Math.abs(paramA - 1) > 1e-3 ||
@@ -289,10 +348,83 @@ const CoordinateGraphSim: React.FC<{
       );
     }
 
+    // Real-world motion mode: highlight ground strip, traced path trail, and peak height guide
+    if (motionMode) {
+      // Subtle ground shading below y = 0
+      if (yMin <= 0 && yMax >= 0) {
+        ctx.fillStyle = isDark ? 'rgba(16,185,129,0.12)' : 'rgba(16,185,129,0.10)';
+        ctx.fillRect(padL, oy, plotW, padT + plotH - oy);
+      }
+
+      // Dashed vertical height line & peak marker at maximum
+      if (peakPoint && peakPoint.y <= yMax + 2 && peakPoint.y >= yMin - 2) {
+        const pkX = toX(peakPoint.x);
+        const pkY = toY(peakPoint.y);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = isDark ? 'rgba(52,211,153,0.75)' : '#059669';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(pkX, oy);
+        ctx.lineTo(pkX, pkY);
+        ctx.stroke();
+        ctx.restore();
+
+        // Peak point ring
+        ctx.fillStyle = isDark ? 'rgba(16,185,129,0.28)' : 'rgba(5,150,105,0.18)';
+        ctx.beginPath();
+        ctx.arc(pkX, pkY, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#059669';
+        ctx.beginPath();
+        ctx.arc(pkX, pkY, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = '700 10.5px "Plus Jakarta Sans", sans-serif';
+        ctx.fillStyle = isDark ? '#6EE7B7' : '#065F46';
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          `Cực đại (${formatNum(peakPoint.x, 1)}; ${formatNum(peakPoint.y, 2)})`,
+          Math.min(Math.max(pkX, padL + 66), padL + plotW - 66),
+          Math.max(padT + 14, pkY - 12)
+        );
+      }
+
+      // Glowing traveled path from xMin to x0
+      ctx.save();
+      ctx.strokeStyle = isDark ? '#FBBF24' : '#EA580C';
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      let startedTrail = false;
+      const trailSteps = 140;
+      for (let i = 0; i <= trailSteps; i += 1) {
+        const xv = xMin + (i / trailSteps) * Math.max(0, x0 - xMin);
+        const yv = evalTransformed(primaryExpr, xv);
+        if (!Number.isFinite(yv)) {
+          startedTrail = false;
+          continue;
+        }
+        const px = toX(xv);
+        const py = toY(yv);
+        if (!startedTrail) {
+          ctx.moveTo(px, py);
+          startedTrail = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Active curves
     curves.forEach((c, idx) => {
       const color = palette[idx % palette.length];
-      drawCurve((x) => evalTransformed(c.expr, x), color, idx === 0 ? 2.6 : 2.0, false);
+      drawCurve(
+        (x) => evalTransformed(c.expr, x),
+        color,
+        motionMode && idx === 0 ? 1.8 : idx === 0 ? 2.6 : 2.0,
+        motionMode && idx === 0
+      );
     });
 
     // Spec reference points
@@ -303,7 +435,7 @@ const CoordinateGraphSim: React.FC<{
       ctx.beginPath();
       ctx.arc(px, py, 3.8, 0, Math.PI * 2);
       ctx.fill();
-      if (pt.label) {
+      if (pt.label && !motionMode) {
         ctx.font = '700 11px "Plus Jakarta Sans", sans-serif';
         ctx.fillStyle = isDark ? '#FDE68A' : '#991B1B';
         ctx.textAlign = 'left';
@@ -311,7 +443,7 @@ const CoordinateGraphSim: React.FC<{
       }
     });
 
-    // Moving point M(x0, y0) & Tangent line
+    // Moving point M(x0, y0) or animated projectile ball & Tangent line
     if (Number.isFinite(y0) && y0 >= yMin - 3 && y0 <= yMax + 3) {
       const mx = toX(x0);
       const my = toY(y0);
@@ -319,8 +451,8 @@ const CoordinateGraphSim: React.FC<{
       // Dashed projections to axes
       ctx.save();
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = isDark ? 'rgba(251,191,36,0.45)' : 'rgba(217,119,6,0.45)';
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = isDark ? 'rgba(251,191,36,0.55)' : 'rgba(217,119,6,0.55)';
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(mx, my);
       ctx.lineTo(mx, oy);
@@ -328,6 +460,15 @@ const CoordinateGraphSim: React.FC<{
       ctx.lineTo(ox, my);
       ctx.stroke();
       ctx.restore();
+
+      // Ground shadow under ball when motionMode & ballDetected
+      if (motionMode && ballDetected && yMin <= 0 && yMax >= 0) {
+        const shadowScale = Math.max(0.45, 1 - Math.abs(y0) / Math.max(1, yMax - yMin) * 0.6);
+        ctx.fillStyle = isDark ? 'rgba(15,23,42,0.5)' : 'rgba(15,23,42,0.22)';
+        ctx.beginPath();
+        ctx.ellipse(mx, oy, 9 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Tangent line
       if (showTangent && Number.isFinite(slope) && Math.abs(slope) < 60) {
@@ -344,26 +485,47 @@ const CoordinateGraphSim: React.FC<{
         ctx.stroke();
       }
 
-      // Glowing Point M
-      ctx.fillStyle = isDark ? 'rgba(251,191,36,0.28)' : 'rgba(234,88,12,0.22)';
-      ctx.beginPath();
-      ctx.arc(mx, my, 10, 0, Math.PI * 2);
-      ctx.fill();
+      if (motionMode && ballDetected) {
+        // Stylized animated soccer/sports ball marker
+        const ballR = isNearPeak ? 10 : 8.5;
+        ctx.fillStyle = isNearPeak ? 'rgba(16,185,129,0.28)' : 'rgba(234,88,12,0.24)';
+        ctx.beginPath();
+        ctx.arc(mx, my, ballR + 6, 0, Math.PI * 2);
+        ctx.fill();
 
-      ctx.fillStyle = isDark ? '#FBBF24' : '#EA580C';
-      ctx.beginPath();
-      ctx.arc(mx, my, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
+        const grad = ctx.createRadialGradient(mx - 2.5, my - 3, 1.5, mx, my, ballR);
+        grad.addColorStop(0, '#FEF08A');
+        grad.addColorStop(0.55, isNearPeak ? '#10B981' : '#F97316');
+        grad.addColorStop(1, isNearPeak ? '#065F46' : '#9A3412');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(mx, my, ballR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        // Glowing Point M
+        ctx.fillStyle = isDark ? 'rgba(251,191,36,0.28)' : 'rgba(234,88,12,0.22)';
+        ctx.beginPath();
+        ctx.arc(mx, my, 10, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = isDark ? '#FBBF24' : '#EA580C';
+        ctx.beginPath();
+        ctx.arc(mx, my, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      }
 
       ctx.font = '700 11px "JetBrains Mono", monospace';
-      ctx.fillStyle = isDark ? '#FEF3C7' : '#9A3412';
+      ctx.fillStyle = isDark ? '#FEF3C7' : isNearPeak ? '#065F46' : '#9A3412';
       ctx.textAlign = mx > padL + plotW * 0.65 ? 'right' : 'left';
       ctx.fillText(
-        `M(${formatNum(x0, 1)}; ${formatNum(y0, 2)})`,
-        mx + (mx > padL + plotW * 0.65 ? -10 : 10),
+        `${motionMode && ballDetected ? 'Bóng' : 'M'}(${formatNum(x0, 1)}; ${formatNum(y0, 2)})`,
+        mx + (mx > padL + plotW * 0.65 ? -13 : 13),
         Math.max(padT + 14, my - 10)
       );
     }
@@ -443,13 +605,17 @@ const CoordinateGraphSim: React.FC<{
       ctx.fillText(`α = ${formatNum((angle * 180) / Math.PI, 0)}°`, cx, padT + 14);
     }
   }, [
+    ballDetected,
     curves,
     isDark,
+    isNearPeak,
     isTransformed,
+    motionMode,
     paramA,
     paramH,
     paramK,
     paramW,
+    peakPoint,
     primaryExpr,
     showTangent,
     slope,
@@ -468,7 +634,11 @@ const CoordinateGraphSim: React.FC<{
     setParamW(1);
     setParamH(0);
     setParamK(0);
-    setX0(Number(((xMin + xMax) / 2 + 0.5).toFixed(2)));
+    setX0(
+      motionMode
+        ? Number((xMin + (xMax - xMin) * 0.12).toFixed(2))
+        : Number(((xMin + xMax) / 2 + 0.5).toFixed(2))
+    );
     setPlaying(false);
   };
 
@@ -498,6 +668,15 @@ const CoordinateGraphSim: React.FC<{
               f&apos;(x₀) = <strong className="text-amber-600 dark:text-amber-400">{formatNum(slope, 2)}</strong>
             </span>
           )}
+          {motionMode && phaseLabel && (
+            <span
+              className={`font-sans font-bold ${
+                isNearPeak ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {phaseLabel}
+            </span>
+          )}
         </div>
       </div>
 
@@ -515,8 +694,34 @@ const CoordinateGraphSim: React.FC<{
               className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-bold text-white transition-colors whitespace-nowrap shrink-0"
             >
               {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-              {playing ? 'Tạm dừng' : 'Chạy điểm M'}
+              {playing ? 'Tạm dừng' : motionMode && ballDetected ? 'Chạy quỹ đạo' : 'Chạy điểm M'}
             </button>
+            <button
+              type="button"
+              onClick={() => setMotionMode((m) => !m)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                motionMode
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                  : isDark
+                    ? 'border-slate-700 bg-slate-800 text-slate-300'
+                    : 'border-slate-300 bg-slate-50 text-slate-600'
+              }`}
+            >
+              Quỹ đạo thực tế
+            </button>
+            {peakPoint && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaying(false);
+                  setMotionMode(true);
+                  setX0(Number(peakPoint.x.toFixed(2)));
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-900 transition-colors whitespace-nowrap shrink-0"
+              >
+                Tới đỉnh cực đại
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowTangent((t) => !t)}
@@ -1817,14 +2022,63 @@ export interface SimulationPresetItem {
   id: string;
   label: string;
   desc: string;
+  keywords?: string[];
   spec: SlideVisualSpec;
 }
 
 export const MATH_SIMULATION_PRESETS: SimulationPresetItem[] = [
   {
+    id: 'projectile_ball',
+    label: 'Quỹ đạo quả bóng (Parabol động)',
+    desc: 'Mô phỏng bóng bay $h(x) = -0.05x^2 + x + 1.5$, dừng tại đỉnh $I(10;6.5)$',
+    keywords: ['quả bóng', 'bóng', 'quỹ đạo', 'ném', 'parabol', 'bậc hai', 'độ cao', 'chuyển động', 'đỉnh', 'cực đại', 'thực tế'],
+    spec: {
+      kind: 'coordinate_graph',
+      caption: 'Mô phỏng quỹ đạo quả bóng $h(x) = -0.05x^2 + x + 1.5$ (m): bóng đạt độ cao lớn nhất tại $I(10; 6.5)$',
+      xRange: [0, 22],
+      yRange: [0, 8],
+      curves: [{ expr: '-0.05*x^2 + x + 1.5', label: 'h(x) = -0.05x^2 + x + 1.5', color: '#1D4ED8' }],
+      points: [
+        { label: 'A(0;1.5)', x: 0, y: 1.5 },
+        { label: 'I(10;6.5)', x: 10, y: 6.5 },
+      ],
+    },
+  },
+  {
+    id: 'revenue_optimization',
+    label: 'Tối ưu doanh thu / lợi nhuận',
+    desc: 'Trượt giá bán tìm cực đại $R(x) = -2x^2 + 40x - 100$',
+    keywords: ['doanh thu', 'lợi nhuận', 'giá bán', 'tối ưu', 'kinh tế', 'parabol', 'bậc hai', 'cực đại', 'lớn nhất', 'nhỏ nhất'],
+    spec: {
+      kind: 'coordinate_graph',
+      caption: 'Bài toán tối ưu doanh thu $R(x) = -2x^2 + 40x - 100$: lợi nhuận cực đại tại đỉnh $I(10; 100)$',
+      xRange: [0, 20],
+      yRange: [-10, 120],
+      curves: [{ expr: '-2*x^2 + 40*x - 100', label: 'R(x) = -2x^2 + 40x - 100', color: '#059669' }],
+      points: [{ label: 'I(10;100)', x: 10, y: 100 }],
+    },
+  },
+  {
+    id: 'real_world_modeling_flow',
+    label: 'Sơ đồ 4 bước giải toán thực tế',
+    desc: 'Chạy từng bước dẫn dắt học sinh mô hình hóa bài toán',
+    keywords: ['thực tế', 'ứng dụng', 'mô hình', 'bài toán', 'bước', 'khởi động', 'tối ưu', 'parabol'],
+    spec: {
+      kind: 'flow_diagram',
+      caption: 'Quy trình 4 bước giải bài toán thực tế bằng mô hình toán học',
+      steps: [
+        'Bước 1: Chọn ẩn thực tế (x: khoảng cách, thời gian hoặc giá bán) và đặt điều kiện có nghĩa',
+        'Bước 2: Biểu diễn đại lượng cần tìm theo hàm số (ví dụ $h(x) = ax^2 + bx + c$)',
+        'Bước 3: Tìm đỉnh $I\\left(-\\frac{b}{2a}; -\\frac{\\Delta}{4a}\\right)$ hoặc điểm cực trị trên miền xét',
+        'Bước 4: Đối chiếu điều kiện thực tế, kết luận và kiểm tra lại bằng mô phỏng đồ thị',
+      ],
+    },
+  },
+  {
     id: 'parabola_tangent',
     label: 'Parabol & Tiếp tuyến động',
     desc: 'Thay đổi a, ω, h, k và trượt điểm M',
+    keywords: ['parabol', 'bậc hai', 'đỉnh', 'tiếp tuyến', 'hàm số'],
     spec: {
       kind: 'coordinate_graph',
       caption: 'Mô phỏng đồ thị parabol $y = x^2 - 2x - 1$ và tiếp tuyến động tại $M(x_0; y_0)$',
@@ -1950,5 +2204,103 @@ export const MATH_SIMULATION_PRESETS: SimulationPresetItem[] = [
     },
   },
 ];
+
+export interface RecommendedPresetMatch {
+  preset: SimulationPresetItem;
+  score: number;
+  reason: string;
+}
+
+export function recommendPresetsForSlide(slide: SlideItem): RecommendedPresetMatch[] {
+  const haystack = [
+    slide.title,
+    ...(slide.bulletPoints || []),
+    ...(slide.highlightCards || []).flatMap((c) => [c.tag || '', c.heading, c.body]),
+    slide.callout || '',
+    slide.mathFormula || '',
+    slide.speakerNotes || '',
+    slide.visualSpec?.caption || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const presetRules: Array<{ id: string; terms: string[]; reason: string }> = [
+    {
+      id: 'projectile_ball',
+      terms: ['quả bóng', 'ném', 'quỹ đạo', 'độ cao', 'chuyển động', 'parabol', 'bậc hai', 'đỉnh'],
+      reason: 'Khớp bài toán quỹ đạo / parabol thực tế',
+    },
+    {
+      id: 'revenue_optimization',
+      terms: ['doanh thu', 'lợi nhuận', 'giá bán', 'tối ưu', 'kinh tế', 'cực đại', 'lớn nhất'],
+      reason: 'Khớp bài toán tối ưu doanh thu / cực trị',
+    },
+    {
+      id: 'real_world_modeling_flow',
+      terms: ['thực tế', 'ứng dụng', 'mô hình', 'khởi động', 'bước', 'tối ưu'],
+      reason: 'Dẫn dắt từng bước giải toán thực tế',
+    },
+    {
+      id: 'parabola_tangent',
+      terms: ['parabol', 'bậc hai', 'ax^2', 'đỉnh', 'trục đối xứng', 'tiếp tuyến'],
+      reason: 'Khớp hàm số bậc hai & đỉnh parabol',
+    },
+    {
+      id: 'cubic_extrema',
+      terms: ['bậc ba', 'bậc 3', 'cực đại', 'cực tiểu', 'đạo hàm', 'tiếp tuyến', 'khảo sát'],
+      reason: 'Khớp khảo sát hàm số & cực trị',
+    },
+    {
+      id: 'trig_wave',
+      terms: ['lượng giác', 'sin', 'cos', 'chu kì', 'chu kỳ', 'sóng', 'đường tròn'],
+      reason: 'Khớp hàm số & đường tròn lượng giác',
+    },
+    {
+      id: 'tan_asymptote',
+      terms: ['tan', 'cot', 'tiệm cận'],
+      reason: 'Khớp đồ thị hàm tan x & tiệm cận',
+    },
+    {
+      id: 'rational_hyperbola',
+      terms: ['phân thức', 'tiệm cận đứng', 'tiệm cận ngang', 'hyperbol'],
+      reason: 'Khớp hàm phân thức & tiệm cận',
+    },
+    {
+      id: 'solid_3d_pyramid',
+      terms: ['chóp', 'tứ diện', 'lăng trụ', 'hình hộp', 'lập phương', 'không gian', 'thiết diện', '3d'],
+      reason: 'Khớp hình học không gian 3D',
+    },
+    {
+      id: 'solid_3d_cone',
+      terms: ['nón', 'trụ', 'cầu', 'tròn xoay', 'thể tích'],
+      reason: 'Khớp khối tròn xoay 3D',
+    },
+    {
+      id: 'geo_2d_transform',
+      terms: ['tam giác', 'đường tròn', 'tứ giác', 'phép quay', 'vị tự', 'vectơ', 'vector', 'hình phẳng'],
+      reason: 'Khớp hình học phẳng 2D',
+    },
+    {
+      id: 'number_line_sign',
+      terms: ['xét dấu', 'bất phương trình', 'tam thức', 'nghiệm', 'khoảng'],
+      reason: 'Khớp xét dấu trên trục số',
+    },
+  ];
+
+  const byId = new Map(MATH_SIMULATION_PRESETS.map((p) => [p.id, p]));
+  const matches: RecommendedPresetMatch[] = [];
+  for (const rule of presetRules) {
+    const preset = byId.get(rule.id);
+    if (!preset) continue;
+    let score = 0;
+    for (const term of rule.terms) {
+      if (haystack.includes(term)) score += term.includes(' ') ? 3 : 2;
+    }
+    if (score > 0) {
+      matches.push({ preset, score, reason: rule.reason });
+    }
+  }
+  return matches.sort((a, b) => b.score - a.score).slice(0, 3);
+}
 
 export { SlidersHorizontal };

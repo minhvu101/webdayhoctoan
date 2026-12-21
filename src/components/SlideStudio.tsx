@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   Code2,
   Eye,
+  Lightbulb,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile, uploadFileInChunksToGemini } from '../lib/api.ts';
 import { publishAutoClassifiedMaterial, type AutoClassificationResult } from '../lib/autoClassify.ts';
@@ -39,6 +40,7 @@ import { prepareDeckImagesForPptx } from '../lib/mathDiagramSvg.ts';
 import {
   MATH_SIMULATION_PRESETS,
   SlidersHorizontal,
+  recommendPresetsForSlide,
 } from './InteractiveMathSimCanvas.tsx';
 import {
   SLIDE_THEMES,
@@ -88,6 +90,163 @@ function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+type SlideEnrichGoal = 'auto' | 'more_visual' | 'gamify' | 'add_example' | 'simulation';
+type PreferredVisualKind =
+  | 'auto'
+  | 'coordinate_graph'
+  | 'geometry_2d'
+  | 'geometry_3d'
+  | 'roadmap_stages'
+  | 'flow_diagram'
+  | 'mind_map'
+  | 'number_line';
+
+const ENRICH_GOAL_LABELS: Record<SlideEnrichGoal, string> = {
+  auto: 'Làm giàu toàn diện',
+  more_visual: 'Sơ đồ / Đồ thị',
+  gamify: 'Trò chơi / Hành trình',
+  add_example: 'Ví dụ từng bước',
+  simulation: 'Mô phỏng riêng',
+};
+
+const VISUAL_KIND_OPTIONS: Array<{ value: PreferredVisualKind; label: string }> = [
+  { value: 'auto', label: 'Tự động chọn tốt nhất theo nội dung' },
+  { value: 'coordinate_graph', label: 'Đồ thị động / Quỹ đạo chuyển động' },
+  { value: 'flow_diagram', label: 'Sơ đồ bước giải trực quan' },
+  { value: 'roadmap_stages', label: 'Hành trình / Các chặng khám phá' },
+  { value: 'mind_map', label: 'Sơ đồ tư duy hệ thống hóa' },
+  { value: 'geometry_2d', label: 'Hình học phẳng 2D tương tác' },
+  { value: 'geometry_3d', label: 'Hình học không gian 3D xoay 360°' },
+  { value: 'number_line', label: 'Trục số xét dấu tương tác' },
+];
+
+function inferDefaultVisualKind(slide: SlideItem, goal: SlideEnrichGoal): PreferredVisualKind {
+  const txt = [
+    slide.title,
+    ...(slide.bulletPoints || []),
+    ...(slide.highlightCards || []).flatMap((c) => [c.heading, c.body]),
+    slide.callout || '',
+    slide.speakerNotes || '',
+    slide.mathFormula || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (goal === 'gamify') return 'roadmap_stages';
+  if (goal === 'add_example') {
+    if (/parabol|bậc hai|quỹ đạo|quả bóng|hàm số|đồ thị|doanh thu|lợi nhuận|cực trị/.test(txt)) {
+      return 'coordinate_graph';
+    }
+    return 'flow_diagram';
+  }
+  if (/chóp|tứ diện|lăng trụ|lập phương|hình nón|hình trụ|không gian|3d|thiết diện/.test(txt)) {
+    return 'geometry_3d';
+  }
+  if (/tam giác|đường tròn|tứ giác|phép quay|vị tự|vectơ|vector/.test(txt)) {
+    return 'geometry_2d';
+  }
+  if (/xét dấu|bất phương trình|tam thức/.test(txt)) {
+    return 'number_line';
+  }
+  if (/parabol|bậc hai|quỹ đạo|quả bóng|ném|doanh thu|lợi nhuận|tối ưu|đồ thị|hàm số|cực trị|tiệm cận|lượng giác|sin|cos|tan/.test(txt)) {
+    return 'coordinate_graph';
+  }
+  if (/tổng kết|tóm tắt|hệ thống|ghi nhớ/.test(txt)) {
+    return 'mind_map';
+  }
+  if (goal === 'simulation') return 'coordinate_graph';
+  return 'auto';
+}
+
+function summarizeSlideContext(slide: SlideItem): string {
+  const parts: string[] = ['Tiêu đề'];
+  if (slide.highlightCards && slide.highlightCards.length > 0) {
+    parts.push(`${slide.highlightCards.length} thẻ infographic`);
+  } else if (slide.bulletPoints && slide.bulletPoints.length > 0) {
+    parts.push(`${slide.bulletPoints.length} ý chính`);
+  }
+  if (slide.callout?.trim()) parts.push('hộp gợi mở thực tế');
+  if (slide.mathFormula?.trim()) parts.push('công thức');
+  if (slide.visualSpec) parts.push('mô hình hiện có');
+  if (slide.speakerNotes?.trim()) parts.push('ghi chú GV');
+  return parts.join(' + ');
+}
+
+function buildSlidePedagogicalSuggestions(slide: SlideItem, goal: SlideEnrichGoal): string[] {
+  const txt = [
+    slide.title,
+    ...(slide.bulletPoints || []),
+    ...(slide.highlightCards || []).flatMap((c) => [c.tag || '', c.heading, c.body]),
+    slide.callout || '',
+    slide.speakerNotes || '',
+    slide.mathFormula || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const suggestions: string[] = [];
+
+  if (/quả bóng|quỹ đạo|ném|độ cao/.test(txt)) {
+    suggestions.push(
+      'Thiết kế mô hình động quỹ đạo quả bóng h(x) = -0.05*x^2 + x + 1.5, học sinh bấm chạy quan sát bóng bay và dừng đúng đỉnh cao nhất I(10; 6.5).'
+    );
+  }
+  if (/doanh thu|lợi nhuận|giá bán|tối ưu|kinh tế/.test(txt)) {
+    suggestions.push(
+      'Bổ sung bài toán tối ưu giá bán - doanh thu R(x) = -2*x^2 + 40*x - 100 kèm đồ thị parabol đỉnh I(10; 100) và giải thích ý nghĩa thực tế.'
+    );
+  }
+  if (/parabol|bậc hai|đỉnh/.test(txt)) {
+    suggestions.push(
+      'Hướng dẫn từng bước xác định trục đối xứng x = -b/(2a), tọa độ đỉnh I và cách đọc giá trị cực đại trực tiếp trên đồ thị động.'
+    );
+  }
+  if (/chóp|tứ diện|lăng trụ|không gian|nón|trụ|thiết diện/.test(txt)) {
+    suggestions.push(
+      'Thêm hình không gian 3D xoay 360° kèm các bước xác định đường cao, giao tuyến và lưu ý nét đứt / nét liền.'
+    );
+  }
+  if (/lượng giác|sin|cos|tan|đường tròn/.test(txt)) {
+    suggestions.push(
+      'Kết nối đường tròn lượng giác với đồ thị sóng, nhấn mạnh chu kỳ, biên độ và các điểm đặc biệt học sinh dễ nhầm.'
+    );
+  }
+  if (/đạo hàm|cực đại|cực tiểu|khảo sát|bậc ba|bậc 3|tiệm cận/.test(txt)) {
+    suggestions.push(
+      'Thêm đồ thị động với tiếp tuyến trượt theo x0 để học sinh quan sát trực quan dấu f\'(x) đổi chiều tại điểm cực trị.'
+    );
+  }
+
+  if (goal === 'gamify') {
+    suggestions.push(
+      'Tạo thử thách dự đoán theo cặp đôi/nhóm: yêu cầu học sinh chốt phương án trước rồi mới mở lời giải hoặc mô phỏng đối chiếu.'
+    );
+  }
+  if (goal === 'add_example') {
+    suggestions.push(
+      'Đưa ví dụ thực tế có số liệu đẹp chia đúng 4 bước (Đặt ẩn -> Lập hàm số -> Tìm giá trị đặc biệt -> Kết luận) kèm 1 bẫy sai lầm phổ biến.'
+    );
+  }
+  if (goal === 'more_visual' || goal === 'simulation') {
+    suggestions.push(
+      'Chuyển nội dung thẻ rời rạc thành sơ đồ mô hình hóa trực quan bên trái, còn bên phải là các bước quan sát ngắn gọn cho học sinh.'
+    );
+  }
+
+  // Always ensure 4 crisp, helpful suggestions
+  const fallbacks = [
+    `Giữ đúng chủ đề "${slide.title}", bổ sung ví dụ thực tế có số liệu cụ thể để học sinh dễ hình dung từng bước.`,
+    'Tách rõ 3–4 bước dẫn dắt sư phạm: Tình huống mở đầu -> Câu hỏi dự đoán -> Mô hình toán học -> Chốt công thức.',
+    'Thêm 1 câu hỏi phản biện ngắn trong hộp gợi mở (callout) và hướng dẫn GV dẫn dắt học sinh trên lớp trong ghi chú.',
+    'Tối giản chữ trên slide, làm nổi bật từ khóa trọng tâm và công thức LaTeX chuẩn để dễ quan sát từ cuối lớp.',
+  ];
+  for (const fb of fallbacks) {
+    if (suggestions.length >= 4) break;
+    if (!suggestions.includes(fb)) suggestions.push(fb);
+  }
+  return suggestions.slice(0, 4);
 }
 
 interface SlideOutlineItemClient {
@@ -200,9 +359,11 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
   const [activeSlide, setActiveSlide] = useState(0);
   const [selectedQuizAnswer, setSelectedQuizAnswer] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [enrichingGoal, setEnrichingGoal] = useState<
-    null | 'auto' | 'more_visual' | 'gamify' | 'add_example'
-  >(null);
+  const [enrichingGoal, setEnrichingGoal] = useState<SlideEnrichGoal | null>(null);
+  const [showEnrichComposer, setShowEnrichComposer] = useState(false);
+  const [composerGoal, setComposerGoal] = useState<SlideEnrichGoal>('auto');
+  const [composerInstruction, setComposerInstruction] = useState('');
+  const [composerVisualKind, setComposerVisualKind] = useState<PreferredVisualKind>('auto');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [genProgress, setGenProgress] = useState<{ stage: string; completed: number; total: number } | null>(
     null
@@ -231,6 +392,12 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
   }, [htmlPreviewDoc]);
+
+  useEffect(() => {
+    setComposerInstruction('');
+    setShowEnrichComposer(false);
+    setShowSimPicker(false);
+  }, [activeSlide]);
 
   useEffect(() => {
     if (!isFullscreen || !deck) return;
@@ -971,8 +1138,26 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
     });
   };
 
+  const openEnrichComposer = (goal: SlideEnrichGoal) => {
+    if (!deck || !deck.slides[activeSlide]) return;
+    if (!isTeacher) {
+      onRequireTeacherLogin();
+      return;
+    }
+    if (showEnrichComposer && composerGoal === goal) {
+      setShowEnrichComposer(false);
+      return;
+    }
+    const targetSlide = deck.slides[activeSlide];
+    setShowSimPicker(false);
+    setComposerGoal(goal);
+    setComposerVisualKind(inferDefaultVisualKind(targetSlide, goal));
+    setShowEnrichComposer(true);
+  };
+
   const handleEnrichCurrentSlide = async (
-    goal: 'auto' | 'more_visual' | 'gamify' | 'add_example'
+    goal: SlideEnrichGoal,
+    options?: { teacherInstruction?: string; preferredVisualKind?: PreferredVisualKind }
   ) => {
     if (!deck || !deck.slides[activeSlide]) return;
     if (!isTeacher) {
@@ -984,6 +1169,12 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
     setSavedNotice('');
     try {
       const targetSlide = deck.slides[activeSlide];
+      const prevSlideTitle = activeSlide > 0 ? deck.slides[activeSlide - 1]?.title : undefined;
+      const nextSlideTitle =
+        activeSlide < deck.slides.length - 1 ? deck.slides[activeSlide + 1]?.title : undefined;
+      const cleanInstruction = (options?.teacherInstruction ?? composerInstruction).trim();
+      const chosenKind = options?.preferredVisualKind ?? composerVisualKind;
+
       const res = await apiFetch<{ slide?: SlideItem }>('/api/ai/slides/enrich-slide', {
         method: 'POST',
         body: JSON.stringify({
@@ -992,6 +1183,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
           grade: deck.grade || grade,
           extraNotes: extraNotes.trim() || undefined,
           goal,
+          teacherInstruction: cleanInstruction || undefined,
+          preferredVisualKind: chosenKind,
+          prevSlideTitle,
+          nextSlideTitle,
         }),
       });
       if (!res?.slide) {
@@ -1005,9 +1200,20 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
         };
       });
       setSelectedQuizAnswer(null);
+      setShowEnrichComposer(false);
+      setComposerInstruction('');
       setSavedNotice(
-        `Đã lột xác Slide ${targetSlide.slideNumber} bằng AI! Thầy/cô có thể trình chiếu ngay hoặc xuất PowerPoint (.pptx).`
+        `Đã thiết kế lại Slide ${targetSlide.slideNumber} (${ENRICH_GOAL_LABELS[goal]}) bám sát đúng nội dung slide${
+          cleanInstruction ? ' và chỉ đạo sư phạm của thầy/cô' : ''
+        }!`
       );
+      showToast({
+        variant: 'success',
+        title: `Đã nâng cấp Slide ${targetSlide.slideNumber}`,
+        description: res.slide.visualSpec
+          ? 'Mô hình trực quan tương tác đã sẵn sàng trình chiếu và thử nghiệm từng bước.'
+          : 'Nội dung sư phạm và thẻ minh họa đã được cập nhật.',
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không thể nâng cấp slide bằng AI lúc này.');
     } finally {
@@ -1623,8 +1829,12 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 <button
                   type="button"
                   disabled={enrichingGoal !== null}
-                  onClick={() => handleEnrichCurrentSlide('auto')}
-                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-blue-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  onClick={() => openEnrichComposer('auto')}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    showEnrichComposer && composerGoal === 'auto'
+                      ? 'bg-blue-700 text-white ring-2 ring-blue-300'
+                      : 'bg-blue-600 text-white hover:bg-blue-700'
+                  }`}
                 >
                   {enrichingGoal === 'auto' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1636,46 +1846,73 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
                 <button
                   type="button"
                   disabled={enrichingGoal !== null}
-                  onClick={() => handleEnrichCurrentSlide('more_visual')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-blue-500 hover:text-blue-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  onClick={() => openEnrichComposer('more_visual')}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    showEnrichComposer && composerGoal === 'more_visual'
+                      ? 'border-teal-600 bg-teal-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:border-teal-500 hover:text-teal-700'
+                  }`}
                 >
                   {enrichingGoal === 'more_visual' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <BarChart3 className="h-3.5 w-3.5 text-teal-600" />
+                    <BarChart3
+                      className={`h-3.5 w-3.5 ${
+                        showEnrichComposer && composerGoal === 'more_visual' ? 'text-white' : 'text-teal-600'
+                      }`}
+                    />
                   )}
                   + Sơ đồ / Đồ thị
                 </button>
                 <button
                   type="button"
                   disabled={enrichingGoal !== null}
-                  onClick={() => handleEnrichCurrentSlide('gamify')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-amber-500 hover:text-amber-800 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  onClick={() => openEnrichComposer('gamify')}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    showEnrichComposer && composerGoal === 'gamify'
+                      ? 'border-amber-600 bg-amber-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:border-amber-500 hover:text-amber-800'
+                  }`}
                 >
                   {enrichingGoal === 'gamify' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Gamepad2 className="h-3.5 w-3.5 text-amber-600" />
+                    <Gamepad2
+                      className={`h-3.5 w-3.5 ${
+                        showEnrichComposer && composerGoal === 'gamify' ? 'text-white' : 'text-amber-600'
+                      }`}
+                    />
                   )}
                   Trò chơi / Hành trình
                 </button>
                 <button
                   type="button"
                   disabled={enrichingGoal !== null}
-                  onClick={() => handleEnrichCurrentSlide('add_example')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-indigo-500 hover:text-indigo-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
+                  onClick={() => openEnrichComposer('add_example')}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    showEnrichComposer && composerGoal === 'add_example'
+                      ? 'border-indigo-600 bg-indigo-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:border-indigo-500 hover:text-indigo-700'
+                  }`}
                 >
                   {enrichingGoal === 'add_example' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <ListOrdered className="h-3.5 w-3.5 text-indigo-600" />
+                    <ListOrdered
+                      className={`h-3.5 w-3.5 ${
+                        showEnrichComposer && composerGoal === 'add_example' ? 'text-white' : 'text-indigo-600'
+                      }`}
+                    />
                   )}
                   Ví dụ từng bước
                 </button>
                 {currentSlide.layout !== 'title' && !currentSlide.interactiveQuestion && (
                   <button
                     type="button"
-                    onClick={() => setShowSimPicker((v) => !v)}
+                    onClick={() => {
+                      setShowEnrichComposer(false);
+                      setShowSimPicker((v) => !v);
+                    }}
                     className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 ${
                       showSimPicker
                         ? 'border-emerald-600 bg-emerald-600 text-white'
@@ -1708,70 +1945,243 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               )}
             </div>
 
-            {/* Interactive Math Simulation Embed Picker */}
-            {showSimPicker && currentSlide.layout !== 'title' && !currentSlide.interactiveQuestion && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
-                    <SlidersHorizontal className="h-4 w-4 text-emerald-600" />
-                    Nhúng mô phỏng Toán học tương tác vào Slide {currentSlide.slideNumber}
+            {/* Teacher-Directed Pedagogical Composer for the Active Slide */}
+            {showEnrichComposer && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-xs font-bold text-blue-950">
+                      <Sparkles className="h-4 w-4 text-blue-600" />
+                      Chỉ đạo sư phạm cho Slide {currentSlide.slideNumber} — {ENRICH_GOAL_LABELS[composerGoal]}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-blue-800/90">
+                      AI đang đọc đầy đủ: <strong>{summarizeSlideContext(currentSlide)}</strong> (và mạch slide liền kề)
+                    </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowSimPicker(false)}
+                    onClick={() => setShowEnrichComposer(false)}
                     className="rounded-lg p-1 text-slate-500 hover:text-slate-900 hover:bg-white/70"
-                    title="Đóng bảng chọn mô phỏng"
+                    title="Đóng bảng chỉ đạo sư phạm"
                   >
                     <X className="h-4 w-4" />
                   </button>
                 </div>
 
-                {/* Custom function plotter bar */}
-                <div className="rounded-lg border border-emerald-200 bg-white p-2.5 flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] font-bold text-slate-700 whitespace-nowrap">
-                    Tự nhập hàm số f(x):
-                  </span>
-                  <input
-                    type="text"
-                    value={customGraphExpr}
-                    onChange={(e) => setCustomGraphExpr(e.target.value)}
-                    placeholder="VD: x^3 - 3*x, sin(x), tan(x), (2*x-1)/(x-1)"
-                    className="flex-1 min-w-[170px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={customGraphCaption}
-                    onChange={(e) => setCustomGraphCaption(e.target.value)}
-                    placeholder="Chú thích hình (tuỳ chọn)"
-                    className="flex-1 min-w-[160px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleEmbedCustomGraph}
-                    className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Nhúng đồ thị động
-                  </button>
+                {/* Mode switcher inside composer */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['auto', 'more_visual', 'gamify', 'add_example', 'simulation'] as SlideEnrichGoal[]).map(
+                    (g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => {
+                          setComposerGoal(g);
+                          setComposerVisualKind(inferDefaultVisualKind(currentSlide, g));
+                        }}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          composerGoal === g
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white border border-blue-200 text-slate-700 hover:border-blue-400'
+                        }`}
+                      >
+                        {ENRICH_GOAL_LABELS[g]}
+                      </button>
+                    )
+                  )}
                 </div>
 
-                {/* Ready-to-teach presets */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {MATH_SIMULATION_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => handleEmbedSimulation(preset.spec)}
-                      className="text-left rounded-lg border border-slate-200 bg-white px-3 py-2 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all"
-                    >
-                      <div className="text-xs font-bold text-slate-900">{preset.label}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-600 leading-snug">
-                        <MathText text={preset.desc} />
-                      </div>
-                    </button>
-                  ))}
+                {/* Smart context-aware suggestion chips */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
+                    <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
+                    Gợi ý nhanh theo đúng nội dung Slide {currentSlide.slideNumber} (bấm để chọn):
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                    {buildSlidePedagogicalSuggestions(currentSlide, composerGoal).map((chip, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => setComposerInstruction(chip)}
+                        className={`text-left rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug transition-all ${
+                          composerInstruction === chip
+                            ? 'border-blue-500 bg-blue-100/80 text-blue-950 font-semibold'
+                            : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400 hover:bg-white'
+                        }`}
+                      >
+                        {chip}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Teacher's exact pedagogical directive */}
+                <div className="space-y-2">
+                  <textarea
+                    rows={3}
+                    value={composerInstruction}
+                    onChange={(e) => setComposerInstruction(e.target.value)}
+                    placeholder={`Nhập ý đồ sư phạm riêng của thầy cho Slide ${currentSlide.slideNumber} (VD: Muốn thêm mô hình quỹ đạo quả bóng có số liệu cụ thể, chia 4 bước dẫn dắt học sinh, câu hỏi gợi mở dự đoán...) — hoặc để trống để AI tự tối ưu sâu theo toàn bộ nội dung trên slide.`}
+                    className="w-full rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none resize-y"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-700">
+                      <span>Mô hình trực quan:</span>
+                      <select
+                        value={composerVisualKind}
+                        onChange={(e) => setComposerVisualKind(e.target.value as PreferredVisualKind)}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-800 focus:border-blue-500 focus:outline-none"
+                      >
+                        {VISUAL_KIND_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowEnrichComposer(false)}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Hủy
+                      </button>
+                      <button
+                        type="button"
+                        disabled={enrichingGoal !== null}
+                        onClick={() => handleEnrichCurrentSlide(composerGoal)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 px-3.5 py-1.5 text-xs font-bold text-white transition-colors disabled:opacity-50"
+                      >
+                        {enrichingGoal !== null ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {enrichingGoal !== null
+                          ? 'AI đang thiết kế slide...'
+                          : `Áp dụng cho Slide ${currentSlide.slideNumber}`}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
+
+            {/* Interactive Math Simulation Embed Picker */}
+            {showSimPicker && currentSlide.layout !== 'title' && !currentSlide.interactiveQuestion && (() => {
+              const recommended = recommendPresetsForSlide(currentSlide);
+              const recommendedIds = new Set(recommended.map((r) => r.preset.id));
+              const remainingPresets = MATH_SIMULATION_PRESETS.filter((p) => !recommendedIds.has(p.id));
+              return (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
+                      <SlidersHorizontal className="h-4 w-4 text-emerald-600" />
+                      Nhúng mô phỏng Toán học tương tác vào Slide {currentSlide.slideNumber}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openEnrichComposer('simulation')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-bold text-white transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        Nhờ AI thiết kế mô phỏng riêng
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowSimPicker(false)}
+                        className="rounded-lg p-1 text-slate-500 hover:text-slate-900 hover:bg-white/70"
+                        title="Đóng bảng chọn mô phỏng"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Smart slide-matched recommendations */}
+                  {recommended.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-900">
+                        <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
+                        Gợi ý phù hợp nhất cho Slide {currentSlide.slideNumber}:
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {recommended.map(({ preset, reason }) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleEmbedSimulation(preset.spec)}
+                            className="text-left rounded-lg border-2 border-emerald-400 bg-white px-3 py-2 hover:border-emerald-600 hover:bg-emerald-50/50 transition-all shadow-xs"
+                          >
+                            <div className="text-[10px] font-bold text-emerald-700 uppercase tracking-wide">
+                              {reason}
+                            </div>
+                            <div className="mt-0.5 text-xs font-bold text-slate-900">{preset.label}</div>
+                            <div className="mt-0.5 text-[11px] text-slate-600 leading-snug">
+                              <MathText text={preset.desc} />
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Custom function plotter bar */}
+                  <div className="rounded-lg border border-emerald-200 bg-white p-2.5 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold text-slate-700 whitespace-nowrap">
+                      Tự nhập hàm số f(x):
+                    </span>
+                    <input
+                      type="text"
+                      value={customGraphExpr}
+                      onChange={(e) => setCustomGraphExpr(e.target.value)}
+                      placeholder="VD: -0.05*x^2 + x + 1.5, x^3 - 3*x, sin(x)"
+                      className="flex-1 min-w-[170px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={customGraphCaption}
+                      onChange={(e) => setCustomGraphCaption(e.target.value)}
+                      placeholder="Chú thích hình (tuỳ chọn)"
+                      className="flex-1 min-w-[160px] rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleEmbedCustomGraph}
+                      className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Nhúng đồ thị động
+                    </button>
+                  </div>
+
+                  {/* All other ready-to-teach presets */}
+                  {remainingPresets.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-600">
+                        Thư viện mô phỏng khác:
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {remainingPresets.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleEmbedSimulation(preset.spec)}
+                            className="text-left rounded-lg border border-slate-200 bg-white px-3 py-2 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all"
+                          >
+                            <div className="text-xs font-bold text-slate-900">{preset.label}</div>
+                            <div className="mt-0.5 text-[11px] text-slate-600 leading-snug">
+                              <MathText text={preset.desc} />
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Rich Multi-Layout Slide Stage */}
             <SlideCanvasStage

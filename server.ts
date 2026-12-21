@@ -1239,23 +1239,81 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/ai/slides/enrich-slide', requireTeacher, async (req: AuthedRequest, res) => {
     try {
-      const { slide, topic, grade, extraNotes, goal } = req.body as {
+      const {
+        slide,
+        topic,
+        grade,
+        extraNotes,
+        goal,
+        teacherInstruction,
+        preferredVisualKind,
+        prevSlideTitle,
+        nextSlideTitle,
+      } = req.body as {
         slide?: SlideItem;
         topic?: string;
         grade?: GradeLevel;
         extraNotes?: string;
-        goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example';
+        goal?: 'auto' | 'more_visual' | 'gamify' | 'add_example' | 'simulation';
+        teacherInstruction?: string;
+        preferredVisualKind?:
+          | 'auto'
+          | 'coordinate_graph'
+          | 'geometry_2d'
+          | 'geometry_3d'
+          | 'roadmap_stages'
+          | 'flow_diagram'
+          | 'mind_map'
+          | 'number_line';
+        prevSlideTitle?: string;
+        nextSlideTitle?: string;
       };
       if (!slide || !topic?.trim()) {
         res.status(400).json({ error: 'Thiếu dữ liệu slide cần nâng cấp.' });
         return;
       }
+      const allowedGoals = new Set(['auto', 'more_visual', 'gamify', 'add_example', 'simulation']);
+      const safeGoal = (goal && allowedGoals.has(goal) ? goal : 'auto') as
+        | 'auto'
+        | 'more_visual'
+        | 'gamify'
+        | 'add_example'
+        | 'simulation';
+      const allowedKinds = new Set([
+        'auto',
+        'coordinate_graph',
+        'geometry_2d',
+        'geometry_3d',
+        'roadmap_stages',
+        'flow_diagram',
+        'mind_map',
+        'number_line',
+      ]);
+      const safeKind = (preferredVisualKind && allowedKinds.has(preferredVisualKind)
+        ? preferredVisualKind
+        : 'auto') as
+        | 'auto'
+        | 'coordinate_graph'
+        | 'geometry_2d'
+        | 'geometry_3d'
+        | 'roadmap_stages'
+        | 'flow_diagram'
+        | 'mind_map'
+        | 'number_line';
+
       const enriched = await enrichSingleSlideAI({
         slide,
         topic: topic.trim(),
         grade: (grade || '12') as GradeLevel,
         extraNotes: typeof extraNotes === 'string' ? extraNotes.slice(0, 600) : undefined,
-        goal: goal || 'auto',
+        goal: safeGoal,
+        teacherInstruction:
+          typeof teacherInstruction === 'string' ? teacherInstruction.trim().slice(0, 1000) : undefined,
+        preferredVisualKind: safeKind,
+        prevSlideTitle:
+          typeof prevSlideTitle === 'string' ? prevSlideTitle.trim().slice(0, 180) : undefined,
+        nextSlideTitle:
+          typeof nextSlideTitle === 'string' ? nextSlideTitle.trim().slice(0, 180) : undefined,
       });
       res.json({ slide: enriched });
     } catch (err) {
