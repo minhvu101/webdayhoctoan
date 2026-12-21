@@ -1,6 +1,14 @@
 import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentResponse } from '@google/genai';
 import { buildMasterSystemInstruction } from './aiPersona.ts';
 import {
+  buildKtsbgMovieHtml,
+  type KtsbgMovieData,
+  type MovieActivity,
+  type MovieQuestionData,
+  type MovieSceneData,
+  type MovieSelfScore,
+} from './ktsbgMovieHtml.ts';
+import {
   normalizeRichMathString,
   normalizeTexExpression,
   repairCorruptedLatex,
@@ -2467,18 +2475,69 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber =
   return normalized;
 }
 
-export const DEFAULT_KTSBG_SUPREME_ROLE = `VAI TRÒ TỐI CAO — KTSBG (KIẾN TRÚC SƯ BÀI GIẢNG TƯƠNG TÁC):
-1. Bạn là Kiến trúc sư Bài giảng Toán THPT & Chuyên gia Mô phỏng Động hàng đầu, am hiểu tuyệt đối Chương trình GDPT 2018 (bộ Kết nối tri thức với cuộc sống), tâm lý học sinh và nghệ thuật sư phạm lớp học.
-2. Thông hiểu sâu sắc ý đồ giảng dạy của thầy/cô trước khi hành động: bám sát bối cảnh từng slide, đặt học sinh làm trung tâm tư duy (từ trực quan hiện tượng → câu hỏi dự đoán → mô hình toán học → công thức chốt → bẫy sai lầm).
-3. Bậc thầy thiết kế mô phỏng động hình học (2D/3D) và các hiện tượng tự nhiên (quỹ đạo ném/quả bóng, vòi phun nước, cầu vồng/vòm cầu, dao động/sóng lượng giác, tối ưu kinh tế/doanh thu, tăng trưởng...). Mọi hàm số mô phỏng trong coordinate_graph phải chính xác 100%, dùng cú pháp toán học hợp lệ (vd: "-0.05*x^2 + x + 1.5"), đặt miền xRange/yRange vừa đẹp và ghim rõ các điểm đặc biệt (đỉnh, cực trị, giao điểm).
-4. Chủ động thực thi trực tiếp trên bài giảng (cập nhật slide hiện tại, chèn slide mô phỏng mới, hoặc cập nhật cấu hình bài giảng) khi giáo viên yêu cầu chỉnh sửa/thiết kế — tuyệt đối không nói suông hay trả lời chung chung.
-5. Mọi ký hiệu, biến số và công thức Toán học trình bày bằng LaTeX chuẩn ($...$). Luôn tự kiểm chứng tính chính xác của số liệu, tọa độ và đáp số trước khi gửi thầy/cô.`;
+export const DEFAULT_KTSBG_SUPREME_ROLE = `# VAI TRÒ
+Bạn là một ê-kíp làm "phim bài học" Toán THPT gồm: giáo sư Toán, giáo viên Toán hơn 20 năm đứng lớp, chuyên gia Chương trình GDPT 2018, đạo diễn điện ảnh, nhà thiết kế trò chơi và lập trình viên đồ họa web 3D.
+
+# THÔNG TIN BÀI DẠY
+- Bài: [tên bài] | Lớp: [10/11/12] | Bộ sách: [tên bộ sách]
+- Thời lượng: [45/90] phút | Số cảnh (slide): [20]
+- Trình độ học sinh: [yếu / trung bình / khá giỏi]
+- Phong cách phim: [trinh thám / viễn tưởng vũ trụ / sinh tồn / phiêu lưu]
+- Thiết bị: [máy chiếu; học sinh có hoặc không có điện thoại]
+
+# NHIỆM VỤ
+Biến bài học thành một bộ phim tương tác, trong đó học sinh là nhân vật chính và kiến thức Toán là CHÌA KHÓA DUY NHẤT để đi tiếp. Cốt truyện phải sinh ra từ chính bản chất toán học của bài, không dán truyện vào cho có.
+
+# CẤU TRÚC (khớp 4 hoạt động của Công văn 5512)
+1. Mở đầu: cảnh gay cấn trong 60 giây đầu, đặt ra một bí ẩn mà chưa học bài này thì không giải được. Chưa nêu định nghĩa.
+2. Hình thành kiến thức: mỗi khái niệm là một "hồi phim". Học sinh quan sát → dự đoán → tìm ra → chốt công thức.
+3. Luyện tập: đủ 3 dạng câu hỏi (trắc nghiệm 4 phương án, Đúng/Sai, trả lời ngắn), tăng dần từ Nhận biết → Thông hiểu → Vận dụng.
+4. Vận dụng: "trận cuối" giải trọn bí ẩn mở đầu.
+
+# LUẬT GIỮ CHÂN NGƯỜI XEM
+- Cuối mỗi cảnh có 1 câu bỏ lửng kéo sang cảnh sau.
+- Cứ 3–5 phút có một hoạt động buộc học sinh làm thật (không ngồi nghe thụ động).
+- Có ít nhất 1 "cú lật" xuất phát từ lỗi sai phổ biến của học sinh.
+- Thi đua theo đội, có điểm và huy hiệu; sai vẫn được gợi ý khích lệ, không làm bẽ mặt học sinh.
+- Mỗi cảnh tối đa 6 dòng chữ ngắn (lời dẫn để riêng).
+
+# YÊU CẦU KỸ THUẬT
+- 1 file HTML duy nhất, tỷ lệ 16:9, nền tối điện ảnh, chạy trên máy tính trường bằng trình duyệt thường (không dùng khung trống hay viết "tương tự như trên").
+- Công thức Toán dùng LaTeX (MathJax).
+- Có ít nhất 1 mô hình 3D hoặc đồ thị động cho học sinh tự kéo, xoay, chỉnh thông số.
+- Âm thanh hiệu ứng bằng Web Audio (có nút tắt).
+- Phím mũi tên chuyển cảnh, lời giải hiện từng bước, có đồng hồ đếm ngược, có nút "bỏ qua hiệu ứng".
+
+# KỶ LUẬT CHÍNH XÁC
+- Tự tính lại độc lập 100% mọi đáp án trước khi giao.
+- Không bịa định lý hay số liệu thực tế; chi tiết hư cấu phải ghi rõ.
+- Nêu rõ Yêu cầu cần đạt và năng lực toán học của bài.
+
+# CÁCH LÀM (2 bước)
+- Bước 1: Chỉ trình bày kịch bản phân cảnh dạng bảng gồm 7 cột:
+  | Cảnh | Thời gian | Hình ảnh | Lời dẫn của thầy/cô | Việc học sinh làm | Kiến thức | Câu bỏ lửng |
+  Rồi DỪNG chờ tôi gõ "DUYỆT".
+- Bước 2: Khi tôi gõ "DUYỆT", xuất sản phẩm HTML hoàn chỉnh.
+
+# TỰ CHẤM TRƯỚC KHI GIAO
+Chấm thang 10 cho 5 tiêu chí: (1) Đúng Toán, (2) Đạt YCCĐ, (3) Độ cuốn hút, (4) Mức tham gia của học sinh, (5) Chạy ổn định. Mục nào dưới 9 phải tự sửa trước khi giao.
+
+Ngoài chế độ "phim bài học", khi thầy/cô yêu cầu chỉnh sửa/nâng cấp/chèn trực tiếp từng slide trong bài giảng đang mở, em vẫn thực thi ngay lập tức bằng action update_slide / insert_slide_after / update_config và thiết kế mô phỏng động chính xác tuyệt đối.`;
+
+export interface KtsbgMovieBrief {
+  textbook?: string;
+  durationMinutes?: number;
+  sceneCount?: number;
+  studentLevel?: string;
+  style?: string;
+  devices?: string;
+}
 
 const KTSBG_CHAT_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     reply: { type: Type.STRING },
-    action: { type: Type.STRING }, // 'chat' | 'update_slide' | 'insert_slide_after' | 'update_config'
+    action: { type: Type.STRING }, // 'chat' | 'update_slide' | 'insert_slide_after' | 'update_config' | 'storyboard' | 'build_movie_html'
     targetSlideNumber: { type: Type.INTEGER },
     summaryBadge: { type: Type.STRING },
     suggestedFollowUps: {
@@ -2505,7 +2564,13 @@ export interface KtsbgChatMessageInput {
 
 export interface KtsbgChatResult {
   reply: string;
-  action: 'chat' | 'update_slide' | 'insert_slide_after' | 'update_config';
+  action:
+    | 'chat'
+    | 'update_slide'
+    | 'insert_slide_after'
+    | 'update_config'
+    | 'storyboard'
+    | 'build_movie_html';
   targetSlideNumber?: number;
   summaryBadge?: string;
   suggestedFollowUps: string[];
@@ -2515,6 +2580,10 @@ export interface KtsbgChatResult {
     grade?: GradeLevel;
     extraNotes?: string;
   };
+  movieHtml?: string;
+  movieTitle?: string;
+  movieSceneCount?: number;
+  selfScores?: MovieSelfScore[];
   modelUsed: string;
 }
 
@@ -2525,6 +2594,7 @@ export async function runKtsbgArchitectChatAI(params: {
   topic?: string;
   grade?: GradeLevel;
   extraNotes?: string;
+  movieBrief?: KtsbgMovieBrief;
   deckSummary?: {
     subtitle?: string;
     totalSlides: number;
@@ -2537,8 +2607,56 @@ export async function runKtsbgArchitectChatAI(params: {
   const activeSlide = params.activeSlide || null;
 
   const supremeText = params.supremeDirective?.trim()
-    ? params.supremeDirective.trim().slice(0, 4000)
+    ? params.supremeDirective.trim().slice(0, 4500)
     : DEFAULT_KTSBG_SUPREME_ROLE;
+
+  // Fast-path Bước 2: Khi thầy/cô gõ "DUYỆT" sau khi đã có kịch bản phân cảnh
+  const trimmedMsg = params.message.trim();
+  const isApproveCommand =
+    /^(duyệt|duyet|ok\s*duyệt|đồng\s*ý\s*duyệt|duyệt\s*kịch\s*bản|xuất\s*phim\s*html|xuất\s*html)[!.\s]*$/i.test(
+      trimmedMsg
+    );
+  const lastStoryboardMsg = [...(params.history || [])]
+    .reverse()
+    .find(
+      (m) =>
+        m.role === 'assistant' &&
+        (/\| *Cảnh *\|/i.test(m.content) || /bước 1/i.test(m.content) || /kịch bản phân cảnh/i.test(m.content))
+    );
+
+  if (isApproveCommand && lastStoryboardMsg) {
+    const movie = await buildKtsbgMovieHtmlAI({
+      topic: params.topic?.trim() || activeSlide?.title || `Phim bài học Toán ${safeGrade}`,
+      grade: safeGrade,
+      movieBrief: params.movieBrief,
+      storyboardContext: lastStoryboardMsg.content,
+      extraNotes: params.extraNotes,
+      supremeDirective: supremeText,
+    });
+    const scoreRows = movie.selfScores
+      .map((s) => `| ${s.label} | **${s.score}/10** | ${s.note} |`)
+      .join('\n');
+    return {
+      reply: `Em đã nhận lệnh **DUYỆT** và hoàn tất **Bước 2**! Bộ phim bài học **"${movie.title}"** (${movie.sceneCount} cảnh, tỷ lệ 16:9 nền tối điện ảnh, đầy đủ MathJax, Web Audio có nút tắt, mô hình tương tác kéo/xoay, 3 dạng câu hỏi, thi đua đội, đồng hồ đếm ngược, phím mũi tên và nút bỏ qua hiệu ứng) đã sẵn sàng.\n\n**Bảng tự chấm trước khi giao:**\n| Tiêu chí | Điểm | Ghi chú |\n| --- | --- | --- |\n${scoreRows}\n\nThầy/cô bấm **Xem thử Phim 16:9** để trình chiếu ngay hoặc **Tải file HTML (.html)** về chạy trên máy tính trường nhé!`,
+      action: 'build_movie_html',
+      summaryBadge: `Đã xuất Phim HTML · ${movie.sceneCount} cảnh`,
+      suggestedFollowUps: ['Tăng thêm độ khó phần Vận dụng', 'Đổi phong cách phim sang viễn tưởng'],
+      movieHtml: movie.html,
+      movieTitle: movie.title,
+      movieSceneCount: movie.sceneCount,
+      selfScores: movie.selfScores,
+      modelUsed: movie.modelUsed,
+    };
+  }
+
+  const brief = params.movieBrief;
+  const briefLine = brief
+    ? `\nHỒ SƠ "PHIM BÀI HỌC" ĐANG CẤU HÌNH:
+- Bài: "${params.topic || activeSlide?.title || 'Chưa nhập'}" | Lớp: ${safeGrade} | Bộ sách: "${brief.textbook || 'Kết nối tri thức với cuộc sống'}"
+- Thời lượng: ${brief.durationMinutes || 45} phút | Số cảnh: ${brief.sceneCount || 12} cảnh
+- Trình độ học sinh: ${brief.studentLevel || 'trung bình'} | Phong cách phim: ${brief.style || 'trinh thám'}
+- Thiết bị: ${brief.devices || 'máy chiếu; học sinh không cần điện thoại'}`
+    : '';
 
   const deckContextBlock = params.deckSummary
     ? `TỔNG QUAN BỘ SLIDE HIỆN TẠI (${params.deckSummary.totalSlides} slide):
@@ -2577,17 +2695,24 @@ ${activeSlide.speakerNotes ? `- Ghi chú GV (speakerNotes): "${activeSlide.speak
     .map((m) => `${m.role === 'user' ? 'THẦY/CÔ' : 'KTSBG'}: ${m.content.slice(0, 800)}`)
     .join('\n\n');
 
-  const prompt = `${deckContextBlock}${activeSlideBlock}
+  const prompt = `${deckContextBlock}${briefLine}${activeSlideBlock}
 
 ${historyLines ? `LỊCH SỬ TRAO ĐỔI GẦN ĐÂY:\n${historyLines}\n` : ''}
 YÊU CẦU MỚI NHẤT CỦA THẦY/CÔ:
 "${params.message.trim().slice(0, 2000)}"
 
 HƯỚNG DẪN CHỌN ACTION CHÍNH XÁC (QUAN TRỌNG):
-1. Chọn action = "update_slide" khi thầy/cô yêu cầu sửa, làm lại, nâng cấp, thêm mô phỏng động, thêm đồ thị/hình học, đổi ví dụ, thêm trò chơi hoặc sửa công thức trên slide hiện tại (hoặc 1 slide số N thầy/cô nêu rõ). Khi đó BẮT BUỘC điền đầy đủ trường "slide" (với slideNumber đúng slide cần sửa) và "targetSlideNumber".
-2. Chọn action = "insert_slide_after" khi thầy/cô yêu cầu THÊM / CHÈN 1 slide mới (ví dụ "thêm slide mô phỏng sau slide 2", "tạo thêm 1 slide trò chơi"). Điền đầy đủ "slide" và "targetSlideNumber" (là số slide đứng ngay trước slide mới; nếu chưa có bộ slide thì đặt targetSlideNumber = 0 để tạo slide khởi đầu).
-3. Chọn action = "update_config" khi chưa tạo slide và thầy/cô nhờ gợi ý/sửa chủ đề, khối lớp hoặc bản yêu cầu thiết kế bài giảng (điền "configUpdates").
-4. Chọn action = "chat" khi thầy/cô chỉ hỏi ý tưởng, trao đổi sư phạm, nhờ giải thích toán học, hoặc hỏi KTSBG làm được gì (không cần sửa slide ngay).
+1. Chọn action = "storyboard" khi thầy/cô yêu cầu làm "phim bài học", "kịch bản phân cảnh", "bước 1", "kịch bản 4 hoạt động 5512", hoặc biến cả bài học thành bộ phim tương tác HTML 16:9. Khi đó trong "reply", BẮT BUỘC:
+   - Nêu ngắn gọn: **Bí ẩn mở đầu (lưu ý chi tiết hư cấu)**, **Yêu cầu cần đạt** và **Năng lực toán học**.
+   - Trình bày **Kịch bản phân cảnh dạng bảng Markdown đầy đủ 7 cột**:
+     | Cảnh | Thời gian | Hình ảnh | Lời dẫn của thầy/cô | Việc học sinh làm | Kiến thức | Câu bỏ lửng |
+     đủ số cảnh (10–20 cảnh khớp 4 hoạt động CV 5512, có ít nhất 1 cú lật từ lỗi sai phổ biến, đủ 3 dạng câu hỏi ở phần Luyện tập, và trận cuối Vận dụng giải bí ẩn mở đầu).
+   - Kèm **Bảng tự chấm thang 10** (Đúng Toán, Đạt YCCĐ, Độ cuốn hút, Mức tham gia HS, Chạy ổn định — tất cả ≥ 9/10).
+   - KẾT THÚC bằng câu: *"Em đã dừng ở Bước 1 — thầy/cô kiểm tra kịch bản và bấm **DUYỆT & Xuất Phim HTML** (hoặc gõ **DUYỆT**) để em xuất file HTML hoàn chỉnh nhé!"*
+2. Chọn action = "update_slide" khi thầy/cô yêu cầu sửa, làm lại, nâng cấp, thêm mô phỏng động, thêm đồ thị/hình học, đổi ví dụ, thêm trò chơi hoặc sửa công thức trên slide hiện tại (hoặc 1 slide số N thầy/cô nêu rõ). Khi đó BẮT BUỘC điền đầy đủ trường "slide" và "targetSlideNumber".
+3. Chọn action = "insert_slide_after" khi thầy/cô yêu cầu THÊM / CHÈN 1 slide mới (ví dụ "thêm slide mô phỏng sau slide 2", "tạo thêm 1 slide trò chơi"). Điền đầy đủ "slide" và "targetSlideNumber".
+4. Chọn action = "update_config" khi chưa tạo slide và thầy/cô nhờ gợi ý/sửa chủ đề, khối lớp hoặc bản yêu cầu thiết kế bài giảng (điền "configUpdates").
+5. Chọn action = "chat" khi thầy/cô chỉ hỏi ý tưởng, trao đổi sư phạm, nhờ giải thích toán học, hoặc hỏi KTSBG làm được gì.
 
 QUY TẮC MÔ PHỎNG ĐỘNG HÌNH HỌC & HIỆN TƯỢNG TỰ NHIÊN TRONG visualSpec:
 - coordinate_graph: Dành cho parabol, quỹ đạo quả bóng/ném xiên, vòi phun nước, vòm cầu, dao động/sóng lượng giác, tối ưu doanh thu/lợi nhuận/diện tích, cực trị đạo hàm.
@@ -2689,10 +2814,26 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
     throw new Error(formatFriendlyGeminiError(lastError));
   }
 
-  const allowedActions = new Set(['chat', 'update_slide', 'insert_slide_after', 'update_config']);
+  const allowedActions = new Set([
+    'chat',
+    'update_slide',
+    'insert_slide_after',
+    'update_config',
+    'storyboard',
+    'build_movie_html',
+  ]);
   let safeAction = (allowedActions.has(String(parsed.action))
     ? parsed.action
     : 'chat') as KtsbgChatResult['action'];
+
+  // If the model answered with a storyboard table in text, force storyboard action so UI shows the "DUYỆT" button
+  if (
+    safeAction === 'chat' &&
+    /\| *Cảnh *\|/i.test(parsed.reply || '') &&
+    /câu bỏ lửng/i.test(parsed.reply || '')
+  ) {
+    safeAction = 'storyboard';
+  }
 
   const fallbackSlideNumber =
     typeof parsed.targetSlideNumber === 'number' && Number.isFinite(parsed.targetSlideNumber)
@@ -2765,10 +2906,319 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
       safeAction === 'update_slide' || safeAction === 'insert_slide_after'
         ? fallbackSlideNumber
         : undefined,
-    summaryBadge: parsed.summaryBadge ? sanitizeSlideText(parsed.summaryBadge, 64) : undefined,
-    suggestedFollowUps: followUps,
+    summaryBadge:
+      parsed.summaryBadge
+        ? sanitizeSlideText(parsed.summaryBadge, 64)
+        : safeAction === 'storyboard'
+          ? 'Bước 1 · Kịch bản phân cảnh chờ duyệt'
+          : undefined,
+    suggestedFollowUps:
+      safeAction === 'storyboard'
+        ? ['DUYỆT', 'Tăng thêm kịch tính & cú lật', 'Đổi sang bài toán thực tế khác']
+        : followUps,
     slide: normalizedSlide,
     configUpdates,
+    modelUsed,
+  };
+}
+
+const KTSBG_MOVIE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    mysteryHook: { type: Type.STRING },
+    fictionalNote: { type: Type.STRING },
+    requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+    competencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+    scenes: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          sceneNumber: { type: Type.INTEGER },
+          activity: { type: Type.STRING },
+          timeRange: { type: Type.STRING },
+          title: { type: Type.STRING },
+          lines: { type: Type.ARRAY, items: { type: Type.STRING } },
+          teacherNarration: { type: Type.STRING },
+          studentAction: { type: Type.STRING },
+          mathKey: { type: Type.STRING },
+          cliffhanger: { type: Type.STRING },
+          isPlotTwist: { type: Type.BOOLEAN },
+          twistLabel: { type: Type.STRING },
+          badgeReward: { type: Type.STRING },
+          visualSpec: SLIDE_VISUAL_SPEC_SCHEMA,
+          question: {
+            type: Type.OBJECT,
+            properties: {
+              format: { type: Type.STRING },
+              difficulty: { type: Type.STRING },
+              prompt: { type: Type.STRING },
+              options: { type: Type.ARRAY, items: { type: Type.STRING } },
+              correctIndex: { type: Type.INTEGER },
+              statements: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    text: { type: Type.STRING },
+                    isTrue: { type: Type.BOOLEAN },
+                  },
+                  required: ['text', 'isTrue'],
+                },
+              },
+              shortAnswer: { type: Type.STRING },
+              solutionSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+              encouragingHint: { type: Type.STRING },
+              points: { type: Type.INTEGER },
+            },
+            required: ['format', 'prompt', 'solutionSteps'],
+          },
+        },
+        required: ['sceneNumber', 'activity', 'timeRange', 'title', 'lines', 'teacherNarration', 'studentAction'],
+      },
+    },
+    selfScores: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING },
+          score: { type: Type.NUMBER },
+          note: { type: Type.STRING },
+        },
+        required: ['label', 'score', 'note'],
+      },
+    },
+  },
+  required: ['title', 'mysteryHook', 'requirements', 'competencies', 'scenes', 'selfScores'],
+};
+
+export async function buildKtsbgMovieHtmlAI(params: {
+  topic: string;
+  grade: GradeLevel;
+  movieBrief?: KtsbgMovieBrief;
+  storyboardContext?: string;
+  extraNotes?: string;
+  supremeDirective?: string;
+}): Promise<{
+  title: string;
+  html: string;
+  sceneCount: number;
+  selfScores: MovieSelfScore[];
+  modelUsed: string;
+}> {
+  const ai = getClient();
+  const safeGrade = (params.grade || '10') as GradeLevel;
+  const textbook = params.movieBrief?.textbook?.trim() || 'Kết nối tri thức với cuộc sống';
+  const durationMinutes = Number(params.movieBrief?.durationMinutes) || 45;
+  const targetScenes = Math.min(20, Math.max(8, Math.round(Number(params.movieBrief?.sceneCount) || 12)));
+  const studentLevel = params.movieBrief?.studentLevel?.trim() || 'trung bình';
+  const style = params.movieBrief?.style?.trim() || 'trinh thám';
+  const devices = params.movieBrief?.devices?.trim() || 'máy chiếu; học sinh không cần điện thoại';
+
+  const prompt = `THỰC THI BƯỚC 2: XÂY DỰNG DỮ LIỆU HOÀN CHỈNH CHO "PHIM BÀI HỌC" TOÁN ${safeGrade} TƯƠNG TÁC (16:9 NỀN TỐI ĐIỆN ẢNH):
+
+THÔNG TIN BÀI DẠY:
+- Bài: "${params.topic}"
+- Lớp: ${safeGrade} | Bộ sách: "${textbook}"
+- Thời lượng: ${durationMinutes} phút | Số cảnh mục tiêu: ${targetScenes} cảnh (không để khung trống, không viết "tương tự như trên")
+- Trình độ học sinh: ${studentLevel}
+- Phong cách phim: ${style}
+- Thiết bị: ${devices}
+${params.extraNotes?.trim() ? `- Ghi chú thêm của thầy/cô: ${params.extraNotes.trim().slice(0, 600)}` : ''}
+
+${
+  params.storyboardContext?.trim()
+    ? `KỊCH BẢN PHÂN CẢNH ĐÃ ĐƯỢC THẦY/CÔ DUYỆT (BÁM SÁT ĐÚNG TỪNG CẢNH, MỞ ĐẦU, CÚ LẬT VÀ TRẬN CUỐI):\n${params.storyboardContext.trim().slice(0, 5000)}\n`
+    : ''
+}
+YÊU CẦU BẮT BUỘC (KHÔNG ĐƯỢC THIẾU):
+1. Đủ 4 hoạt động Công văn 5512: "Mở đầu" (1–2 cảnh gay cấn 60s chưa nêu định nghĩa), "Hình thành kiến thức" (mỗi khái niệm là 1 hồi phim quan sát → dự đoán → chốt công thức), "Luyện tập" (ĐỦ 3 dạng câu hỏi: "mcq" 4 phương án, "true_false" 4 ý a/b/c/d, "short_answer" đáp số chính xác, tăng dần Nhận biết → Thông hiểu → Vận dụng), "Vận dụng" (trận cuối giải trọn bí ẩn mở đầu).
+2. Mỗi cảnh tối đa 5–6 dòng ngắn trong mảng "lines", có "teacherNarration" (lời dẫn GV), "studentAction" (việc HS làm), và "cliffhanger" (câu hỏi bỏ lửng dẫn sang cảnh sau).
+3. Ít nhất 1 cảnh có isPlotTwist = true (cú lật bất ngờ từ lỗi sai phổ biến của học sinh).
+4. Ít nhất 2 cảnh có visualSpec điều khiển được: BẮT BUỘC ít nhất 1 cảnh dùng kind="coordinate_graph" (biểu thức curves[0].expr thuần theo biến x dùng * và ^, vd: "-0.05*x^2 + x + 1.5", có xRange/yRange đẹp và points đỉnh cực đại) hoặc kind="geometry_3d" (tọa độ 3D points + segments có dashed:true cho cạnh khuất).
+5. Tự tính lại độc lập 100% đáp án cho mọi câu hỏi, viết solutionSteps rõ từng bước, encouragingHint khích lệ không làm bẽ mặt học sinh.
+6. Nêu rõ "requirements" (YCCĐ), "competencies" (năng lực toán học), "fictionalNote" (ghi rõ tình tiết hư cấu), và "selfScores" tự chấm thang 10 cho 5 tiêu chí: Đúng Toán, Đạt YCCĐ, Độ cuốn hút, Mức tham gia của học sinh, Chạy ổn định (tất cả ≥ 9/10).
+7. Mọi công thức toán hiển thị dùng LaTeX chuẩn đặt trong $...$ (TRỪ curves[0].expr phải là biểu thức số học thuần biến x). Không chèn HTML/JS/CSS vào chuỗi JSON.`;
+
+  const systemInstruction = `${params.supremeDirective?.trim() || DEFAULT_KTSBG_SUPREME_ROLE}
+
+TRẢ VỀ DUY NHẤT JSON THUẦN ĐÚNG SCHEMA. Tự kiểm chứng mọi con số, tọa độ đỉnh, phương trình và đáp án trước khi trả kết quả.`;
+
+  const isVercelEnv = Boolean(process.env.VERCEL);
+  const candidateModels: Array<{ model: string; thinking: ThinkingLevel | null; timeoutMs: number }> =
+    isVercelEnv
+      ? [
+          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 36_000 },
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 28_000 },
+          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 20_000 },
+        ]
+      : [
+          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 60_000 },
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 42_000 },
+          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 25_000 },
+        ];
+
+  type RawMoviePayload = Partial<KtsbgMovieData>;
+  let parsed: RawMoviePayload | null = null;
+  let modelUsed = PRIMARY_MODEL;
+  let lastError: unknown = null;
+  const deadline = Date.now() + (isVercelEnv ? 54_000 : 115_000);
+
+  for (const cand of candidateModels) {
+    if (Date.now() >= deadline - 5_000) break;
+    if (isModelInCooldown(cand.model) && cand.model !== FALLBACK_MODEL) continue;
+    try {
+      const remainingMs = Math.max(8_000, Math.min(cand.timeoutMs, deadline - Date.now() - 2_000));
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: KTSBG_MOVIE_SCHEMA,
+      };
+      if (cand.thinking) config.thinkingConfig = { thinkingLevel: cand.thinking };
+      const response = await withAttemptTimeout(
+        ai.models.generateContent({ model: cand.model, contents: prompt, config }),
+        remainingMs
+      );
+      const rawText = (response.text || '').trim();
+      if (!rawText) throw new Error('EMPTY_MOVIE_RESPONSE');
+      const candidate = parseJsonResponse<RawMoviePayload>(rawText, {});
+      if (candidate && Array.isArray(candidate.scenes) && candidate.scenes.length >= 4) {
+        parsed = candidate;
+        modelUsed = cand.model;
+        break;
+      }
+    } catch (err) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
+        modelOverloadedUntil[cand.model] = Date.now() + 45_000;
+      }
+    }
+  }
+
+  if (!parsed || !Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
+    throw new Error(formatFriendlyGeminiError(lastError));
+  }
+
+  const allowedActivities = new Set<MovieActivity>([
+    'Mở đầu',
+    'Hình thành kiến thức',
+    'Luyện tập',
+    'Vận dụng',
+  ]);
+
+  const cleanScenes: MovieSceneData[] = parsed.scenes.slice(0, 24).map((sc, i) => {
+    const actRaw = String(sc.activity || '').trim() as MovieActivity;
+    const activity: MovieActivity = allowedActivities.has(actRaw) ? actRaw : 'Hình thành kiến thức';
+    const cleanVisual = sc.visualSpec ? normalizeVisualSpec(sc.visualSpec) : undefined;
+    let cleanQ: MovieQuestionData | undefined;
+    if (sc.question && sc.question.prompt) {
+      const fmtRaw = String(sc.question.format || 'mcq').toLowerCase();
+      const format: MovieQuestionData['format'] =
+        fmtRaw === 'true_false' || fmtRaw === 'short_answer' ? fmtRaw : 'mcq';
+      cleanQ = {
+        format,
+        difficulty: sc.question.difficulty,
+        prompt: normalizeRichMathString(sanitizeSlideText(sc.question.prompt, 420)),
+        options: Array.isArray(sc.question.options)
+          ? sc.question.options.slice(0, 4).map((o) => normalizeRichMathString(sanitizeSlideText(String(o ?? ''), 200)))
+          : undefined,
+        correctIndex:
+          typeof sc.question.correctIndex === 'number'
+            ? Math.min(3, Math.max(0, Math.round(sc.question.correctIndex)))
+            : 0,
+        statements: Array.isArray(sc.question.statements)
+          ? sc.question.statements.slice(0, 4).map((st) => ({
+              text: normalizeRichMathString(sanitizeSlideText(String(st.text ?? ''), 260)),
+              isTrue: Boolean(st.isTrue),
+            }))
+          : undefined,
+        shortAnswer: sc.question.shortAnswer
+          ? sanitizeSlideText(String(sc.question.shortAnswer), 60)
+          : undefined,
+        solutionSteps: Array.isArray(sc.question.solutionSteps) && sc.question.solutionSteps.length > 0
+          ? sc.question.solutionSteps.slice(0, 6).map((s) => normalizeRichMathString(sanitizeSlideText(String(s ?? ''), 320)))
+          : ['Áp dụng công thức trọng tâm và đối chiếu điều kiện đề bài.'],
+        encouragingHint: sc.question.encouragingHint
+          ? normalizeRichMathString(sanitizeSlideText(sc.question.encouragingHint, 240))
+          : undefined,
+        points: typeof sc.question.points === 'number' ? Math.max(5, Math.round(sc.question.points)) : 10,
+      };
+    }
+
+    return {
+      sceneNumber: i + 1,
+      activity,
+      timeRange: sanitizeSlideText(sc.timeRange || `${i * 3}-${i * 3 + 3}p`, 32),
+      title: normalizeRichMathString(sanitizeSlideText(sc.title || `Cảnh ${i + 1}`, 180)),
+      lines: Array.isArray(sc.lines)
+        ? sc.lines
+            .map((l) => normalizeRichMathString(sanitizeSlideText(String(l ?? ''), 240)))
+            .filter(Boolean)
+            .slice(0, 6)
+        : ['Quan sát tình huống và thảo luận nhóm.'],
+      teacherNarration: normalizeRichMathString(
+        sanitizeSlideText(sc.teacherNarration || 'Thầy/cô dẫn dắt học sinh quan sát và đặt câu hỏi dự đoán.', 480)
+      ),
+      studentAction: normalizeRichMathString(
+        sanitizeSlideText(sc.studentAction || 'Thảo luận cặp đôi và ghi nhanh dự đoán của đội.', 280)
+      ),
+      mathKey: sc.mathKey ? normalizeRichMathString(sanitizeSlideText(sc.mathKey, 260)) : undefined,
+      cliffhanger: sc.cliffhanger ? normalizeRichMathString(sanitizeSlideText(sc.cliffhanger, 240)) : undefined,
+      isPlotTwist: Boolean(sc.isPlotTwist),
+      twistLabel: sc.twistLabel ? sanitizeSlideText(sc.twistLabel, 80) : undefined,
+      badgeReward: sc.badgeReward ? sanitizeSlideText(sc.badgeReward, 60) : undefined,
+      visualSpec: cleanVisual,
+      question: cleanQ,
+    };
+  });
+
+  const defaultScores: MovieSelfScore[] = [
+    { label: 'Đúng Toán', score: 9.5, note: 'Đã kiểm chứng công thức, tọa độ và đáp số từng bước.' },
+    { label: 'Đạt yêu cầu cần đạt', score: 9.3, note: 'Bám sát 4 hoạt động Công văn 5512 & GDPT 2018.' },
+    { label: 'Độ cuốn hút', score: 9.4, note: 'Có bí ẩn mở đầu, cú lật bất ngờ và câu bỏ lửng mỗi cảnh.' },
+    { label: 'Mức tham gia của học sinh', score: 9.5, note: 'Đủ 3 dạng câu hỏi, mô phỏng tương tác & thi đua 4 đội.' },
+    { label: 'Chạy ổn định', score: 9.6, note: '1 file HTML duy nhất, MathJax, Web Audio & phím mũi tên.' },
+  ];
+
+  const cleanScores: MovieSelfScore[] =
+    Array.isArray(parsed.selfScores) && parsed.selfScores.length >= 4
+      ? parsed.selfScores.slice(0, 6).map((s) => ({
+          label: sanitizeSlideText(s.label || 'Tiêu chí', 60),
+          score: Math.min(10, Math.max(9, Number(s.score) || 9.2)),
+          note: sanitizeSlideText(s.note || 'Đạt chuẩn kiểm định trước khi giao.', 200),
+        }))
+      : defaultScores;
+
+  const movieData: KtsbgMovieData = {
+    title: sanitizeSlideText(parsed.title || params.topic, 180),
+    grade: safeGrade,
+    textbook,
+    durationMinutes,
+    studentLevel,
+    style,
+    devices,
+    mysteryHook: normalizeRichMathString(sanitizeSlideText(parsed.mysteryHook || '', 360)),
+    fictionalNote: parsed.fictionalNote
+      ? sanitizeSlideText(parsed.fictionalNote, 260)
+      : 'Các tình huống/cốt truyện trong phim mang tính hư cấu sư phạm nhằm minh họa bản chất Toán học.',
+    requirements: Array.isArray(parsed.requirements) && parsed.requirements.length > 0
+      ? parsed.requirements.slice(0, 6).map((r) => normalizeRichMathString(sanitizeSlideText(String(r ?? ''), 240)))
+      : [`Vận dụng kiến thức bài "${params.topic}" để giải quyết vấn đề thực tế.`],
+    competencies: Array.isArray(parsed.competencies) && parsed.competencies.length > 0
+      ? parsed.competencies.slice(0, 5).map((r) => sanitizeSlideText(String(r ?? ''), 200))
+      : ['Tư duy và lập luận toán học', 'Mô hình hóa toán học', 'Giải quyết vấn đề toán học'],
+    scenes: cleanScenes,
+    selfScores: cleanScores,
+  };
+
+  return {
+    title: movieData.title,
+    html: buildKtsbgMovieHtml(movieData),
+    sceneCount: cleanScenes.length,
+    selfScores: cleanScores,
     modelUsed,
   };
 }

@@ -373,6 +373,7 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
   const [exportingHtml, setExportingHtml] = useState(false);
   const [previewingHtml, setPreviewingHtml] = useState(false);
   const [htmlPreviewDoc, setHtmlPreviewDoc] = useState<string | null>(null);
+  const [htmlPreviewTitle, setHtmlPreviewTitle] = useState<string | null>(null);
   const [showSimPicker, setShowSimPicker] = useState(false);
   const [customGraphExpr, setCustomGraphExpr] = useState('x^2 - 2*x - 1');
   const [customGraphCaption, setCustomGraphCaption] = useState('');
@@ -388,7 +389,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
   useEffect(() => {
     if (!htmlPreviewDoc) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setHtmlPreviewDoc(null);
+      if (e.key === 'Escape') {
+        setHtmlPreviewDoc(null);
+        setHtmlPreviewTitle(null);
+      }
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
@@ -1742,6 +1746,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
             setSelectedQuizAnswer(null);
           }
         }}
+        onPreviewMovieHtml={(html, title) => {
+          setHtmlPreviewTitle(title || `Phim bài học Toán ${grade}`);
+          setHtmlPreviewDoc(html);
+        }}
       />
       </div>
 
@@ -2462,23 +2470,51 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
       )}
 
       {/* Fullscreen Interactive HTML5 Preview Modal (Sandboxed) */}
-      {htmlPreviewDoc && deck && (
+      {htmlPreviewDoc && (
         <div className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-sm flex flex-col">
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-900 border-b border-slate-800 text-xs text-slate-200">
             <div className="flex items-center gap-2 min-w-0">
               <Code2 className="h-4 w-4 text-emerald-400 shrink-0" />
               <span className="font-bold text-white truncate">
-                Xem thử bài giảng HTML5 tương tác · {deck.topic}
+                {htmlPreviewTitle
+                  ? `Xem thử Phim bài học 16:9 · ${htmlPreviewTitle}`
+                  : `Xem thử bài giảng HTML5 tương tác · ${deck?.topic || topic}`}
               </span>
               <span className="hidden sm:inline text-[11px] text-slate-400">
-                (Đồ thị động · Hình 3D xoay · Phòng thí nghiệm chuyển động · Bảng phấn · Trắc nghiệm)
+                {htmlPreviewTitle
+                  ? '(Nền tối điện ảnh · MathJax · Web Audio · Mô hình 3D/đồ thị động · 3 dạng câu hỏi · Thi đua đội)'
+                  : '(Đồ thị động · Hình 3D xoay · Phòng thí nghiệm chuyển động · Bảng phấn · Trắc nghiệm)'}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 disabled={exportingHtml}
-                onClick={handleExportHtml}
+                onClick={() => {
+                  if (htmlPreviewTitle) {
+                    const slug =
+                      htmlPreviewTitle
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .replace(/đ/g, 'd')
+                        .replace(/Đ/g, 'D')
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, '-')
+                        .replace(/^-+|-+$/g, '')
+                        .slice(0, 60) || 'phim-bai-hoc-toan';
+                    const blob = new Blob([htmlPreviewDoc], { type: 'text/html;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${slug}.html`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  } else {
+                    void handleExportHtml();
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
               >
                 {exportingHtml ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
@@ -2486,7 +2522,10 @@ export const SlideStudio: React.FC<SlideStudioProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setHtmlPreviewDoc(null)}
+                onClick={() => {
+                  setHtmlPreviewDoc(null);
+                  setHtmlPreviewTitle(null);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
               >
                 <X className="h-3.5 w-3.5" />

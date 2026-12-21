@@ -176,6 +176,9 @@ const enrichSingleSlideAI = async (...args: Parameters<GeminiModule['enrichSingl
 const runKtsbgArchitectChatAI = async (
   ...args: Parameters<GeminiModule['runKtsbgArchitectChatAI']>
 ) => (await loadGemini()).runKtsbgArchitectChatAI(...args);
+const buildKtsbgMovieHtmlAI = async (
+  ...args: Parameters<GeminiModule['buildKtsbgMovieHtmlAI']>
+) => (await loadGemini()).buildKtsbgMovieHtmlAI(...args);
 const generateQuestionsAI = async (...args: Parameters<GeminiModule['generateQuestionsAI']>) =>
   (await loadGemini()).generateQuestionsAI(...args);
 const generateMultiSlotQuestionsAI = async (
@@ -1335,6 +1338,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         topic,
         grade,
         extraNotes,
+        movieBrief,
         deckSummary,
         activeSlide,
       } = req.body as {
@@ -1344,6 +1348,14 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         topic?: string;
         grade?: GradeLevel;
         extraNotes?: string;
+        movieBrief?: {
+          textbook?: string;
+          durationMinutes?: number;
+          sceneCount?: number;
+          studentLevel?: string;
+          style?: string;
+          devices?: string;
+        };
         deckSummary?: {
           subtitle?: string;
           totalSlides?: number;
@@ -1369,7 +1381,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
             .slice(-10)
             .map((m) => ({
               role: m.role as 'user' | 'assistant',
-              content: String(m.content).trim().slice(0, 1200),
+              content: String(m.content).trim().slice(0, 4500),
             }))
         : [];
 
@@ -1396,10 +1408,11 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         message: message.trim().slice(0, 2000),
         history: safeHistory,
         supremeDirective:
-          typeof supremeDirective === 'string' ? supremeDirective.trim().slice(0, 4000) : undefined,
+          typeof supremeDirective === 'string' ? supremeDirective.trim().slice(0, 4500) : undefined,
         topic: typeof topic === 'string' ? topic.trim().slice(0, 200) : undefined,
         grade: safeGrade,
         extraNotes: typeof extraNotes === 'string' ? extraNotes.trim().slice(0, 800) : undefined,
+        movieBrief: movieBrief && typeof movieBrief === 'object' ? movieBrief : undefined,
         deckSummary: safeDeckSummary,
         activeSlide: activeSlide && typeof activeSlide === 'object' ? activeSlide : null,
       });
@@ -1409,6 +1422,45 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       const status = await getGeminiErrorStatus(err);
       res.status(status).json({
         error: err instanceof Error ? err.message : 'KTSBG chưa phản hồi được lúc này. Thầy/cô thử lại giúp em nhé.',
+      });
+    }
+  });
+
+  app.post('/api/ai/slides/ktsbg-build-movie', requireTeacher, async (req: AuthedRequest, res) => {
+    try {
+      const { topic, grade, movieBrief, storyboardContext, extraNotes, supremeDirective } = req.body as {
+        topic?: string;
+        grade?: GradeLevel;
+        movieBrief?: {
+          textbook?: string;
+          durationMinutes?: number;
+          sceneCount?: number;
+          studentLevel?: string;
+          style?: string;
+          devices?: string;
+        };
+        storyboardContext?: string;
+        extraNotes?: string;
+        supremeDirective?: string;
+      };
+      if (!topic || !topic.trim()) {
+        res.status(400).json({ error: 'Vui lòng nhập tên bài dạy trước khi xuất phim HTML.' });
+        return;
+      }
+      const safeGrade = grade === '10' || grade === '11' || grade === '12' ? grade : '10';
+      const built = await buildKtsbgMovieHtmlAI({
+        topic: topic.trim().slice(0, 200),
+        grade: safeGrade,
+        movieBrief: movieBrief && typeof movieBrief === 'object' ? movieBrief : undefined,
+        storyboardContext: typeof storyboardContext === 'string' ? storyboardContext.slice(0, 6000) : undefined,
+        extraNotes: typeof extraNotes === 'string' ? extraNotes.slice(0, 800) : undefined,
+        supremeDirective: typeof supremeDirective === 'string' ? supremeDirective.slice(0, 4500) : undefined,
+      });
+      res.json(built);
+    } catch (err) {
+      const status = await getGeminiErrorStatus(err);
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Không thể xuất phim bài học HTML lúc này.',
       });
     }
   });
