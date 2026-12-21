@@ -18,18 +18,75 @@ import {
   ChevronDown,
   ChevronUp,
   Check,
+  BookOpen,
+  Upload,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { extractDocxInBrowser, extractPptxInBrowser } from '../lib/clientDocExtractor.ts';
 import { MathText } from './MathText.tsx';
 import type { GradeLevel, SlideDeckData, SlideItem } from '../types.ts';
 
 const KTSBG_DIRECTIVE_STORAGE_KEY = 'ktsbg_supreme_directive_v1';
+const KTSBG_KNTT_DOCS_STORAGE_KEY = 'ktsbg_kntt_docs_v1';
+export const KTSBG_LOCKED_TEXTBOOK = 'Kết nối tri thức với cuộc sống (KNTT)';
+
+interface KnttReferenceDoc {
+  id: string;
+  name: string;
+  text: string;
+  pages?: number;
+  active: boolean;
+}
+
+async function extractKnttFileText(file: File): Promise<{ text: string; pages?: number }> {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.docx')) {
+    const res = await extractDocxInBrowser(file);
+    return { text: res.text.trim() };
+  }
+  if (lower.endsWith('.pptx')) {
+    const res = await extractPptxInBrowser(file);
+    return { text: res.summaryText.trim(), pages: res.slideCount };
+  }
+  if (lower.endsWith('.pdf')) {
+    const [{ default: workerUrl }, pdfjsLib] = await Promise.all([
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+      import('pdfjs-dist'),
+    ]);
+    if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const doc = await pdfjsLib.getDocument({ data: bytes }).promise;
+    const totalPages = doc.numPages;
+    const scanPages = Math.min(totalPages, 40);
+    const parts: string[] = [];
+    let used = 0;
+    for (let p = 1; p <= scanPages; p += 1) {
+      const page = await doc.getPage(p);
+      const content = await page.getTextContent();
+      const pageText = content.items
+        .map((it) => ('str' in it && typeof it.str === 'string' ? it.str : ''))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!pageText) continue;
+      const chunk = `[Trang ${p}/${totalPages}] ${pageText}`;
+      parts.push(chunk);
+      used += chunk.length;
+      if (used >= 12000) break;
+    }
+    return { text: parts.join('\n\n').slice(0, 12000), pages: totalPages };
+  }
+  const plain = await file.text();
+  return { text: plain.trim().slice(0, 12000) };
+}
 
 export const DEFAULT_KTSBG_DIRECTIVE_CLIENT = `# VAI TRÒ
 Bạn là một ê-kíp làm "phim bài học" Toán THPT gồm: giáo sư Toán, giáo viên Toán hơn 20 năm đứng lớp, chuyên gia Chương trình GDPT 2018, đạo diễn điện ảnh, nhà thiết kế trò chơi và lập trình viên đồ họa web 3D.
 
 # THÔNG TIN BÀI DẠY
-- Bài: [tên bài] | Lớp: [10/11/12] | Bộ sách: [tên bộ sách]
+- Bài: [tên bài] | Lớp: [10/11/12] | Bộ sách DUY NHẤT (cố định tuyệt đối): ${KTSBG_LOCKED_TEXTBOOK}
 - Thời lượng: [45/90] phút | Số cảnh (slide): [20]
 - Trình độ học sinh: [yếu / trung bình / khá giỏi]
 - Phong cách phim: [trinh thám / viễn tưởng vũ trụ / sinh tồn / phiêu lưu]
@@ -345,7 +402,7 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
       id: 'welcome',
       role: 'assistant',
       content:
-        'Chào thầy/cô! Em là **KTSBG** — ê-kíp làm **phim bài học Toán THPT** & Kiến trúc sư Bài giảng Tương tác.\n• Bấm **Phim bài học** để chọn thông số rồi chạy **Bước 1: Lập kịch bản phân cảnh 7 cột** → **DUYỆT** → xuất file **HTML 16:9 điện ảnh**.\n• Hoặc nhắn trực tiếp để em thiết kế mô phỏng động & chỉnh sửa thẳng từng slide đang mở.',
+        'Chào thầy/cô! Em là **KTSBG** — đã khóa cố định duy nhất bộ sách **Kết nối tri thức với cuộc sống (KNTT)**.\n• Bấm **Phim bài học · KNTT** để nạp trang bài học SGK KNTT (nếu cần), chọn thông số rồi chạy **Bước 1: Lập kịch bản phân cảnh 7 cột** → **DUYỆT** → xuất file **HTML 16:9 điện ảnh**.\n• Hoặc nhắn trực tiếp để em thiết kế mô phỏng động & chỉnh sửa thẳng từng slide đang mở.',
     },
   ]);
   const [input, setInput] = useState('');
@@ -354,13 +411,25 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
   const [showRoleEditor, setShowRoleEditor] = useState(false);
   const [showMovieBrief, setShowMovieBrief] = useState(false);
   const [movieBrief, setMovieBrief] = useState<MovieBrief>({
-    textbook: 'Kết nối tri thức với cuộc sống',
+    textbook: KTSBG_LOCKED_TEXTBOOK,
     durationMinutes: 45,
     sceneCount: 12,
     studentLevel: 'trung bình',
     style: 'trinh thám',
     devices: 'máy chiếu; học sinh không có điện thoại',
   });
+  const [knttDocs, setKnttDocs] = useState<KnttReferenceDoc[]>(() => {
+    try {
+      const raw = localStorage.getItem(KTSBG_KNTT_DOCS_STORAGE_KEY);
+      const parsed = raw ? (JSON.parse(raw) as KnttReferenceDoc[]) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 6) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [importingKntt, setImportingKntt] = useState(false);
+  const [knttNotice, setKnttNotice] = useState('');
+  const knttFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savedDirective, setSavedDirective] = useState<string>(() => {
     try {
       return localStorage.getItem(KTSBG_DIRECTIVE_STORAGE_KEY) || '';
@@ -374,6 +443,54 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
 
   const hasCustomRole = Boolean(savedDirective.trim());
   const quickPrompts = useMemo(() => buildQuickPrompts(activeSlide), [activeSlide]);
+
+  const activeKnttDocs = useMemo(() => knttDocs.filter((d) => d.active), [knttDocs]);
+  const activeKnttText = useMemo(
+    () =>
+      activeKnttDocs
+        .map((d) => `--- TÀI LIỆU SGK KNTT: ${d.name} ---\n${d.text}`)
+        .join('\n\n')
+        .slice(0, 12000),
+    [activeKnttDocs]
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(KTSBG_KNTT_DOCS_STORAGE_KEY, JSON.stringify(knttDocs.slice(0, 6)));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [knttDocs]);
+
+  const handleUploadKnttFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingKntt(true);
+    setKnttNotice('');
+    try {
+      const { text, pages } = await extractKnttFileText(file);
+      if (!text || text.length < 40) {
+        setKnttNotice(
+          'Tệp này chưa có văn bản chữ (có thể là ảnh scan). Thầy dùng file PDF chữ, Word (.docx), PPTX hoặc dán nội dung nhé.'
+        );
+        return;
+      }
+      const nextDoc: KnttReferenceDoc = {
+        id: `kntt_${Date.now()}`,
+        name: file.name,
+        text: text.slice(0, 8000),
+        pages,
+        active: true,
+      };
+      setKnttDocs((prev) => [nextDoc, ...prev].slice(0, 6));
+      setKnttNotice(`Đã nạp "${file.name}" (${nextDoc.text.length.toLocaleString('vi-VN')} ký tự) cho KTSBG!`);
+    } catch {
+      setKnttNotice('Chưa đọc được tệp này. Thầy thử tải tệp PDF chữ / Word (.docx) / TXT nhỏ hơn nhé.');
+    } finally {
+      setImportingKntt(false);
+    }
+  };
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -451,8 +568,9 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
         body: JSON.stringify({
           topic: effectiveTopic,
           grade: deck?.grade || grade,
-          movieBrief,
+          movieBrief: { ...movieBrief, textbook: KTSBG_LOCKED_TEXTBOOK },
           storyboardContext: storyboardContent,
+          knttReferenceText: activeKnttText || undefined,
           extraNotes: extraNotes.trim() || undefined,
           supremeDirective: savedDirective.trim() || undefined,
         }),
@@ -544,7 +662,8 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
           topic: deck?.topic || topic,
           grade: deck?.grade || grade,
           extraNotes: extraNotes.trim() || undefined,
-          movieBrief,
+          movieBrief: { ...movieBrief, textbook: KTSBG_LOCKED_TEXTBOOK },
+          knttReferenceText: activeKnttText || undefined,
           deckSummary,
           activeSlide: activeSlide || null,
         }),
@@ -676,7 +795,8 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
           <div className="flex items-center gap-1.5 min-w-0">
             <Film className="h-3.5 w-3.5 text-indigo-700 shrink-0" />
             <span className="text-[11px] font-bold text-indigo-950 truncate">
-              Phim bài học: {movieBrief.style} · {movieBrief.durationMinutes}p · {movieBrief.sceneCount} cảnh
+              KNTT · {movieBrief.style} · {movieBrief.durationMinutes}p · {movieBrief.sceneCount} cảnh
+              {activeKnttDocs.length > 0 ? ` · ${activeKnttDocs.length} tệp` : ''}
             </span>
           </div>
           {showMovieBrief ? (
@@ -689,15 +809,88 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
         {showMovieBrief && (
           <div className="px-3.5 pb-3 pt-1 space-y-2 border-t border-indigo-100/80">
             <div className="grid grid-cols-2 gap-2">
-              <label className="text-[10px] font-semibold text-slate-600 col-span-2">
-                Bộ sách
-                <input
-                  type="text"
-                  value={movieBrief.textbook}
-                  onChange={(e) => setMovieBrief((p) => ({ ...p, textbook: e.target.value }))}
-                  className="mt-0.5 w-full rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[11px] text-slate-900 focus:border-indigo-500 focus:outline-none"
-                />
-              </label>
+              <div className="col-span-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <BookOpen className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+                  <span className="text-[10.5px] font-bold text-emerald-950 truncate">
+                    {KTSBG_LOCKED_TEXTBOOK}
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-0.5 text-[9.5px] font-bold text-emerald-700 whitespace-nowrap shrink-0">
+                  <Lock className="h-2.5 w-2.5" />
+                  Duy nhất
+                </span>
+              </div>
+
+              <div className="col-span-2 rounded-lg border border-indigo-200/80 bg-white p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-indigo-950">
+                    Nạp bài/chương SGK KNTT ({activeKnttDocs.length} đang dùng)
+                  </span>
+                  <input
+                    ref={knttFileInputRef}
+                    type="file"
+                    accept=".pdf,.docx,.pptx,.txt,.md"
+                    className="hidden"
+                    onChange={(e) => void handleUploadKnttFile(e)}
+                  />
+                  <button
+                    type="button"
+                    disabled={importingKntt}
+                    onClick={() => knttFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-md bg-indigo-100 hover:bg-indigo-200 px-2 py-1 text-[10px] font-bold text-indigo-900 transition-colors shrink-0 disabled:opacity-50"
+                  >
+                    {importingKntt ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Upload className="h-3 w-3" />
+                    )}
+                    Tải bài SGK
+                  </button>
+                </div>
+                <p className="text-[9.5px] text-slate-500 leading-snug">
+                  Không cần tải cả cuốn dày — chỉ cần nạp đúng bài/chương đang dạy (PDF chữ, Word, PPTX, TXT) để KTSBG bám sát 100% và chạy nhanh nhất.
+                </p>
+                {knttNotice && (
+                  <p className="text-[10px] font-semibold text-indigo-700 leading-snug">{knttNotice}</p>
+                )}
+                {knttDocs.length > 0 && (
+                  <div className="space-y-1 pt-0.5 max-h-24 overflow-y-auto">
+                    {knttDocs.map((doc) => (
+                      <div
+                        key={doc.id}
+                        className="flex items-center justify-between gap-1.5 rounded-md bg-slate-50 border border-slate-200 px-2 py-1 text-[10px]"
+                      >
+                        <label className="flex items-center gap-1.5 min-w-0 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={doc.active}
+                            onChange={() =>
+                              setKnttDocs((prev) =>
+                                prev.map((d) =>
+                                  d.id === doc.id ? { ...d, active: !d.active } : d
+                                )
+                              )
+                            }
+                            className="accent-indigo-600 shrink-0"
+                          />
+                          <span className="truncate font-medium text-slate-800">{doc.name}</span>
+                        </label>
+                        <button
+                          type="button"
+                          title="Gỡ tài liệu này"
+                          onClick={() =>
+                            setKnttDocs((prev) => prev.filter((d) => d.id !== doc.id))
+                          }
+                          className="text-slate-400 hover:text-rose-600 shrink-0"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
 
               <label className="text-[10px] font-semibold text-slate-600">
                 Thời lượng

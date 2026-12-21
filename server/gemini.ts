@@ -2475,11 +2475,13 @@ Trả về ĐÚNG 1 đối tượng JSON theo schema (giữ đúng slideNumber =
   return normalized;
 }
 
+export const KTSBG_LOCKED_TEXTBOOK = 'Kết nối tri thức với cuộc sống (KNTT)';
+
 export const DEFAULT_KTSBG_SUPREME_ROLE = `# VAI TRÒ
 Bạn là một ê-kíp làm "phim bài học" Toán THPT gồm: giáo sư Toán, giáo viên Toán hơn 20 năm đứng lớp, chuyên gia Chương trình GDPT 2018, đạo diễn điện ảnh, nhà thiết kế trò chơi và lập trình viên đồ họa web 3D.
 
 # THÔNG TIN BÀI DẠY
-- Bài: [tên bài] | Lớp: [10/11/12] | Bộ sách: [tên bộ sách]
+- Bài: [tên bài] | Lớp: [10/11/12] | Bộ sách DUY NHẤT (cố định tuyệt đối): ${KTSBG_LOCKED_TEXTBOOK}
 - Thời lượng: [45/90] phút | Số cảnh (slide): [20]
 - Trình độ học sinh: [yếu / trung bình / khá giỏi]
 - Phong cách phim: [trinh thám / viễn tưởng vũ trụ / sinh tồn / phiêu lưu]
@@ -2595,6 +2597,7 @@ export async function runKtsbgArchitectChatAI(params: {
   grade?: GradeLevel;
   extraNotes?: string;
   movieBrief?: KtsbgMovieBrief;
+  knttReferenceText?: string;
   deckSummary?: {
     subtitle?: string;
     totalSlides: number;
@@ -2628,8 +2631,12 @@ export async function runKtsbgArchitectChatAI(params: {
     const movie = await buildKtsbgMovieHtmlAI({
       topic: params.topic?.trim() || activeSlide?.title || `Phim bài học Toán ${safeGrade}`,
       grade: safeGrade,
-      movieBrief: params.movieBrief,
+      movieBrief: {
+        ...(params.movieBrief || {}),
+        textbook: KTSBG_LOCKED_TEXTBOOK,
+      },
       storyboardContext: lastStoryboardMsg.content,
+      knttReferenceText: params.knttReferenceText,
       extraNotes: params.extraNotes,
       supremeDirective: supremeText,
     });
@@ -2637,7 +2644,7 @@ export async function runKtsbgArchitectChatAI(params: {
       .map((s) => `| ${s.label} | **${s.score}/10** | ${s.note} |`)
       .join('\n');
     return {
-      reply: `Em đã nhận lệnh **DUYỆT** và hoàn tất **Bước 2**! Bộ phim bài học **"${movie.title}"** (${movie.sceneCount} cảnh, tỷ lệ 16:9 nền tối điện ảnh, đầy đủ MathJax, Web Audio có nút tắt, mô hình tương tác kéo/xoay, 3 dạng câu hỏi, thi đua đội, đồng hồ đếm ngược, phím mũi tên và nút bỏ qua hiệu ứng) đã sẵn sàng.\n\n**Bảng tự chấm trước khi giao:**\n| Tiêu chí | Điểm | Ghi chú |\n| --- | --- | --- |\n${scoreRows}\n\nThầy/cô bấm **Xem thử Phim 16:9** để trình chiếu ngay hoặc **Tải file HTML (.html)** về chạy trên máy tính trường nhé!`,
+      reply: `Em đã nhận lệnh **DUYỆT** và hoàn tất **Bước 2**! Bộ phim bài học **"${movie.title}"** (${movie.sceneCount} cảnh, chuẩn SGK **${KTSBG_LOCKED_TEXTBOOK}**, tỷ lệ 16:9 nền tối điện ảnh, đầy đủ MathJax, Web Audio có nút tắt, mô hình tương tác kéo/xoay, 3 dạng câu hỏi, thi đua đội, đồng hồ đếm ngược, phím mũi tên và nút bỏ qua hiệu ứng) đã sẵn sàng.\n\n**Bảng tự chấm trước khi giao:**\n| Tiêu chí | Điểm | Ghi chú |\n| --- | --- | --- |\n${scoreRows}\n\nThầy/cô bấm **Xem thử Phim 16:9** để trình chiếu ngay hoặc **Tải file HTML (.html)** về chạy trên máy tính trường nhé!`,
       action: 'build_movie_html',
       summaryBadge: `Đã xuất Phim HTML · ${movie.sceneCount} cảnh`,
       suggestedFollowUps: ['Tăng thêm độ khó phần Vận dụng', 'Đổi phong cách phim sang viễn tưởng'],
@@ -2649,10 +2656,17 @@ export async function runKtsbgArchitectChatAI(params: {
     };
   }
 
+  const knttRefClean = params.knttReferenceText?.trim()
+    ? params.knttReferenceText.trim().slice(0, 12000)
+    : '';
+  const knttRefBlock = knttRefClean
+    ? `\nTRÍCH ĐOẠN SÁCH GIÁO KHOA KNTT DO THẦY/CÔ ĐÃ NẠP (BÁM SÁT ĐỊNH NGHĨA, KÝ HIỆU, VÍ DỤ, BÀI TẬP TRONG ĐÂY):\n"""\n${knttRefClean}\n"""`
+    : '';
+
   const brief = params.movieBrief;
   const briefLine = brief
     ? `\nHỒ SƠ "PHIM BÀI HỌC" ĐANG CẤU HÌNH:
-- Bài: "${params.topic || activeSlide?.title || 'Chưa nhập'}" | Lớp: ${safeGrade} | Bộ sách: "${brief.textbook || 'Kết nối tri thức với cuộc sống'}"
+- Bài: "${params.topic || activeSlide?.title || 'Chưa nhập'}" | Lớp: ${safeGrade} | Bộ sách DUY NHẤT: "${KTSBG_LOCKED_TEXTBOOK}"
 - Thời lượng: ${brief.durationMinutes || 45} phút | Số cảnh: ${brief.sceneCount || 12} cảnh
 - Trình độ học sinh: ${brief.studentLevel || 'trung bình'} | Phong cách phim: ${brief.style || 'trinh thám'}
 - Thiết bị: ${brief.devices || 'máy chiếu; học sinh không cần điện thoại'}`
@@ -2695,7 +2709,7 @@ ${activeSlide.speakerNotes ? `- Ghi chú GV (speakerNotes): "${activeSlide.speak
     .map((m) => `${m.role === 'user' ? 'THẦY/CÔ' : 'KTSBG'}: ${m.content.slice(0, 800)}`)
     .join('\n\n');
 
-  const prompt = `${deckContextBlock}${briefLine}${activeSlideBlock}
+  const prompt = `${deckContextBlock}${briefLine}${knttRefBlock}${activeSlideBlock}
 
 ${historyLines ? `LỊCH SỬ TRAO ĐỔI GẦN ĐÂY:\n${historyLines}\n` : ''}
 YÊU CẦU MỚI NHẤT CỦA THẦY/CÔ:
@@ -2733,6 +2747,11 @@ ${SLIDE_JSON_CONCISENESS_RULES}
 - "suggestedFollowUps": 2–3 gợi ý bước tinh chỉnh tiếp theo thật cụ thể, ngắn gọn (dưới 12 từ mỗi gợi ý).`;
 
   const systemInstruction = `${supremeText}
+
+QUY ĐỊNH BỘ SÁCH CỐ ĐỊNH TUYỆT ĐỐI (GHI NHỚ VĨNH VIỄN):
+- KTSBG chỉ sử dụng DUY NHẤT 1 bộ sách giáo khoa: **${KTSBG_LOCKED_TEXTBOOK}** (Chương trình GDPT 2018).
+- TUYỆT ĐỐI bám sát đúng thứ tự chương/bài, định nghĩa, ký hiệu toán học, thuật ngữ và cách trình bày của **KNTT**. Không dùng cấu trúc hay thuật ngữ riêng của Chân trời sáng tạo hoặc Cánh diều.
+- Nếu thầy/cô đã nạp trích đoạn SGK KNTT ở trên, ưu tiên tuyệt đối số liệu, định nghĩa và ví dụ từ trích đoạn đó.
 
 BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
 - Trả về DUY NHẤT 1 đối tượng JSON hợp lệ theo schema.
@@ -2999,6 +3018,7 @@ export async function buildKtsbgMovieHtmlAI(params: {
   grade: GradeLevel;
   movieBrief?: KtsbgMovieBrief;
   storyboardContext?: string;
+  knttReferenceText?: string;
   extraNotes?: string;
   supremeDirective?: string;
 }): Promise<{
@@ -3010,24 +3030,31 @@ export async function buildKtsbgMovieHtmlAI(params: {
 }> {
   const ai = getClient();
   const safeGrade = (params.grade || '10') as GradeLevel;
-  const textbook = params.movieBrief?.textbook?.trim() || 'Kết nối tri thức với cuộc sống';
+  const textbook = KTSBG_LOCKED_TEXTBOOK;
   const durationMinutes = Number(params.movieBrief?.durationMinutes) || 45;
   const targetScenes = Math.min(20, Math.max(8, Math.round(Number(params.movieBrief?.sceneCount) || 12)));
   const studentLevel = params.movieBrief?.studentLevel?.trim() || 'trung bình';
   const style = params.movieBrief?.style?.trim() || 'trinh thám';
   const devices = params.movieBrief?.devices?.trim() || 'máy chiếu; học sinh không cần điện thoại';
+  const knttRefClean = params.knttReferenceText?.trim()
+    ? params.knttReferenceText.trim().slice(0, 12000)
+    : '';
 
   const prompt = `THỰC THI BƯỚC 2: XÂY DỰNG DỮ LIỆU HOÀN CHỈNH CHO "PHIM BÀI HỌC" TOÁN ${safeGrade} TƯƠNG TÁC (16:9 NỀN TỐI ĐIỆN ẢNH):
 
 THÔNG TIN BÀI DẠY:
 - Bài: "${params.topic}"
-- Lớp: ${safeGrade} | Bộ sách: "${textbook}"
+- Lớp: ${safeGrade} | Bộ sách DUY NHẤT (cố định tuyệt đối): "${textbook}"
 - Thời lượng: ${durationMinutes} phút | Số cảnh mục tiêu: ${targetScenes} cảnh (không để khung trống, không viết "tương tự như trên")
 - Trình độ học sinh: ${studentLevel}
 - Phong cách phim: ${style}
 - Thiết bị: ${devices}
 ${params.extraNotes?.trim() ? `- Ghi chú thêm của thầy/cô: ${params.extraNotes.trim().slice(0, 600)}` : ''}
-
+${
+  knttRefClean
+    ? `\nTRÍCH ĐOẠN SÁCH GIÁO KHOA KNTT DO THẦY/CÔ NẠP (ƯU TIÊN TUYỆT ĐỐI ĐỊNH NGHĨA, KÝ HIỆU, VÍ DỤ, BÀI TẬP TỪ ĐÂY):\n"""\n${knttRefClean}\n"""\n`
+    : ''
+}
 ${
   params.storyboardContext?.trim()
     ? `KỊCH BẢN PHÂN CẢNH ĐÃ ĐƯỢC THẦY/CÔ DUYỆT (BÁM SÁT ĐÚNG TỪNG CẢNH, MỞ ĐẦU, CÚ LẬT VÀ TRẬN CUỐI):\n${params.storyboardContext.trim().slice(0, 5000)}\n`
@@ -3043,6 +3070,9 @@ YÊU CẦU BẮT BUỘC (KHÔNG ĐƯỢC THIẾU):
 7. Mọi công thức toán hiển thị dùng LaTeX chuẩn đặt trong $...$ (TRỪ curves[0].expr phải là biểu thức số học thuần biến x). Không chèn HTML/JS/CSS vào chuỗi JSON.`;
 
   const systemInstruction = `${params.supremeDirective?.trim() || DEFAULT_KTSBG_SUPREME_ROLE}
+
+QUY ĐỊNH BỘ SÁCH CỐ ĐỊNH TUYỆT ĐỐI:
+- Chỉ bám sát DUY NHẤT 1 bộ sách giáo khoa: **${KTSBG_LOCKED_TEXTBOOK}** (GDPT 2018). Tuyệt đối không pha trộn cấu trúc, định nghĩa hay ký hiệu của bộ sách khác.
 
 TRẢ VỀ DUY NHẤT JSON THUẦN ĐÚNG SCHEMA. Tự kiểm chứng mọi con số, tọa độ đỉnh, phương trình và đáp án trước khi trả kết quả.`;
 

@@ -127,7 +127,7 @@ export function buildKtsbgMovieHtml(movie: KtsbgMovieData): string {
   const safePayload = safeJsonForScript(movie);
   const safeTitle = escapeHtml(movie.title || 'Phim Bài Học Toán THPT');
   const safeGrade = escapeHtml(movie.grade || '10');
-  const safeTextbook = escapeHtml(movie.textbook || 'Kết nối tri thức với cuộc sống');
+  const safeTextbook = escapeHtml(movie.textbook || 'Kết nối tri thức với cuộc sống (KNTT)');
   const safeDuration = Number(movie.durationMinutes) || 45;
 
   return `<!DOCTYPE html>

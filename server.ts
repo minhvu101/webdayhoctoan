@@ -1339,6 +1339,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         grade,
         extraNotes,
         movieBrief,
+        knttReferenceText,
         deckSummary,
         activeSlide,
       } = req.body as {
@@ -1356,6 +1357,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           style?: string;
           devices?: string;
         };
+        knttReferenceText?: string;
         deckSummary?: {
           subtitle?: string;
           totalSlides?: number;
@@ -1403,6 +1405,10 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           : undefined;
 
       const safeGrade = grade === '10' || grade === '11' || grade === '12' ? grade : '12';
+      const lockedBrief = {
+        ...(movieBrief && typeof movieBrief === 'object' ? movieBrief : {}),
+        textbook: 'Kết nối tri thức với cuộc sống (KNTT)',
+      };
 
       const result = await runKtsbgArchitectChatAI({
         message: message.trim().slice(0, 2000),
@@ -1412,7 +1418,9 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         topic: typeof topic === 'string' ? topic.trim().slice(0, 200) : undefined,
         grade: safeGrade,
         extraNotes: typeof extraNotes === 'string' ? extraNotes.trim().slice(0, 800) : undefined,
-        movieBrief: movieBrief && typeof movieBrief === 'object' ? movieBrief : undefined,
+        movieBrief: lockedBrief,
+        knttReferenceText:
+          typeof knttReferenceText === 'string' ? knttReferenceText.trim().slice(0, 12000) : undefined,
         deckSummary: safeDeckSummary,
         activeSlide: activeSlide && typeof activeSlide === 'object' ? activeSlide : null,
       });
@@ -1428,7 +1436,15 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
 
   app.post('/api/ai/slides/ktsbg-build-movie', requireTeacher, async (req: AuthedRequest, res) => {
     try {
-      const { topic, grade, movieBrief, storyboardContext, extraNotes, supremeDirective } = req.body as {
+      const {
+        topic,
+        grade,
+        movieBrief,
+        storyboardContext,
+        knttReferenceText,
+        extraNotes,
+        supremeDirective,
+      } = req.body as {
         topic?: string;
         grade?: GradeLevel;
         movieBrief?: {
@@ -1440,6 +1456,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           devices?: string;
         };
         storyboardContext?: string;
+        knttReferenceText?: string;
         extraNotes?: string;
         supremeDirective?: string;
       };
@@ -1448,11 +1465,17 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         return;
       }
       const safeGrade = grade === '10' || grade === '11' || grade === '12' ? grade : '10';
+      const lockedBrief = {
+        ...(movieBrief && typeof movieBrief === 'object' ? movieBrief : {}),
+        textbook: 'Kết nối tri thức với cuộc sống (KNTT)',
+      };
       const built = await buildKtsbgMovieHtmlAI({
         topic: topic.trim().slice(0, 200),
         grade: safeGrade,
-        movieBrief: movieBrief && typeof movieBrief === 'object' ? movieBrief : undefined,
+        movieBrief: lockedBrief,
         storyboardContext: typeof storyboardContext === 'string' ? storyboardContext.slice(0, 6000) : undefined,
+        knttReferenceText:
+          typeof knttReferenceText === 'string' ? knttReferenceText.trim().slice(0, 12000) : undefined,
         extraNotes: typeof extraNotes === 'string' ? extraNotes.slice(0, 800) : undefined,
         supremeDirective: typeof supremeDirective === 'string' ? supremeDirective.slice(0, 4500) : undefined,
       });
