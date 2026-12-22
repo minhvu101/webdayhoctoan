@@ -2546,7 +2546,6 @@ const KTSBG_CHAT_SCHEMA = {
       type: Type.ARRAY,
       items: { type: Type.STRING },
     },
-    slide: SLIDE_ITEM_SCHEMA,
     configUpdates: {
       type: Type.OBJECT,
       properties: {
@@ -2557,6 +2556,78 @@ const KTSBG_CHAT_SCHEMA = {
     },
   },
   required: ['reply', 'action'],
+};
+
+const KTSBG_SLIDE_BUILD_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    layout: { type: Type.STRING }, // 'concept' | 'worked_example' | 'roadmap' | 'highlight'
+    visualStyle: { type: Type.STRING }, // 'split_visual' | 'infographic_cards' | 'step_cards'
+    bulletPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+    callout: { type: Type.STRING },
+    mathFormula: { type: Type.STRING },
+    speakerNotes: { type: Type.STRING },
+    visualSpec: {
+      type: Type.OBJECT,
+      properties: {
+        kind: { type: Type.STRING }, // 'coordinate_graph' | 'geometry_2d' | 'geometry_3d' | 'number_line' | 'flow_diagram'
+        caption: { type: Type.STRING },
+        xRange: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+        yRange: { type: Type.ARRAY, items: { type: Type.NUMBER } },
+        curves: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              expr: { type: Type.STRING },
+              label: { type: Type.STRING },
+              color: { type: Type.STRING },
+            },
+            required: ['expr'],
+          },
+        },
+        points: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              label: { type: Type.STRING },
+              x: { type: Type.NUMBER },
+              y: { type: Type.NUMBER },
+              z: { type: Type.NUMBER },
+            },
+            required: ['label', 'x', 'y'],
+          },
+        },
+        segments: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              from: { type: Type.STRING },
+              to: { type: Type.STRING },
+              dashed: { type: Type.BOOLEAN },
+            },
+            required: ['from', 'to'],
+          },
+        },
+        steps: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              detail: { type: Type.STRING },
+            },
+            required: ['title', 'detail'],
+          },
+        },
+      },
+      required: ['kind', 'caption'],
+    },
+  },
+  required: ['title', 'layout', 'bulletPoints', 'mathFormula', 'speakerNotes', 'visualSpec'],
 };
 
 export interface KtsbgChatMessageInput {
@@ -2760,18 +2831,40 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
 - Trung thực về mặt toán học: tự kiểm tra lại tọa độ đỉnh $(-\\frac{b}{2a}; -\\frac{\\Delta}{4a})$, đạo hàm, nghiệm, phương trình trước khi xuất ra.`;
 
   const isVercelEnv = Boolean(process.env.VERCEL);
-  const candidateModels: Array<{ model: string; thinking: ThinkingLevel | null; timeoutMs: number }> =
-    isVercelEnv
-      ? [
-          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 24_000 },
-          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 18_000 },
-          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 14_000 },
-        ]
-      : [
-          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 42_000 },
-          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 30_000 },
-          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 20_000 },
-        ];
+  const ktsbgCooldownForError = (model: string, err: unknown) => {
+    const errMsg = getRawErrorText(err);
+    if (/limit:\s*0|per day|requests per day|tokens per day/i.test(errMsg)) {
+      modelOverloadedUntil[model] = Date.now() + 6 * 60 * 60 * 1000;
+    } else if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
+      if (model !== FALLBACK_MODEL) {
+        modelOverloadedUntil[model] = Date.now() + 30_000;
+      }
+    }
+  };
+
+  // Prefer PRIMARY_MODEL only when healthy; otherwise go straight to fast, high-quota FALLBACK_MODEL
+  // with retries + jittered backoff, then gemini-helium (MINIMAL thinking) as safety net.
+  // Note: gemini-4-neon has limit: 0 on free-tier keys and caused immediate 429 failures.
+  const candidateModels: Array<{
+    model: string;
+    thinking: ThinkingLevel | null;
+    timeoutMs: number;
+    delayBeforeMs?: number;
+  }> = isVercelEnv
+    ? [
+        { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 11_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 11_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 11_000, delayBeforeMs: 700 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 11_000, delayBeforeMs: 1_500 },
+        { model: 'gemini-helium', thinking: ThinkingLevel.MINIMAL, timeoutMs: 16_000 },
+      ]
+    : [
+        { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 16_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 14_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 14_000, delayBeforeMs: 700 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 14_000, delayBeforeMs: 1_500 },
+        { model: 'gemini-helium', thinking: ThinkingLevel.MINIMAL, timeoutMs: 22_000 },
+      ];
 
   type KtsbgRawPayload = Partial<{
     reply: string;
@@ -2784,7 +2877,7 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
   }>;
 
   let parsed: KtsbgRawPayload | null = null;
-  let modelUsed = PRIMARY_MODEL;
+  let modelUsed = FALLBACK_MODEL;
   let lastError: unknown = null;
 
   const deadline = Date.now() + (isVercelEnv ? 52_000 : 95_000);
@@ -2792,12 +2885,16 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
   for (const cand of candidateModels) {
     if (Date.now() >= deadline - 4_000) break;
     if (isModelInCooldown(cand.model) && cand.model !== FALLBACK_MODEL) continue;
+    if (cand.delayBeforeMs) {
+      await new Promise((r) => setTimeout(r, cand.delayBeforeMs));
+    }
     try {
       const remainingMs = Math.max(6_000, Math.min(cand.timeoutMs, deadline - Date.now() - 2_000));
       const config: Record<string, unknown> = {
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: KTSBG_CHAT_SCHEMA,
+        maxOutputTokens: 2800,
       };
       if (cand.thinking) {
         config.thinkingConfig = { thinkingLevel: cand.thinking };
@@ -2818,14 +2915,12 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
       if (candidate && typeof candidate.reply === 'string' && candidate.reply.trim()) {
         parsed = candidate;
         modelUsed = cand.model;
+        clearModelOverloaded(cand.model);
         break;
       }
     } catch (err) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err || '');
-      if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
-        modelOverloadedUntil[cand.model] = Date.now() + 45_000;
-      }
+      ktsbgCooldownForError(cand.model, err);
     }
   }
 
@@ -2854,15 +2949,96 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
     safeAction = 'storyboard';
   }
 
+  const maxAllowedSlide = Math.max(50, params.deckSummary?.totalSlides || 50);
+  const rawTargetNum = Number(parsed.targetSlideNumber);
   const fallbackSlideNumber =
-    typeof parsed.targetSlideNumber === 'number' && Number.isFinite(parsed.targetSlideNumber)
-      ? Math.max(0, Math.round(parsed.targetSlideNumber))
+    Number.isFinite(rawTargetNum) && rawTargetNum >= 0 && rawTargetNum <= maxAllowedSlide
+      ? Math.round(rawTargetNum)
       : activeSlide?.slideNumber || 1;
 
+  // Two-stage KTSBG execution: the first call stays ultra-fast and compact, and whenever an
+  // edit/insert/model is requested we generate the complete slide + mandatory visualSpec here
+  // using the tight KTSBG_SLIDE_BUILD_SCHEMA so flash-lite NEVER skips visualSpec or stalls.
+  let rawSlideCandidate: Partial<SlideItem> | undefined = parsed.slide;
+  const userAskedForSlideEdit =
+    /mô\s*hình|mô\s*phỏng|đồ\s*thị|parabol|quỹ\s*đạo|ném\s*bóng|vòi\s*nước|sửa\s*slide|chỉnh\s*slide|nâng\s*cấp\s*slide|thiết\s*kế\s*lại|thêm\s*hình|hình\s*3d|thêm\s*slide|chèn\s*slide/i.test(
+      trimmedMsg
+    );
+  const replyPromisesEdit = /đã\s*(thiết\s*kế|cập\s*nhật|nâng\s*cấp|chỉnh\s*sửa|thêm|chèn|vẽ)/i.test(
+    parsed.reply || ''
+  );
+  if (
+    !rawSlideCandidate &&
+    (safeAction === 'update_slide' ||
+      safeAction === 'insert_slide_after' ||
+      (safeAction === 'chat' && activeSlide && userAskedForSlideEdit && replyPromisesEdit))
+  ) {
+    if (safeAction === 'chat') {
+      safeAction = 'update_slide';
+    }
+    const targetNo = Math.max(1, fallbackSlideNumber);
+    const slideRecoveryPrompt = `Bạn là KTSBG. Hãy xuất DUY NHẤT 1 đối tượng JSON của 1 slide hoàn chỉnh cho Slide ${targetNo} (Toán ${safeGrade}, bộ sách DUY NHẤT: ${KTSBG_LOCKED_TEXTBOOK}).
+${activeSlide ? `SLIDE GỐC: "${activeSlide.title}" | Nội dung: ${JSON.stringify(activeSlide.bulletPoints || [])}` : `Chủ đề bài: "${params.topic || ''}"`}
+YÊU CẦU CỦA THẦY/CÔ: "${trimmedMsg}"
+TÓM TẮT KẾ HOẠCH VỪA NÊU: "${(parsed.reply || '').slice(0, 600)}"
+
+QUY TẮC BẮT BUỘC:
+- PHẢI điền ĐẦY ĐỦ trường "visualSpec" (tuyệt đối không bỏ trống!).
+- Nếu là mô hình quỹ đạo/ném bóng/parabol/hàm bậc hai/đồ thị/doanh thu/sóng lượng giác:
+  * layout = "concept", visualStyle = "split_visual", visualSpec.kind = "coordinate_graph".
+  * visualSpec.curves = [{ expr: biểu thức số học thuần biến x dùng * và ^, KHÔNG dùng biến t, KHÔNG dùng LaTeX (ví dụ ném bóng: "-5*x^2 + 10*x + 1.5"), label: "h(t)" }].
+  * visualSpec.xRange, visualSpec.yRange bao trọn miền thực tế và đỉnh (ví dụ xRange:[0,2.5], yRange:[0,8]).
+  * visualSpec.points ghi rõ đỉnh I, giao trục tung, nghiệm chạm đất với tọa độ số đã tự tính kiểm chứng chính xác 100%!
+  * visualSpec.caption mô tả rõ bối cảnh thực tế (ví dụ: "Mô phỏng quỹ đạo quả bóng $h(t) = -5t^2 + 10t + 1,5$ (trục hoành $t$, trục tung $h(t)$)...").
+- Nếu là hình không gian 3D: visualSpec.kind = "geometry_3d", visualStyle = "split_visual", đầy đủ points + segments (dashed:true cho cạnh khuất).
+- Nếu là hình học phẳng 2D: visualSpec.kind = "geometry_2d", visualStyle = "split_visual".
+- Đầy đủ title, bulletPoints (3–4 ý ngắn), highlightCards hoặc callout, mathFormula (LaTeX $...$), speakerNotes.`;
+
+    const recoveryModels: Array<{
+      model: string;
+      thinking: ThinkingLevel | null;
+      delayBeforeMs?: number;
+    }> = [
+      { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW },
+      { model: FALLBACK_MODEL, thinking: null },
+      { model: FALLBACK_MODEL, thinking: null, delayBeforeMs: 650 },
+      { model: FALLBACK_MODEL, thinking: null, delayBeforeMs: 1_400 },
+      { model: 'gemini-helium', thinking: ThinkingLevel.MINIMAL },
+    ];
+    for (const rc of recoveryModels) {
+      if (Date.now() >= deadline - 3_000) break;
+      if (isModelInCooldown(rc.model) && rc.model !== FALLBACK_MODEL) continue;
+      if (rc.delayBeforeMs) {
+        await new Promise((r) => setTimeout(r, rc.delayBeforeMs));
+      }
+      try {
+        const cfg: Record<string, unknown> = {
+          responseMimeType: 'application/json',
+          responseSchema: KTSBG_SLIDE_BUILD_SCHEMA,
+          maxOutputTokens: 4096,
+        };
+        if (rc.thinking) cfg.thinkingConfig = { thinkingLevel: rc.thinking };
+        const recResp = await withAttemptTimeout(
+          ai.models.generateContent({ model: rc.model, contents: slideRecoveryPrompt, config: cfg }),
+          Math.max(6_000, Math.min(20_000, deadline - Date.now() - 1_500))
+        );
+        const recParsed = parseJsonResponse<Partial<SlideItem>>((recResp.text || '').trim(), {});
+        if (recParsed && (recParsed.title || recParsed.visualSpec)) {
+          rawSlideCandidate = recParsed;
+          modelUsed = rc.model;
+          clearModelOverloaded(rc.model);
+          break;
+        }
+      } catch (recErr) {
+        ktsbgCooldownForError(rc.model, recErr);
+      }
+    }
+  }
+
   let normalizedSlide: SlideItem | undefined;
-  if ((safeAction === 'update_slide' || safeAction === 'insert_slide_after') && parsed.slide) {
+  if ((safeAction === 'update_slide' || safeAction === 'insert_slide_after') && rawSlideCandidate) {
     const rawSlide: Partial<SlideItem> = {
-      ...parsed.slide,
+      ...rawSlideCandidate,
       slideNumber:
         safeAction === 'insert_slide_after' ? fallbackSlideNumber + 1 : Math.max(1, fallbackSlideNumber),
     };
@@ -3077,34 +3253,44 @@ QUY ĐỊNH BỘ SÁCH CỐ ĐỊNH TUYỆT ĐỐI:
 TRẢ VỀ DUY NHẤT JSON THUẦN ĐÚNG SCHEMA. Tự kiểm chứng mọi con số, tọa độ đỉnh, phương trình và đáp án trước khi trả kết quả.`;
 
   const isVercelEnv = Boolean(process.env.VERCEL);
-  const candidateModels: Array<{ model: string; thinking: ThinkingLevel | null; timeoutMs: number }> =
-    isVercelEnv
-      ? [
-          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 36_000 },
-          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 28_000 },
-          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 20_000 },
-        ]
-      : [
-          { model: 'gemini-4-neon', thinking: ThinkingLevel.LOW, timeoutMs: 60_000 },
-          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 42_000 },
-          { model: FALLBACK_MODEL, thinking: null, timeoutMs: 25_000 },
-        ];
+  const candidateModels: Array<{
+    model: string;
+    thinking: ThinkingLevel | null;
+    timeoutMs: number;
+    delayBeforeMs?: number;
+  }> = isVercelEnv
+    ? [
+        { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 22_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 22_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 20_000, delayBeforeMs: 1_200 },
+        { model: 'gemini-helium', thinking: ThinkingLevel.MINIMAL, timeoutMs: 20_000 },
+      ]
+    : [
+        { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, timeoutMs: 42_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 32_000 },
+        { model: FALLBACK_MODEL, thinking: null, timeoutMs: 30_000, delayBeforeMs: 1_500 },
+        { model: 'gemini-helium', thinking: ThinkingLevel.MINIMAL, timeoutMs: 35_000 },
+      ];
 
   type RawMoviePayload = Partial<KtsbgMovieData>;
   let parsed: RawMoviePayload | null = null;
-  let modelUsed = PRIMARY_MODEL;
+  let modelUsed = FALLBACK_MODEL;
   let lastError: unknown = null;
   const deadline = Date.now() + (isVercelEnv ? 54_000 : 115_000);
 
   for (const cand of candidateModels) {
     if (Date.now() >= deadline - 5_000) break;
     if (isModelInCooldown(cand.model) && cand.model !== FALLBACK_MODEL) continue;
+    if (cand.delayBeforeMs) {
+      await new Promise((r) => setTimeout(r, cand.delayBeforeMs));
+    }
     try {
       const remainingMs = Math.max(8_000, Math.min(cand.timeoutMs, deadline - Date.now() - 2_000));
       const config: Record<string, unknown> = {
         systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: KTSBG_MOVIE_SCHEMA,
+        maxOutputTokens: 8192,
       };
       if (cand.thinking) config.thinkingConfig = { thinkingLevel: cand.thinking };
       const response = await withAttemptTimeout(
@@ -3117,13 +3303,18 @@ TRẢ VỀ DUY NHẤT JSON THUẦN ĐÚNG SCHEMA. Tự kiểm chứng mọi con 
       if (candidate && Array.isArray(candidate.scenes) && candidate.scenes.length >= 4) {
         parsed = candidate;
         modelUsed = cand.model;
+        clearModelOverloaded(cand.model);
         break;
       }
     } catch (err) {
       lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err || '');
-      if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
-        modelOverloadedUntil[cand.model] = Date.now() + 45_000;
+      const errMsg = getRawErrorText(err);
+      if (/limit:\s*0|per day|requests per day|tokens per day/i.test(errMsg)) {
+        modelOverloadedUntil[cand.model] = Date.now() + 6 * 60 * 60 * 1000;
+      } else if (/429|quota|503|unavailable|overloaded|high demand|timeout/i.test(errMsg)) {
+        if (cand.model !== FALLBACK_MODEL) {
+          modelOverloadedUntil[cand.model] = Date.now() + 30_000;
+        }
       }
     }
   }
