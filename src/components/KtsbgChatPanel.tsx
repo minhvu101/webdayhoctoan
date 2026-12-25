@@ -20,9 +20,17 @@ import {
   Check,
   BookOpen,
   Upload,
+  Paperclip,
+  FileText,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import { extractDocxInBrowser, extractPptxInBrowser } from '../lib/clientDocExtractor.ts';
+import {
+  extractDocxInBrowser,
+  extractPptxInBrowser,
+  fileToBase64,
+  prepareImageForUpload,
+} from '../lib/clientDocExtractor.ts';
 import { MathText } from './MathText.tsx';
 import type { GradeLevel, SlideDeckData, SlideItem } from '../types.ts';
 
@@ -154,10 +162,30 @@ interface MovieBrief {
   devices: string;
 }
 
+interface KtsbgAttachmentPreview {
+  name: string;
+  mimeType: string;
+  previewUrl?: string;
+  sizeLabel: string;
+}
+
+interface KtsbgPendingAttachment extends KtsbgAttachmentPreview {
+  id: string;
+  dataBase64?: string;
+  extractedText?: string;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 interface KtsbgMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  attachments?: KtsbgAttachmentPreview[];
   action?: KtsbgAction;
   targetSlideNumber?: number;
   summaryBadge?: string;
@@ -430,6 +458,11 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
   const [importingKntt, setImportingKntt] = useState(false);
   const [knttNotice, setKnttNotice] = useState('');
   const knttFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [attachments, setAttachments] = useState<KtsbgPendingAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const [attachError, setAttachError] = useState('');
+  const [isDragOver, setIsDragOver] = useState(false);
+  const chatFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savedDirective, setSavedDirective] = useState<string>(() => {
     try {
       return localStorage.getItem(KTSBG_DIRECTIVE_STORAGE_KEY) || '';
@@ -617,18 +650,137 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
     }
   };
 
-  const sendMessage = async (rawText: string) => {
-    const text = rawText.trim();
-    if (!text || sending || buildingMovie) return;
+  const processChatFiles = async (fileList: File[] | FileList | null) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
     if (!isTeacher) {
       onRequireTeacherLogin();
       return;
     }
 
+    const slotsLeft = Math.max(0, 4 - attachments.length);
+    if (slotsLeft === 0) {
+      setAttachError('Mỗi lượt nhắn tối đa 4 tệp đính kèm.');
+      return;
+    }
+
+    setAttaching(true);
+    setAttachError('');
+    const nextItems: KtsbgPendingAttachment[] = [];
+    const errors: string[] = [];
+
+    for (const file of files.slice(0, slotsLeft)) {
+      const lower = file.name.toLowerCase();
+      const isImg =
+        file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lower);
+      const isPdf = file.type === 'application/pdf' || lower.endsWith('.pdf');
+      const isDoc = /\.(docx|pptx|txt|md)$/i.test(lower);
+
+      if (!isImg && !isPdf && !isDoc) {
+        errors.push(`"${file.name}": chỉ hỗ trợ Ảnh, PDF, Word (.docx), PPTX, TXT.`);
+        continue;
+      }
+
+      try {
+        if (isImg) {
+          const prepared = await prepareImageForUpload(file, 1400, 350 * 1024);
+          nextItems.push({
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name || `anh-${Date.now()}.png`,
+            mimeType: prepared.mimeType,
+            dataBase64: prepared.base64,
+            previewUrl: `data:${prepared.mimeType};base64,${prepared.base64}`,
+            sizeLabel: formatFileSize(file.size),
+          });
+        } else if (isPdf) {
+          const { text } = await extractKnttFileText(file).catch(() => ({ text: '' }));
+          if (text && text.length >= 60) {
+            nextItems.push({
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              mimeType: 'application/pdf',
+              extractedText: text.slice(0, 6000),
+              sizeLabel: formatFileSize(file.size),
+            });
+          } else if (file.size <= 2.4 * 1024 * 1024) {
+            const base64 = await fileToBase64(file);
+            nextItems.push({
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              name: file.name,
+              mimeType: 'application/pdf',
+              dataBase64: base64,
+              sizeLabel: formatFileSize(file.size),
+            });
+          } else {
+            errors.push(`"${file.name}": PDF dạng ảnh scan quá lớn (>2,4 MB), thầy cắt nhỏ trang cần hỏi nhé.`);
+          }
+        } else {
+          const { text } = await extractKnttFileText(file);
+          if (!text || text.length < 10) {
+            errors.push(`"${file.name}": không đọc được nội dung chữ trong tệp.`);
+            continue;
+          }
+          nextItems.push({
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            mimeType: 'text/plain',
+            extractedText: text.slice(0, 6000),
+            sizeLabel: formatFileSize(file.size),
+          });
+        }
+      } catch {
+        errors.push(`Chưa đọc được tệp "${file.name}".`);
+      }
+    }
+
+    if (nextItems.length > 0) {
+      setAttachments((prev) => [...prev, ...nextItems].slice(0, 4));
+    }
+    if (errors.length > 0) {
+      setAttachError(errors.join(' '));
+    }
+    setAttaching(false);
+  };
+
+  const handlePasteInComposer = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void processChatFiles(pastedFiles);
+    }
+  };
+
+  const sendMessage = async (rawText: string) => {
+    const text = rawText.trim();
+    const pendingFiles = attachments;
+    if ((!text && pendingFiles.length === 0) || sending || buildingMovie || attaching) return;
+    if (!isTeacher) {
+      onRequireTeacherLogin();
+      return;
+    }
+
+    const displayText =
+      text ||
+      `Đính kèm ${pendingFiles.length} tệp để KTSBG đọc & tư vấn: ${pendingFiles.map((f) => f.name).join(', ')}`;
+    const sentPreviews: KtsbgAttachmentPreview[] = pendingFiles.map((a) => ({
+      name: a.name,
+      mimeType: a.mimeType,
+      previewUrl: a.previewUrl,
+      sizeLabel: a.sizeLabel,
+    }));
+
     const userMsg: KtsbgMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
-      content: text,
+      content: displayText,
+      attachments: sentPreviews.length > 0 ? sentPreviews : undefined,
     };
     const nextHistory = [...messages, userMsg]
       .filter((m) => !m.error && m.id !== 'welcome')
@@ -637,6 +789,8 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
 
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
+    setAttachments([]);
+    setAttachError('');
     setSending(true);
 
     try {
@@ -656,7 +810,7 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
       const res = await apiFetch<KtsbgApiResponse>('/api/ai/slides/ktsbg-chat', {
         method: 'POST',
         body: JSON.stringify({
-          message: text,
+          message: text || displayText,
           history: nextHistory.slice(0, -1),
           supremeDirective: savedDirective.trim() || undefined,
           topic: deck?.topic || topic,
@@ -664,6 +818,15 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
           extraNotes: extraNotes.trim() || undefined,
           movieBrief: { ...movieBrief, textbook: KTSBG_LOCKED_TEXTBOOK },
           knttReferenceText: activeKnttText || undefined,
+          attachments:
+            pendingFiles.length > 0
+              ? pendingFiles.map((a) => ({
+                  name: a.name,
+                  mimeType: a.mimeType,
+                  ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
+                  ...(a.extractedText ? { extractedText: a.extractedText } : {}),
+                }))
+              : undefined,
           deckSummary,
           activeSlide: activeSlide || null,
         }),
@@ -1054,7 +1217,35 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
                 }`}
               >
                 {isUser ? (
-                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                  <div className="space-y-1.5">
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {msg.attachments.map((att, aIdx) =>
+                          att.previewUrl ? (
+                            <div
+                              key={aIdx}
+                              className="overflow-hidden rounded-lg border border-white/30 bg-blue-700/40"
+                            >
+                              <img
+                                src={att.previewUrl}
+                                alt={att.name}
+                                className="h-14 w-16 object-cover"
+                              />
+                            </div>
+                          ) : (
+                            <span
+                              key={aIdx}
+                              className="inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white max-w-[180px]"
+                            >
+                              <FileText className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{att.name}</span>
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                  </div>
                 ) : (
                   <div className="space-y-2">
                     {renderRichBlocks(msg.content)}
@@ -1204,7 +1395,23 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
       )}
 
       {/* Composer */}
-      <div className="p-3 bg-white border-t border-slate-200">
+      <div
+        className={`p-3 border-t transition-colors ${
+          isDragOver ? 'bg-indigo-50 border-indigo-400' : 'bg-white border-slate-200'
+        }`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (isTeacher) setIsDragOver(true);
+        }}
+        onDragLeave={() => setIsDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setIsDragOver(false);
+          if (isTeacher && e.dataTransfer?.files?.length) {
+            void processChatFiles(e.dataTransfer.files);
+          }
+        }}
+      >
         {!isTeacher ? (
           <button
             type="button"
@@ -1215,37 +1422,118 @@ export const KtsbgChatPanel: React.FC<KtsbgChatPanelProps> = ({
             Đăng nhập Giáo viên để trò chuyện cùng KTSBG
           </button>
         ) : (
-          <div className="flex items-end gap-2">
-            <textarea
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void sendMessage(input);
-                }
+          <div className="space-y-2">
+            {/* Hidden file input for chat attachments */}
+            <input
+              ref={chatFileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.pdf,.docx,.pptx,.txt,.md"
+              className="hidden"
+              onChange={(e) => {
+                void processChatFiles(e.target.files);
+                e.target.value = '';
               }}
-              placeholder={
-                activeSlide
-                  ? `Nhắn KTSBG lập phim bài học, gõ DUYỆT, hoặc chỉnh Slide ${activeSlide.slideNumber}...`
-                  : 'Nhắn KTSBG tên bài để lập kịch bản phim bài học 7 cột (Bước 1)...'
-              }
-              className="flex-1 rounded-xl border border-slate-300 bg-slate-50/60 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none resize-none"
             />
-            <button
-              type="button"
-              disabled={isBusy || !input.trim()}
-              onClick={() => void sendMessage(input)}
-              className="h-10 w-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white flex items-center justify-center shrink-0 transition-colors shadow-xs"
-              title="Gửi yêu cầu cho KTSBG (Enter)"
-            >
-              {isBusy ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Send className="h-4 w-4" />
-              )}
-            </button>
+
+            {/* Pending attachments preview strip */}
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 pl-1 pr-1.5 py-1 text-[10px] text-indigo-950 max-w-full"
+                  >
+                    {att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="h-6 w-6 rounded object-cover shrink-0 border border-indigo-200"
+                      />
+                    ) : (
+                      <div className="h-6 w-6 rounded bg-indigo-100 flex items-center justify-center shrink-0">
+                        <FileText className="h-3.5 w-3.5 text-indigo-700" />
+                      </div>
+                    )}
+                    <span className="truncate max-w-[125px] font-semibold">{att.name}</span>
+                    <span className="text-[9px] text-slate-500 shrink-0">{att.sizeLabel}</span>
+                    <button
+                      type="button"
+                      title="Gỡ tệp"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      className="rounded p-0.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {attachError && (
+              <div className="text-[10.5px] font-medium text-rose-600 leading-snug">
+                {attachError}
+              </div>
+            )}
+
+            {isDragOver && (
+              <div className="rounded-lg border border-dashed border-indigo-400 bg-indigo-100/60 py-1.5 text-center text-[10.5px] font-bold text-indigo-800">
+                Thả tệp hoặc ảnh bài toán vào đây để gửi KTSBG
+              </div>
+            )}
+
+            <div className="flex items-end gap-1.5">
+              <button
+                type="button"
+                disabled={isBusy || attaching || attachments.length >= 4}
+                onClick={() => chatFileInputRef.current?.click()}
+                className="h-10 w-9 rounded-xl border border-slate-300 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-400 disabled:opacity-45 text-slate-600 hover:text-indigo-700 flex items-center justify-center shrink-0 transition-colors"
+                title="Đính kèm ảnh bài toán, PDF, Word (.docx), PPTX hoặc TXT (hoặc dán ảnh Ctrl+V)"
+              >
+                {attaching ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+                ) : (
+                  <Paperclip className="h-4 w-4" />
+                )}
+              </button>
+              <textarea
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={handlePasteInComposer}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void sendMessage(input);
+                  }
+                }}
+                placeholder={
+                  activeSlide
+                    ? `Nhắn KTSBG, dán ảnh (Ctrl+V), đính kèm tệp hoặc chỉnh Slide ${activeSlide.slideNumber}...`
+                    : 'Nhắn KTSBG tên bài, dán ảnh (Ctrl+V) hoặc đính kèm tệp...'
+                }
+                className="flex-1 rounded-xl border border-slate-300 bg-slate-50/60 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none resize-none"
+              />
+              <button
+                type="button"
+                disabled={isBusy || attaching || (!input.trim() && attachments.length === 0)}
+                onClick={() => void sendMessage(input)}
+                className="h-10 w-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white flex items-center justify-center shrink-0 transition-colors shadow-xs"
+                title="Gửi yêu cầu cho KTSBG (Enter)"
+              >
+                {isBusy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Send className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+            <p className="text-[9.5px] text-slate-400 flex items-center gap-1 px-0.5">
+              <ImageIcon className="h-2.5 w-2.5 shrink-0" />
+              Hỗ trợ đính kèm / kéo thả Ảnh, PDF, Word, PPTX, TXT (tối đa 4 tệp) · dán ảnh trực tiếp bằng Ctrl+V
+            </p>
           </div>
         )}
       </div>

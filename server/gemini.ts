@@ -2630,6 +2630,13 @@ const KTSBG_SLIDE_BUILD_SCHEMA = {
   required: ['title', 'layout', 'bulletPoints', 'mathFormula', 'speakerNotes', 'visualSpec'],
 };
 
+export interface KtsbgAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64?: string;
+  extractedText?: string;
+}
+
 export interface KtsbgChatMessageInput {
   role: 'user' | 'assistant';
   content: string;
@@ -2669,6 +2676,7 @@ export async function runKtsbgArchitectChatAI(params: {
   extraNotes?: string;
   movieBrief?: KtsbgMovieBrief;
   knttReferenceText?: string;
+  attachments?: KtsbgAttachmentInput[];
   deckSummary?: {
     subtitle?: string;
     totalSlides: number;
@@ -2730,9 +2738,36 @@ export async function runKtsbgArchitectChatAI(params: {
   const knttRefClean = params.knttReferenceText?.trim()
     ? params.knttReferenceText.trim().slice(0, 12000)
     : '';
-  const knttRefBlock = knttRefClean
-    ? `\nTRÍCH ĐOẠN SÁCH GIÁO KHOA KNTT DO THẦY/CÔ ĐÃ NẠP (BÁM SÁT ĐỊNH NGHĨA, KÝ HIỆU, VÍ DỤ, BÀI TẬP TRONG ĐÂY):\n"""\n${knttRefClean}\n"""`
+  const validAttachments = (params.attachments || []).slice(0, 4);
+  const attachmentTextBlock = validAttachments
+    .filter((a) => a.extractedText && a.extractedText.trim())
+    .map(
+      (a, idx) =>
+        `--- TỆP ĐÍNH KÈM ${idx + 1}: ${a.name} ---\n${a.extractedText!.trim().slice(0, 6000)}`
+    )
+    .join('\n\n');
+  const attachmentBinaryParts = validAttachments
+    .filter((a) => a.dataBase64 && a.mimeType)
+    .map((a) => ({
+      inlineData: {
+        mimeType: a.mimeType,
+        data: a.dataBase64!,
+      },
+    }));
+  const attachmentNamesSummary = validAttachments.length
+    ? `\nTỆP/HÌNH ẢNH THẦY/CÔ VỪA ĐÍNH KÈM (${validAttachments.length} tệp): ${validAttachments.map((a) => `"${a.name}"`).join(', ')}. Hãy đọc kỹ toàn bộ nội dung hình ảnh/tệp đính kèm này trước khi trả lời hoặc thiết kế mô phỏng!`
     : '';
+  const knttRefBlock = [
+    knttRefClean
+      ? `\nTRÍCH ĐOẠN SÁCH GIÁO KHOA KNTT DO THẦY/CÔ ĐÃ NẠP (BÁM SÁT ĐỊNH NGHĨA, KÝ HIỆU, VÍ DỤ, BÀI TẬP TRONG ĐÂY):\n"""\n${knttRefClean}\n"""`
+      : '',
+    attachmentTextBlock
+      ? `\nNỘI DUNG VĂN BẢN TRÍCH TỪ TỆP ĐÍNH KÈM CỦA THẦY/CÔ:\n"""\n${attachmentTextBlock.slice(0, 12000)}\n"""`
+      : '',
+    attachmentNamesSummary,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const brief = params.movieBrief;
   const briefLine = brief
@@ -2899,10 +2934,14 @@ BỘ NGUYÊN TẮC HỆ THỐNG BẮT BUỘC:
       if (cand.thinking) {
         config.thinkingConfig = { thinkingLevel: cand.thinking };
       }
+      const stage1Contents =
+        attachmentBinaryParts.length > 0
+          ? [{ role: 'user', parts: [...attachmentBinaryParts, { text: prompt }] }]
+          : prompt;
       const response = await withAttemptTimeout(
         ai.models.generateContent({
           model: cand.model,
-          contents: prompt,
+          contents: stage1Contents,
           config,
         }),
         remainingMs
@@ -3018,8 +3057,12 @@ QUY TẮC BẮT BUỘC:
           maxOutputTokens: 4096,
         };
         if (rc.thinking) cfg.thinkingConfig = { thinkingLevel: rc.thinking };
+        const stage2Contents =
+          attachmentBinaryParts.length > 0
+            ? [{ role: 'user', parts: [...attachmentBinaryParts, { text: slideRecoveryPrompt }] }]
+            : slideRecoveryPrompt;
         const recResp = await withAttemptTimeout(
-          ai.models.generateContent({ model: rc.model, contents: slideRecoveryPrompt, config: cfg }),
+          ai.models.generateContent({ model: rc.model, contents: stage2Contents, config: cfg }),
           Math.max(6_000, Math.min(20_000, deadline - Date.now() - 1_500))
         );
         const recParsed = parseJsonResponse<Partial<SlideItem>>((recResp.text || '').trim(), {});

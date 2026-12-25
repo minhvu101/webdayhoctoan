@@ -1340,6 +1340,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         extraNotes,
         movieBrief,
         knttReferenceText,
+        attachments,
         deckSummary,
         activeSlide,
       } = req.body as {
@@ -1358,6 +1359,12 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
           devices?: string;
         };
         knttReferenceText?: string;
+        attachments?: Array<{
+          name?: string;
+          mimeType?: string;
+          dataBase64?: string;
+          extractedText?: string;
+        }>;
         deckSummary?: {
           subtitle?: string;
           totalSlides?: number;
@@ -1366,8 +1373,47 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         activeSlide?: SlideItem | null;
       };
 
-      if (!message || typeof message !== 'string' || !message.trim()) {
-        res.status(400).json({ error: 'Vui lòng nhập yêu cầu gửi KTSBG.' });
+      const allowedMimeTypes = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+        'application/pdf',
+      ]);
+      const safeAttachments = Array.isArray(attachments)
+        ? attachments
+            .slice(0, 4)
+            .filter((a) => a && typeof a.name === 'string' && a.name.trim())
+            .map((a) => {
+              const rawMime = typeof a.mimeType === 'string' ? a.mimeType.toLowerCase().trim() : '';
+              const safeMime = allowedMimeTypes.has(rawMime) ? rawMime : '';
+              const safeBase64 =
+                safeMime && typeof a.dataBase64 === 'string' && a.dataBase64.length <= 4_200_000
+                  ? a.dataBase64.replace(/^data:[^;]+;base64,/i, '')
+                  : undefined;
+              const safeText =
+                typeof a.extractedText === 'string' && a.extractedText.trim()
+                  ? a.extractedText.trim().slice(0, 6000)
+                  : undefined;
+              return {
+                name: a.name!.trim().slice(0, 140),
+                mimeType: safeMime || 'text/plain',
+                ...(safeBase64 ? { dataBase64: safeBase64 } : {}),
+                ...(safeText ? { extractedText: safeText } : {}),
+              };
+            })
+            .filter((a) => Boolean(a.dataBase64 || a.extractedText))
+        : [];
+
+      const effectiveMessage =
+        typeof message === 'string' && message.trim()
+          ? message.trim().slice(0, 2000)
+          : safeAttachments.length > 0
+            ? 'Hãy đọc kỹ tệp/hình ảnh đính kèm này và phân tích nội dung, gợi ý hoặc thiết kế mô phỏng phù hợp trên slide.'
+            : '';
+
+      if (!effectiveMessage) {
+        res.status(400).json({ error: 'Vui lòng nhập yêu cầu hoặc đính kèm tệp gửi KTSBG.' });
         return;
       }
 
@@ -1411,7 +1457,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
       };
 
       const result = await runKtsbgArchitectChatAI({
-        message: message.trim().slice(0, 2000),
+        message: effectiveMessage,
         history: safeHistory,
         supremeDirective:
           typeof supremeDirective === 'string' ? supremeDirective.trim().slice(0, 4500) : undefined,
@@ -1421,6 +1467,7 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         movieBrief: lockedBrief,
         knttReferenceText:
           typeof knttReferenceText === 'string' ? knttReferenceText.trim().slice(0, 12000) : undefined,
+        attachments: safeAttachments.length > 0 ? safeAttachments : undefined,
         deckSummary: safeDeckSummary,
         activeSlide: activeSlide && typeof activeSlide === 'object' ? activeSlide : null,
       });
