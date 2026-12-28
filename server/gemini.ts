@@ -578,9 +578,14 @@ async function generateContentResilient(
       } catch (err) {
         lastError = err;
         if (isRateLimitError(err)) {
-          markModelOverloaded(stage.model);
+          const rawMsg = getRawErrorText(err);
+          if (/limit:\s*0|per day|requests per day|tokens per day/i.test(rawMsg)) {
+            modelOverloadedUntil[stage.model] = Date.now() + 6 * 60 * 60 * 1000;
+          } else {
+            markModelOverloaded(stage.model);
+          }
           rateLimitedInThisCall.add(stage.model);
-          await sleep(450);
+          await sleep(300);
           break;
         }
         if (isOverloadOrRateLimitError(err)) {
@@ -5705,6 +5710,7 @@ export async function generateGradebookCommentsAI(params: {
   term: 'HK1' | 'HK2' | 'CN';
   style: 'concise_vnedu' | 'detailed_encouraging' | 'competency_2018';
   students: GradebookCommentInputStudent[];
+  existingCommentsSample?: string[];
 }): Promise<Record<string, string>> {
   const ai = getClient();
   const termLabel =
@@ -5716,31 +5722,36 @@ export async function generateGradebookCommentsAI(params: {
 
   const styleGuide =
     params.style === 'concise_vnedu'
-      ? 'Viết NGẮN GỌN, SÚC TÍCH (1–2 câu, khoảng 15–32 từ), chuẩn văn phong nhận xét học bạ/vnEdu Thông tư 22, không dùng dấu xuống dòng, không nhắc lại tên học sinh hoặc con số điểm thô cứng.'
+      ? 'Viết THẬT NGẮN GỌN, SÚC TÍCH (chỉ 1–2 câu, khoảng 12–25 từ), chuẩn nhận xét vnEdu/Học bạ theo Chương trình GDPT 2018 & Thông tư 22; chủ yếu khen ngợi, động viên, khích lệ sự cố gắng và điểm sáng của em.'
       : params.style === 'detailed_encouraging'
-      ? 'Viết CHI TIẾT, ẤM ÁP, ĐỘNG VIÊN (2–3 câu, khoảng 30–50 từ): ghi nhận điểm mạnh cụ thể theo diễn biến điểm TX–GK–CK và nêu gợi ý rèn luyện thiết thực.'
-      : 'Viết theo hướng ĐÁNH GIÁ NĂNG LỰC GDPT 2018 (2 câu, khoảng 25–45 từ): nêu rõ mức độ tư duy lập luận, mô hình hóa/giải quyết vấn đề môn học và hướng phát triển năng lực tiếp theo.';
+      ? 'Viết ẤM ÁP, KHÍCH LỆ & SÚC TÍCH (chỉ 1–2 câu, khoảng 15–28 từ): ưu tiên khen ngợi điểm nổi bật hoặc sự tiến bộ theo diễn biến điểm TX–GK–CK, động viên nhẹ nhàng giúp em thêm tự tin.'
+      : 'Viết theo chuẩn PHẨM CHẤT & NĂNG LỰC GDPT 2018, NGẮN GỌN (chỉ 1–2 câu, khoảng 15–28 từ): khen ngợi điểm mạnh về tư duy, tự học hoặc giải quyết vấn đề và khích lệ em tiếp tục phát huy.';
 
   const systemInstruction = buildMasterSystemInstruction(
-    `Bạn là Giáo viên Bộ môn ${params.subjectName} giàu tâm huyết tại Trường THPT Bình Long. Hãy viết nhận xét cuối ${termLabel} chuẩn Thông tư 22/2021/TT-BGDĐT cho từng học sinh dựa chính xác vào toàn bộ điểm thành phần (Thường xuyên TX, Giữa kỳ GK, Cuối kỳ CK, và Điểm HK1 nếu là Cả năm).
+    `Bạn là Giáo viên Bộ môn ${params.subjectName} tận tâm tại Trường THPT Bình Long. Hãy viết nhận xét cuối ${termLabel} thật ngắn gọn, súc tích chuẩn Chương trình GDPT 2018 & Thông tư 22/2021/TT-BGDĐT cho từng học sinh dựa trên điểm thành phần (TX, GK, CK, và ĐTB HK1 nếu là Cả năm).
 
 NGUYÊN TẮC BẮT BUỘC:
 1. ${styleGuide}
-2. PHÂN TÍCH DIỄN BIẾN ĐIỂM THÀNH PHẦN CHÍNH XÁC:
-   - Nếu điểm CK tăng rõ rệt so với TX/GK → ghi nhận sự tiến bộ vượt bậc, bứt phá cuối kỳ.
-   - Nếu điểm TX tốt nhưng GK hoặc CK giảm → ghi nhận sự chăm chỉ thường xuyên, nhắc rèn kỹ năng làm bài kiểm tra định kỳ/tâm lý phòng thi và kiểm tra kỹ phép tính.
-   - Nếu toàn bộ TX, GK, CK đều cao ổn định (≥ 8.5) → khen ngợi nền tảng vững vàng, tư duy sắc bén, khuyến khích phát huy ở các bài toán vận dụng cao/thực tế.
-   - Nếu mức Khá (6.5–7.9) → ghi nhận nắm vững kiến thức cơ bản, động viên rèn thêm dạng vận dụng để vươn lên mức Tốt.
-   - Nếu mức Đạt (5.0–6.4) → khích lệ cố gắng, nhắc củng cố kiến thức trọng tâm và chăm luyện tập đều đặn hơn.
-   - Nếu mức Chưa đạt (< 5.0) → nhận xét nhân văn, tránh chê bai nặng nề, chỉ rõ cần ôn lại kiến thức nền tảng và chủ động trao đổi với giáo viên để cải thiện.
-3. TUYỆT ĐỐI ĐA DẠNG CÂU CHỮ: Mỗi học sinh trong danh sách phải có cách diễn đạt tự nhiên, linh hoạt khác nhau, KHÔNG lặp lại rập khuôn cùng một mẫu câu cho nhiều học sinh.
-4. Trả về đúng JSON hợp lệ chứa mảng "items" với mỗi phần tử gồm "id" (giữ nguyên đúng id đầu vào) và "comment" (chuỗi tiếng Việt thuần, không markdown, không dấu ngoặc kép thừa).`,
+2. ĐỘ DÀI NGHIÊM NGẶT: CHỈ ĐÚNG 1 ĐẾN 2 CÂU NGẮN. Không xuống dòng, không nhắc tên học sinh, không ghi con số điểm thô cứng, không dùng markdown hay ngoặc kép thừa.
+3. TINH THẦN CHỦ ĐẠO — KHEN NGỢI, ĐỘNG VIÊN & KHÍCH LỆ (GDPT 2018):
+   - Toàn bộ TX, GK, CK cao ổn định (≥ 8.5) → khen ngợi nền tảng vững vàng, tư duy nhanh nhạy, khích lệ em tiếp tục tỏa sáng.
+   - Điểm CK tăng so với TX/GK → nhiệt liệt khen sự tiến bộ vượt bậc và tinh thần nỗ lực vươn lên.
+   - Điểm TX tốt nhưng GK hoặc CK giảm → khen sự chăm chỉ thường xuyên, động viên em tự tin hơn và giữ vững phong độ ở kỳ thi tới.
+   - Mức Khá (6.5–7.9) → khen nắm chắc kiến thức cơ bản, khích lệ em phát huy để bứt phá lên mức Tốt.
+   - Mức Đạt (5.0–6.4) → ghi nhận sự cố gắng, động viên em kiên trì ôn luyện từng bước để ngày càng tiến bộ.
+   - Mức Chưa đạt (< 5.0) → giữ giọng văn ấm áp, nhân văn, tuyệt đối không chê bai; động viên em tin vào bản thân và khích lệ chủ động hỏi thầy cô để sớm tiến bộ.
+4. TUYỆT ĐỐI ĐA DẠNG CÂU CHỮ: Mỗi học sinh có cách diễn đạt tự nhiên, khác biệt, KHÔNG lặp lại cùng mẫu câu mở đầu.
+5. Trả về đúng JSON hợp lệ chứa mảng "items" với mỗi phần tử gồm "id" (giữ nguyên đúng id đầu vào) và "comment".`,
     'teacher',
     { compactForJson: true }
   );
 
   const results: Record<string, string> = {};
-  const BATCH_SIZE = 18;
+  const BATCH_SIZE = 12;
+  const avoidSamples: string[] = (params.existingCommentsSample || [])
+    .map((s) => String(s || '').trim().slice(0, 140))
+    .filter(Boolean)
+    .slice(0, 16);
 
   for (let i = 0; i < params.students.length; i += BATCH_SIZE) {
     const batch = params.students.slice(i, i + BATCH_SIZE);
@@ -5752,7 +5763,15 @@ NGUYÊN TẮC BẮT BUỘC:
       })
       .join('\n');
 
-    const prompt = `Lớp: ${params.className} | Môn: ${params.subjectName} | Kỳ đánh giá: ${termLabel}
+    const recentUsed = [...avoidSamples, ...Object.values(results)].slice(-14);
+    const avoidBlock =
+      recentUsed.length > 0
+        ? `\nKhông lặp lại cấu trúc câu / từ mở đầu của các nhận xét đã dùng sau:\n${recentUsed
+            .map((c) => `- "${c.slice(0, 120)}"`)
+            .join('\n')}\n`
+        : '';
+
+    const prompt = `Lớp: ${params.className} | Môn: ${params.subjectName} | Kỳ đánh giá: ${termLabel}${avoidBlock}
 Hãy viết nhận xét riêng biệt, tự nhiên, đúng mức điểm và diễn biến điểm cho từng học sinh sau:
 
 ${lines}`;
@@ -5788,28 +5807,31 @@ ${lines}`;
       },
       {
         fallback: {},
-        maxFieldLen: 2000,
+        maxFieldLen: 1200,
         salvageObjectArrayKey: 'items',
+        fastMode: true,
       }
     );
 
     for (const item of parsed.items ?? []) {
-      if (item.id && item.comment?.trim()) {
-        results[item.id] = item.comment.trim().replace(/^["']|["']$/g, '').slice(0, 800);
+      const cleaned = cleanSingleLineComment(item.comment);
+      if (item.id && cleaned) {
+        results[item.id] = cleaned;
       }
     }
   }
 
-  // Enforce 100% distinct wording across the entire class with a targeted rewrite pass if any duplicates occur
+  // Targeted dedupe rewrite pass (only small colliding sets so Vercel never hits 504 timeout)
   const collidingIds = findDuplicateOrNearDuplicateIds(results);
-  if (collidingIds.length > 0) {
-    const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
-    const usedSample = Object.values(results).slice(0, 20);
-    const rewritePrompt = `Các nhận xét sau đây của lớp ${params.className} (môn ${params.subjectName}, ${termLabel}) bị trùng hoặc quá giống bạn khác trong lớp.
-Hãy viết lại HOÀN TOÀN MỚI, ĐỘC LẬP, SÚC TÍCH và KHÔNG DÙNG LẠI cấu trúc câu / từ mở đầu của các câu đã dùng dưới đây:
-${usedSample.map((c, idx) => `- Đã dùng ${idx + 1}: "${c}"`).join('\n')}
+  const maxRewriteCount = process.env.VERCEL ? 4 : 10;
+  if (collidingIds.length > 0 && collidingIds.length <= maxRewriteCount) {
+    try {
+      const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
+      const usedSample = [...avoidSamples, ...Object.values(results)].slice(-14);
+      const rewritePrompt = `Các nhận xét sau của lớp ${params.className} (môn ${params.subjectName}, ${termLabel}) bị gần giống nhau. Hãy viết lại hoàn toàn mới, tự nhiên, không lặp từ mở đầu của:
+${usedSample.map((c) => `- "${c.slice(0, 110)}"`).join('\n')}
 
-Danh sách học sinh cần viết lại (mỗi em một cách diễn đạt hoàn toàn khác biệt, chuẩn Thông tư 22, tính sư phạm cao):
+Danh sách cần viết lại:
 ${rewriteTargets
   .map((s, idx) => {
     const txStr = s.txScores.length > 0 ? s.txScores.join(', ') : 'chưa có';
@@ -5817,42 +5839,45 @@ ${rewriteTargets
   })
   .join('\n')}`;
 
-    const rewritten = await generateJsonResilient<{
-      items?: Array<{ id?: string; comment?: string }>;
-    }>(
-      ai,
-      {
-        contents: rewritePrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              items: {
-                type: Type.ARRAY,
+      const rewritten = await generateJsonResilient<{
+        items?: Array<{ id?: string; comment?: string }>;
+      }>(
+        ai,
+        {
+          contents: rewritePrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
                 items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    comment: { type: Type.STRING },
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      comment: { type: Type.STRING },
+                    },
+                    required: ['id', 'comment'],
                   },
-                  required: ['id', 'comment'],
                 },
               },
+              required: ['items'],
             },
-            required: ['items'],
           },
         },
-      },
-      { fallback: {}, maxFieldLen: 2000, salvageObjectArrayKey: 'items' }
-    );
+        { fallback: {}, maxFieldLen: 1200, salvageObjectArrayKey: 'items', fastMode: true }
+      );
 
-    for (const item of rewritten.items ?? []) {
-      if (item.id && item.comment?.trim()) {
-        results[item.id] = item.comment.trim().replace(/^["']|["']$/g, '').slice(0, 800);
+      for (const item of rewritten.items ?? []) {
+        const cleaned = cleanSingleLineComment(item.comment);
+        if (item.id && cleaned) {
+          results[item.id] = cleaned;
+        }
       }
+    } catch {
+      // Never discard already-generated comments if optional dedupe pass hits a blip
     }
   }
 
@@ -5951,25 +5976,25 @@ const HOMEROOM_DOC_META: Record<
     field: 'contactBookComment',
     title: 'Sổ liên lạc (gửi phụ huynh)',
     guide:
-      'Viết ĐÚNG 2 câu súc tích (24–42 từ), giọng văn ấm áp, tinh tế, trân trọng gửi phụ huynh: ghi nhận nét nổi bật trong học tập/rèn luyện/chuyên cần của em và nêu 1 lời nhắn phối hợp nhẹ nhàng với gia đình. Không dùng từ ngữ nặng nề hay liệt kê số liệu khô khan.',
+      'Viết THẬT NGẮN GỌN, ẤM ÁP (1–2 câu, khoảng 14–26 từ) gửi phụ huynh theo chuẩn Chương trình GDPT 2018: chủ yếu khen ngợi điểm đáng quý, sự cố gắng của em trong học tập/rèn luyện và gửi lời động viên phối hợp nhẹ nhàng với gia đình.',
   },
   comprehensive_conduct: {
     field: 'comprehensiveConductComment',
-    title: 'Kết quả rèn luyện toàn diện (Thông tư 22)',
+    title: 'Kết quả rèn luyện toàn diện (GVCN - Thông tư 22)',
     guide:
-      'Viết ĐÚNG 2 câu súc tích (22–40 từ), tập trung vào phẩm chất, nề nếp, kỷ luật, chuyên cần, tinh thần tập thể, thái độ với thầy cô/bạn bè và khen thưởng hoặc nhắc nhở rèn luyện theo tiêu chí Rèn luyện của Thông tư 22/2021/TT-BGDĐT.',
+      'Viết THẬT SÚC TÍCH, TÍCH CỰC (1–2 câu, khoảng 14–25 từ): chủ yếu khen ngợi, ghi nhận phẩm chất tốt đẹp, nề nếp, tinh thần trách nhiệm của em và khích lệ em tiếp tục phát huy theo chuẩn Chương trình GDPT 2018 & Thông tư 22.',
   },
   transcript: {
     field: 'transcriptComment',
-    title: 'Học bạ (chuẩn lưu hồ sơ Thông tư 22)',
+    title: 'Học bạ (chuẩn lưu hồ sơ GDPT 2018 - Thông tư 22)',
     guide:
-      'Viết ĐÚNG 2 câu trang trọng, chuẩn mực sư phạm (24–38 từ), tổng quát cân bằng cả năng lực học tập và phẩm chất rèn luyện trong học kỳ/năm học, ghi nhận thành tích (nếu có) và định hướng phát triển lâu dài; văn phong chững chạc phù hợp in Học bạ chính thức.',
+      'Viết NGẮN GỌN, TRANG TRỌNG & ĐỘNG VIÊN (1–2 câu, khoảng 15–28 từ) phù hợp in Học bạ chính thức: khen ngợi, ghi nhận cân bằng năng lực học tập và phẩm chất tốt đẹp của em theo chuẩn GDPT 2018, khích lệ em tiếp tục vươn xa.',
   },
   gradebook_tt22: {
     field: 'gradebookTt22Comment',
     title: 'Sổ điểm theo Thông tư 22 (vnEdu)',
     guide:
-      'Viết 1–2 câu CỰC KỲ SÚC TÍCH, ĐỦ Ý (16–30 từ), chuẩn văn phong nhập Sổ điểm/vnEdu theo Thông tư 22/2021/TT-BGDĐT: nêu rõ ý thức học tập, mức độ nắm vững kiến thức trọng tâm và hướng phấn đấu thiết thực.',
+      'Viết CỰC KỲ NGẮN GỌN, SÚC TÍCH (1–2 câu, khoảng 12–24 từ) chuẩn vnEdu theo Chương trình GDPT 2018 & Thông tư 22: chủ yếu khen ngợi tinh thần học tập, điểm sáng của em và khích lệ nhẹ nhàng hướng phát triển tiếp theo.',
   },
 };
 
@@ -5989,12 +6014,20 @@ const PEDAGOGICAL_ANGLES = [
 ];
 
 function cleanSingleLineComment(raw?: string): string {
-  return String(raw || '')
+  const cleaned = String(raw || '')
     .replace(/\r?\n+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^["'“”]+|["'“”]+$/g, '')
-    .slice(0, 500);
+    .replace(/^["'“”]+|["'“”]+$/g, '');
+  if (!cleaned) return '';
+
+  // Keep strictly at most 2 concise sentences (avoid splitting on decimal numbers like 8.5)
+  const sentences = cleaned
+    .split(/(?<=[.!?…])\s+(?=[A-ZÀ-ỸĐ])/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const capped = sentences.length > 2 ? sentences.slice(0, 2).join(' ') : cleaned;
+  return capped.slice(0, 320);
 }
 
 async function generateSingleDocTypeHomeroomComments(
@@ -6008,20 +6041,20 @@ async function generateSingleDocTypeHomeroomComments(
 ): Promise<Record<string, string>> {
   const meta = HOMEROOM_DOC_META[params.docType];
   const systemInstruction = buildMasterSystemInstruction(
-    `Bạn là Giáo viên Chủ nhiệm giàu kinh nghiệm và chuẩn mực sư phạm tại Trường THPT Bình Long.
-Hãy viết nhận xét "${meta.title}" cho từng học sinh lớp ${params.className} (${params.term}) theo đúng tinh thần Thông tư 22/2021/TT-BGDĐT.
+    `Bạn là Giáo viên Chủ nhiệm giàu tình thương và chuẩn mực sư phạm tại Trường THPT Bình Long.
+Hãy viết nhận xét "${meta.title}" cho từng học sinh lớp ${params.className} (${params.term}) thật NGẮN GỌN, SÚC TÍCH theo đúng tinh thần Chương trình GDPT 2018 & Thông tư 22/2021/TT-BGDĐT.
 
 QUY TẮC VÀNG BẮT BUỘC:
 1. ${meta.guide}
-2. TÍNH SƯ PHẠM CAO & NHÂN VĂN:
-   - Ngôn từ tích cực, khích lệ, chuẩn mực nhà giáo; với học sinh còn hạn chế (Đạt / Chưa đạt, nghỉ không phép hoặc có vi phạm), nhắc nhở khéo léo, tôn trọng nhân phẩm, chỉ rõ hướng khắc phục cụ thể — TUYỆT ĐỐI không phê bình gay gắt hay dán nhãn tiêu cực.
-   - Không mở đầu bằng "Trong Học kỳ..." lặp đi lặp lại; không nhắc lại họ tên học sinh; không chép nguyên con số thô cứng kiểu "(ĐTB 8.5)" trừ khi cần thiết cho Sổ liên lạc.
-   - Phản ánh chính xác hồ sơ từng em (Học lực, Rèn luyện, TB Toán, Nghỉ có phép/không phép, Khen thưởng, Vi phạm).
-3. TUYỆT ĐỐI KHÁC NHAU 100% GIỮA TẤT CẢ HỌC SINH TRONG LỚP:
-   - Mỗi học sinh PHẢI có câu văn, từ mở đầu, cấu trúc ngữ pháp và sắc thái biểu đạt RIÊNG BIỆT hoàn toàn, KHÔNG ĐƯỢC lặp lại rập khuôn hay chỉ thay 1–2 từ giữa hai bạn cùng mức xếp loại.
-   - Bám theo gợi ý [Góc nhìn sư phạm] riêng được gán cho từng học sinh để đa dạng hóa tự nhiên.
-4. SÚC TÍCH, ĐỦ Ý, KHÔNG DÀI DÒNG, KHÔNG XUỐNG DÒNG, KHÔNG MARKDOWN.
-5. Trả về JSON hợp lệ gồm mảng "items", mỗi phần tử có "id" (đúng id đầu vào) và "comment".`,
+2. ĐỘ DÀI NGHIÊM NGẶT: CHỈ ĐÚNG 1 ĐẾN 2 CÂU NGẮN GỌN, TRỰC DIỆN, ĐỦ Ý.
+3. CHỦ YẾU KHEN NGỢI, ĐỘNG VIÊN & KHÍCH LỆ (GDPT 2018):
+   - Ngôn từ ấm áp, tích cực, ghi nhận phẩm chất và năng lực nổi bật của từng em, truyền cảm hứng và niềm tin tiến bộ.
+   - Với học sinh còn hạn chế (Đạt / Chưa đạt, nghỉ không phép hoặc có vi phạm), vẫn mở đầu bằng sự ghi nhận/tôn trọng rồi khích lệ nhẹ nhàng, tích cực hướng khắc phục — TUYỆT ĐỐI không chê bai, phê bình nặng nề hay dán nhãn tiêu cực.
+   - Không mở đầu lặp đi lặp lại bằng "Trong Học kỳ..."; không nhắc lại họ tên học sinh; không chép con số điểm thô cứng.
+   - Bám sát hồ sơ từng em (Học lực, Rèn luyện, TB Toán, Nghỉ CP/KP, Khen thưởng, Vi phạm).
+4. TUYỆT ĐỐI KHÁC NHAU GIỮA CÁC HỌC SINH:
+   - Mỗi học sinh có cách mở câu, từ vựng và sắc thái khen ngợi/động viên RIÊNG BIỆT theo [Góc nhìn sư phạm] được gán.
+5. KHÔNG XUỐNG DÒNG, KHÔNG MARKDOWN. Trả về JSON hợp lệ gồm mảng "items", mỗi phần tử có "id" (đúng id đầu vào) và "comment".`,
     'teacher',
     { compactForJson: true }
   );
@@ -6051,7 +6084,7 @@ QUY TẮC VÀNG BẮT BUỘC:
         : '';
 
     const prompt = `Lớp chủ nhiệm: ${params.className} | Kỳ: ${params.term} | Loại hồ sơ: ${meta.title}${avoidClause}
-Hãy viết nhận xét riêng biệt 100%, súc tích đủ ý và giàu tính sư phạm cho từng học sinh sau:
+Hãy viết nhận xét thật súc tích (1–2 câu), giàu tính khen ngợi – động viên theo chuẩn GDPT 2018 và khác biệt nhau cho từng học sinh sau:
 
 ${lines}`;
 

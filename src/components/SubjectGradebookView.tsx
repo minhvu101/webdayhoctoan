@@ -59,9 +59,9 @@ const RATING_BADGE: Record<MoetRating, string> = {
 };
 
 const STYLE_OPTIONS: Array<{ id: GradebookCommentStyle; label: string }> = [
-  { id: 'concise_vnedu', label: 'Ngắn gọn chuẩn vnEdu / Học bạ (1–2 câu)' },
-  { id: 'detailed_encouraging', label: 'Chi tiết & động viên theo diễn biến điểm' },
-  { id: 'competency_2018', label: 'Đánh giá năng lực Toán học (GDPT 2018)' },
+  { id: 'concise_vnedu', label: 'Ngắn gọn, động viên chuẩn vnEdu / Học bạ (1–2 câu)' },
+  { id: 'detailed_encouraging', label: 'Ấm áp, khen ngợi & khích lệ tiến bộ (1–2 câu)' },
+  { id: 'competency_2018', label: 'Khen ngợi phẩm chất & năng lực GDPT 2018 (1–2 câu)' },
 ];
 
 const TERM_OPTIONS: Array<{ id: GradebookTerm; label: string }> = [
@@ -219,6 +219,7 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const [autoAiOnComplete, setAutoAiOnComplete] = useState(true);
   const [generatingIds, setGeneratingIds] = useState<Record<string, boolean>>({});
   const [batchGenerating, setBatchGenerating] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -685,38 +686,160 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
   const handleBatchAiComments = async (overwriteExisting: boolean) => {
     if (!selectedClass) return;
     setBatchGenerating(true);
+    setBatchProgress(null);
+    let totalGenerated = 0;
+    let totalEligible = 0;
+    let failedChunks = 0;
+    let lastErrorMessage = '';
+
     try {
       await flushDirtyEdits(selectedClass);
-      const res = await apiFetch<{
-        generatedCount: number;
-        updatedStudents: SubjectGradebookStudent[];
-      }>(`/api/gradebook/classes/${selectedClass.id}/ai-comments`, {
-        method: 'POST',
-        body: JSON.stringify({
-          style: commentStyle,
-          overwriteExisting,
-          classMeta: selectedClass,
-          students: studentsRef.current,
-        }),
+
+      const snapshot = studentsRef.current;
+      const eligible = snapshot.filter((st) => {
+        const metrics = computeSubjectGradebookMetrics(st, selectedClass.term);
+        const effectiveAvg =
+          selectedClass.term === 'CN' ? metrics.yearAvg ?? metrics.termAvg : metrics.termAvg;
+        if (effectiveAvg === null || !metrics.rating) return false;
+        if (!overwriteExisting && st.aiComment.trim()) return false;
+        return true;
       });
-      if (useFirestore && res.updatedStudents.length > 0) {
-        await batchUpdateFirestoreGradebookComments(selectedClass.id, res.updatedStudents);
+
+      totalEligible = eligible.length;
+      if (totalEligible === 0) {
+        showToast({
+          variant: 'warning',
+          title: 'Không có học sinh cần viết nhận xét',
+          description: overwriteExisting
+            ? 'Chưa có học sinh nào đủ điểm thành phần (ít nhất 1 điểm TX + GK + CK).'
+            : 'Tất cả học sinh đủ điểm đều đã có nhận xét. Thầy/cô có thể bấm "Viết lại cả lớp" để làm mới.',
+        });
+        return;
       }
-      const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
-      setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
-      markSavedNow();
-      showToast({
-        variant: 'success',
-        title: `AI đã viết & lưu xong ${res.generatedCount} nhận xét`,
-        description: `Từng học sinh lớp ${selectedClass.className} đã có nhận xét cá nhân hóa đúng diễn biến điểm thành phần.`,
-      });
+
+      const CHUNK_SIZE = 10;
+      const chunks: SubjectGradebookStudent[][] = [];
+      for (let i = 0; i < eligible.length; i += CHUNK_SIZE) {
+        chunks.push(eligible.slice(i, i + CHUNK_SIZE));
+      }
+
+      const usedSamples: string[] = overwriteExisting
+        ? []
+        : snapshot
+            .map((s) => s.aiComment.trim())
+            .filter(Boolean)
+            .slice(0, 16);
+
+      setBatchProgress({ done: 0, total: totalEligible });
+
+      const requestChunk = async (chunk: SubjectGradebookStudent[]) => {
+        const payload = JSON.stringify({
+          style: commentStyle,
+          overwriteExisting: true,
+          studentIds: chunk.map((s) => s.id),
+          classMeta: selectedClass,
+          students: chunk,
+          existingCommentsSample: usedSamples.slice(-14),
+        });
+        return apiFetch<{
+          generatedCount: number;
+          updatedStudents: SubjectGradebookStudent[];
+        }>(`/api/gradebook/classes/${selectedClass.id}/ai-comments`, {
+          method: 'POST',
+          body: payload,
+        });
+      };
+
+      const isTransientError = (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        return /504|503|502|429|timeout|quá thời gian|quá tải|network|fetch|failed to fetch|bận/i.test(
+          msg
+        );
+      };
+
+      let processedCount = 0;
+      for (let idx = 0; idx < chunks.length; idx++) {
+        const chunk = chunks[idx];
+        let res: {
+          generatedCount: number;
+          updatedStudents: SubjectGradebookStudent[];
+        } | null = null;
+
+        try {
+          res = await requestChunk(chunk);
+        } catch (firstErr) {
+          if (isTransientError(firstErr)) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            try {
+              res = await requestChunk(chunk);
+            } catch (retryErr) {
+              lastErrorMessage =
+                retryErr instanceof Error ? retryErr.message : 'Vui lòng thử lại sau ít giây.';
+              failedChunks += 1;
+            }
+          } else {
+            lastErrorMessage =
+              firstErr instanceof Error ? firstErr.message : 'Vui lòng kiểm tra điểm thành phần.';
+            failedChunks += 1;
+          }
+        }
+
+        if (res && res.updatedStudents.length > 0) {
+          if (useFirestore) {
+            await batchUpdateFirestoreGradebookComments(selectedClass.id, res.updatedStudents);
+          }
+          const updatedMap = new Map(res.updatedStudents.map((s) => [s.id, s]));
+          setStudents((prev) => prev.map((s) => updatedMap.get(s.id) ?? s));
+          for (const st of res.updatedStudents) {
+            const c = st.aiComment?.trim();
+            if (c) usedSamples.push(c);
+          }
+          totalGenerated += res.updatedStudents.length;
+          markSavedNow();
+        }
+
+        processedCount += chunk.length;
+        setBatchProgress({ done: processedCount, total: totalEligible });
+      }
+
+      if (failedChunks === 0) {
+        showToast({
+          variant: 'success',
+          title: `AI đã viết & lưu xong ${totalGenerated} nhận xét`,
+          description: `Từng học sinh lớp ${selectedClass.className} đã có nhận xét cá nhân hóa đúng diễn biến điểm thành phần.`,
+        });
+      } else if (totalGenerated > 0) {
+        showToast({
+          variant: 'warning',
+          title: `Đã lưu ${totalGenerated}/${totalEligible} nhận xét`,
+          description: `Một vài nhóm học sinh chưa hoàn tất (${lastErrorMessage}). Thầy/cô bấm lại nút "AI viết nhận xét học sinh chưa có" để bổ sung phần còn lại nhé.`,
+        });
+      } else {
+        showToast({
+          variant: 'error',
+          title: 'Chưa thể viết nhận xét hàng loạt',
+          description: lastErrorMessage || 'Vui lòng kiểm tra điểm thành phần.',
+        });
+      }
     } catch (err) {
-      showToast({
-        variant: 'error',
-        title: 'Chưa thể viết nhận xét hàng loạt',
-        description: err instanceof Error ? err.message : 'Vui lòng kiểm tra điểm thành phần.',
-      });
+      if (totalGenerated > 0) {
+        showToast({
+          variant: 'warning',
+          title: `Đã lưu ${totalGenerated}/${totalEligible} nhận xét`,
+          description:
+            err instanceof Error
+              ? `${err.message} Thầy/cô bấm lại để viết tiếp các học sinh còn thiếu.`
+              : 'Thầy/cô bấm lại để viết tiếp các học sinh còn thiếu.',
+        });
+      } else {
+        showToast({
+          variant: 'error',
+          title: 'Chưa thể viết nhận xét hàng loạt',
+          description: err instanceof Error ? err.message : 'Vui lòng kiểm tra điểm thành phần.',
+        });
+      }
     } finally {
+      setBatchProgress(null);
       setBatchGenerating(false);
     }
   };
@@ -1441,7 +1564,9 @@ export const SubjectGradebookView: React.FC<SubjectGradebookViewProps> = ({
               ) : (
                 <Sparkles className="h-3.5 w-3.5 text-amber-300" />
               )}
-              AI viết nhận xét học sinh chưa có
+              {batchGenerating && batchProgress
+                ? `Đang viết nhận xét ${batchProgress.done}/${batchProgress.total}...`
+                : 'AI viết nhận xét học sinh chưa có'}
             </button>
             <button
               type="button"

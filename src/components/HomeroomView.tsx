@@ -77,28 +77,28 @@ const HOMEROOM_COMMENT_DOCS: CommentDocMeta[] = [
     field: 'contactBookComment',
     shortLabel: 'Sổ liên lạc',
     fullLabel: 'Nhận xét Sổ liên lạc (gửi phụ huynh)',
-    hint: '2 câu ấm áp, tinh tế · Ghi nhận ưu điểm & gợi ý phối hợp cùng gia đình.',
+    hint: '1–2 câu ngắn gọn, ấm áp · Khen ngợi & động viên gửi phụ huynh (GDPT 2018).',
   },
   {
     type: 'comprehensive_conduct',
     field: 'comprehensiveConductComment',
     shortLabel: 'Rèn luyện toàn diện',
     fullLabel: 'Nhận xét Kết quả rèn luyện toàn diện',
-    hint: '2 câu súc tích · Phẩm chất, nề nếp, kỷ luật, chuyên cần & hoạt động tập thể (TT 22).',
+    hint: '1–2 câu súc tích, khích lệ · Ghi nhận phẩm chất, nề nếp, trách nhiệm (GDPT 2018).',
   },
   {
     type: 'transcript',
     field: 'transcriptComment',
     shortLabel: 'Học bạ',
     fullLabel: 'Nhận xét Học bạ (TT 22)',
-    hint: '2 câu trang trọng, chuẩn mực lưu hồ sơ lâu dài · Cân bằng năng lực & phẩm chất.',
+    hint: '1–2 câu trang trọng, động viên · Ghi nhận năng lực & phẩm chất lưu Học bạ (GDPT 2018).',
   },
   {
     type: 'gradebook_tt22',
     field: 'gradebookTt22Comment',
     shortLabel: 'Sổ điểm TT 22',
     fullLabel: 'Nhận xét Sổ điểm theo Thông tư 22',
-    hint: '1–2 câu cô đọng, đủ ý · Chuẩn văn phong nhập sổ điểm & đồng bộ vnEdu.',
+    hint: '1–2 câu cô đọng, tích cực · Khen ngợi & khích lệ chuẩn vnEdu (GDPT 2018).',
   },
 ];
 

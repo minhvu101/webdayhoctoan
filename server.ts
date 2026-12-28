@@ -4498,11 +4498,19 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         return;
       }
 
+      const existingCommentsSample = Array.isArray(req.body?.existingCommentsSample)
+        ? (req.body.existingCommentsSample as unknown[])
+            .map((v) => String(v ?? '').trim().slice(0, 140))
+            .filter(Boolean)
+            .slice(0, 16)
+        : undefined;
+
       const aiMap = await generateGradebookCommentsAI({
         className: resolvedCls.className,
         subjectName: resolvedCls.subjectName,
         term: resolvedCls.term,
         style: safeStyle,
+        existingCommentsSample,
         students: targeted.map((st) => ({
           id: st.id,
           fullName: st.fullName,
