@@ -3852,11 +3852,19 @@ export function createApiApp(options: { includeFrontend?: boolean } = {}): expre
         violations: String(s.violations || 'Không'),
       }));
 
+      const existingCommentsSample = Array.isArray(req.body?.existingCommentsSample)
+        ? (req.body.existingCommentsSample as unknown[])
+            .map((v) => String(v ?? '').trim().slice(0, 140))
+            .filter(Boolean)
+            .slice(0, 16)
+        : undefined;
+
       const commentsByStudentId = await generateHomeroomCommentsAI({
         className: className?.trim() || 'Lớp chủ nhiệm',
         term: term?.trim() || 'Cả năm',
         target: resolvedTarget,
         students: sanitized,
+        existingCommentsSample,
       });
 
       return {

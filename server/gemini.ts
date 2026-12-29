@@ -6113,6 +6113,7 @@ async function generateSingleDocTypeHomeroomComments(
     term: string;
     docType: HomeroomCommentType;
     students: HomeroomCommentInputStudent[];
+    existingCommentsSample?: string[];
   }
 ): Promise<Record<string, string>> {
   const meta = HOMEROOM_DOC_META[params.docType];
@@ -6135,8 +6136,12 @@ QUY ĐỊNH ĐỘ DÀI CỨNG (BẮT BUỘC 100%):
   );
 
   const results: Record<string, string> = {};
+  const avoidSamples: string[] = (params.existingCommentsSample || [])
+    .map((s) => String(s || '').trim().slice(0, 120))
+    .filter(Boolean)
+    .slice(0, 16);
   const usedOpenings: string[] = [];
-  const BATCH_SIZE = 15;
+  const BATCH_SIZE = 12;
 
   for (let i = 0; i < params.students.length; i += BATCH_SIZE) {
     const batch = params.students.slice(i, i + BATCH_SIZE);
@@ -6150,11 +6155,11 @@ QUY ĐỊNH ĐỘ DÀI CỨNG (BẮT BUỘC 100%):
       })
       .join('\n');
 
+    const combinedAvoid = [...avoidSamples, ...usedOpenings].slice(-16);
     const avoidClause =
-      usedOpenings.length > 0
-        ? `\nTRÁNH TUYỆT ĐỐI các cụm mở đầu đã dùng ở nhóm trước:\n${usedOpenings
-            .slice(-18)
-            .map((o) => `- "${o}..."`)
+      combinedAvoid.length > 0
+        ? `\nTRÁNH TUYỆT ĐỐI lặp lại cấu trúc câu / cụm mở đầu đã dùng:\n${combinedAvoid
+            .map((o) => `- "${o}"`)
             .join('\n')}\n`
         : '';
 
@@ -6192,7 +6197,7 @@ ${lines}`;
           },
         },
       },
-      { fallback: {}, maxFieldLen: 1500, salvageObjectArrayKey: 'items' }
+      { fallback: {}, maxFieldLen: 1200, salvageObjectArrayKey: 'items', fastMode: true }
     );
 
     for (const item of parsed.items ?? []) {
@@ -6205,16 +6210,20 @@ ${lines}`;
     }
   }
 
-  // Automatic deduplication pass so NO two students in the class share identical or near-identical phrasing
+  // Targeted dedupe rewrite pass (bounded & safe so Vercel never hits 504 timeout)
   const collidingIds = findDuplicateOrNearDuplicateIds(results);
-  if (collidingIds.length > 0) {
-    const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
-    const existingSamples = Object.entries(results)
-      .filter(([id]) => !collidingIds.includes(id))
-      .map(([, c]) => c)
-      .slice(0, 20);
+  const maxRewriteCount = process.env.VERCEL ? 4 : 8;
+  if (collidingIds.length > 0 && collidingIds.length <= maxRewriteCount) {
+    try {
+      const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
+      const existingSamples = [
+        ...avoidSamples,
+        ...Object.entries(results)
+          .filter(([id]) => !collidingIds.includes(id))
+          .map(([, c]) => c),
+      ].slice(-14);
 
-    const rewritePrompt = `Cần viết lại nhận xét "${meta.title}" cho ${rewriteTargets.length} học sinh dưới đây vì câu văn trước bị trùng hoặc quá gần với bạn khác trong lớp ${params.className}.
+      const rewritePrompt = `Cần viết lại nhận xét "${meta.title}" cho ${rewriteTargets.length} học sinh dưới đây vì câu văn trước bị trùng hoặc quá gần với bạn khác trong lớp ${params.className}.
 YÊU CẦU NGHIÊM NGẶT:
 - Viết lại HOÀN TOÀN MỚI, đổi hẳn cách mở câu, từ vựng và cấu trúc câu so với danh sách đã dùng dưới đây.
 - CHỈ 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 25 TIẾNG (lý tưởng 14–22 tiếng), khen ngợi & động viên chuẩn GDPT 2018.
@@ -6230,43 +6239,45 @@ ${rewriteTargets
   })
   .join('\n')}`;
 
-    const rewritten = await generateJsonResilient<{
-      items?: Array<{ id?: string; comment?: string }>;
-    }>(
-      ai,
-      {
-        contents: rewritePrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              items: {
-                type: Type.ARRAY,
+      const rewritten = await generateJsonResilient<{
+        items?: Array<{ id?: string; comment?: string }>;
+      }>(
+        ai,
+        {
+          contents: rewritePrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
                 items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    comment: { type: Type.STRING },
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      comment: { type: Type.STRING },
+                    },
+                    required: ['id', 'comment'],
                   },
-                  required: ['id', 'comment'],
                 },
               },
+              required: ['items'],
             },
-            required: ['items'],
           },
         },
-      },
-      { fallback: {}, maxFieldLen: 1500, salvageObjectArrayKey: 'items' }
-    );
+        { fallback: {}, maxFieldLen: 1200, salvageObjectArrayKey: 'items', fastMode: true }
+      );
 
-    for (const item of rewritten.items ?? []) {
-      const cleaned = cleanSingleLineComment(item.comment);
-      if (item.id && cleaned) {
-        results[item.id] = cleaned;
+      for (const item of rewritten.items ?? []) {
+        const cleaned = cleanSingleLineComment(item.comment);
+        if (item.id && cleaned) {
+          results[item.id] = cleaned;
+        }
       }
+    } catch {
+      // Never discard already-generated comments if optional dedupe pass hits a blip
     }
   }
 
@@ -6278,6 +6289,7 @@ export async function generateHomeroomCommentsAI(params: {
   term: string;
   target: HomeroomCommentType | 'all';
   students: HomeroomCommentInputStudent[];
+  existingCommentsSample?: string[];
 }): Promise<Record<string, HomeroomGeneratedComments>> {
   const ai = getClient();
   const docTypes: HomeroomCommentType[] =
@@ -6297,6 +6309,7 @@ export async function generateHomeroomCommentsAI(params: {
       term: params.term,
       docType,
       students: params.students,
+      existingCommentsSample: params.existingCommentsSample,
     });
     return { docType, map };
   });

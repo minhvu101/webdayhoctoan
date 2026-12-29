@@ -188,6 +188,13 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
   const [activeCommentType, setActiveCommentType] = useState<HomeroomCommentType>('contact_book');
   const [templateCommentType, setTemplateCommentType] = useState<HomeroomCommentType>('transcript');
   const [generatingTarget, setGeneratingTarget] = useState<HomeroomCommentType | 'all' | null>(null);
+  const [generatingProgress, setGeneratingProgress] = useState<{
+    docIndex: number;
+    docTotal: number;
+    docLabel: string;
+    done: number;
+    total: number;
+  } | null>(null);
   const [regeneratingSingleId, setRegeneratingSingleId] = useState<string | null>(null);
 
   // Sync vnEdu Modal
@@ -508,76 +515,189 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
   const handleAiGenerateHomeroomComments = async (target: HomeroomCommentType | 'all') => {
     if (students.length === 0) return;
     setGeneratingTarget(target);
+    setGeneratingProgress(null);
     setSavingInline(true);
     setError('');
     setNotice('');
+
+    const docTypes: HomeroomCommentType[] =
+      target === 'all'
+        ? ['contact_book', 'comprehensive_conduct', 'transcript', 'gradebook_tt22']
+        : [target];
+    const CHUNK_SIZE = 10;
+    const isTransientError = (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      return /504|503|502|429|timeout|quá thời gian|quá tải|network|fetch|failed to fetch|bận/i.test(
+        msg
+      );
+    };
+
+    const workingList: HomeroomStudent[] = students.map((s) => ({ ...s }));
+    const workingIndexById = new Map<string, number>();
+    workingList.forEach((s, idx) => workingIndexById.set(s.id, idx));
+
+    let failedChunks = 0;
+    let savedUpdates = 0;
+    let lastErrorMessage = '';
+
     try {
-      const res = await apiFetch<{
-        commentsByStudentId: Record<
-          string,
-          {
-            contactBookComment?: string;
-            comprehensiveConductComment?: string;
-            transcriptComment?: string;
-            gradebookTt22Comment?: string;
-          }
-        >;
-        generatedCount: number;
-      }>('/api/homeroom/generate-comments', {
-        method: 'POST',
-        body: JSON.stringify({
-          className: activeClass?.name || 'Lớp chủ nhiệm',
-          term: syncTerm,
-          target,
-          students,
-        }),
-      });
+      for (let dIdx = 0; dIdx < docTypes.length; dIdx++) {
+        const docType = docTypes[dIdx];
+        const docMeta = getCommentDocMeta(docType);
+        const usedSamples: string[] = [];
 
-      const map = res.commentsByStudentId || {};
-      const updatedList: HomeroomStudent[] = students.map((s) => {
-        const gen = map[s.id];
-        if (!gen) return s;
-        const nextContact = gen.contactBookComment ?? s.contactBookComment ?? '';
-        const nextConduct = gen.comprehensiveConductComment ?? s.comprehensiveConductComment ?? '';
-        const nextTranscript = gen.transcriptComment ?? s.transcriptComment ?? '';
-        const nextGradebook = gen.gradebookTt22Comment ?? s.gradebookTt22Comment ?? '';
-        // Sync notes with the active/transcript comment so legacy vnEdu workflows always have fresh text
-        const syncedNotes =
-          target === 'all'
-            ? nextTranscript || nextContact || nextGradebook || s.notes
-            : getStudentCommentByType(
+        setGeneratingProgress({
+          docIndex: dIdx + 1,
+          docTotal: docTypes.length,
+          docLabel: docMeta.shortLabel,
+          done: 0,
+          total: workingList.length,
+        });
+
+        let doneForDoc = 0;
+        for (let i = 0; i < workingList.length; i += CHUNK_SIZE) {
+          const chunk = workingList.slice(i, i + CHUNK_SIZE);
+          const requestChunk = () =>
+            apiFetch<{
+              commentsByStudentId: Record<
+                string,
                 {
-                  ...s,
-                  contactBookComment: nextContact,
-                  comprehensiveConductComment: nextConduct,
-                  transcriptComment: nextTranscript,
-                  gradebookTt22Comment: nextGradebook,
-                },
-                target
-              ) || s.notes;
-        return {
-          ...s,
-          contactBookComment: nextContact,
-          comprehensiveConductComment: nextConduct,
-          transcriptComment: nextTranscript,
-          gradebookTt22Comment: nextGradebook,
-          notes: syncedNotes,
-        };
-      });
+                  contactBookComment?: string;
+                  comprehensiveConductComment?: string;
+                  transcriptComment?: string;
+                  gradebookTt22Comment?: string;
+                }
+              >;
+              generatedCount: number;
+            }>('/api/homeroom/generate-comments', {
+              method: 'POST',
+              body: JSON.stringify({
+                className: activeClass?.name || 'Lớp chủ nhiệm',
+                term: syncTerm,
+                target: docType,
+                students: chunk,
+                existingCommentsSample: usedSamples.slice(-14),
+              }),
+            });
 
-      await persistUpdatedStudents(updatedList);
-      await loadStudents(activeClassId);
+          let res: {
+            commentsByStudentId: Record<
+              string,
+              {
+                contactBookComment?: string;
+                comprehensiveConductComment?: string;
+                transcriptComment?: string;
+                gradebookTt22Comment?: string;
+              }
+            >;
+            generatedCount: number;
+          } | null = null;
+
+          try {
+            res = await requestChunk();
+          } catch (firstErr) {
+            if (isTransientError(firstErr)) {
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              try {
+                res = await requestChunk();
+              } catch (retryErr) {
+                lastErrorMessage =
+                  retryErr instanceof Error ? retryErr.message : 'Vui lòng thử lại sau ít giây.';
+                failedChunks += 1;
+              }
+            } else {
+              lastErrorMessage =
+                firstErr instanceof Error
+                  ? firstErr.message
+                  : 'Lỗi AI tạo nhận xét chuẩn Thông tư 22.';
+              failedChunks += 1;
+            }
+          }
+
+          if (res?.commentsByStudentId) {
+            const changedChunk: HomeroomStudent[] = [];
+            for (const orig of chunk) {
+              const gen = res.commentsByStudentId[orig.id];
+              if (!gen) continue;
+              const idx = workingIndexById.get(orig.id);
+              if (idx === undefined) continue;
+              const current = workingList[idx];
+              const nextContact = gen.contactBookComment ?? current.contactBookComment ?? '';
+              const nextConduct =
+                gen.comprehensiveConductComment ?? current.comprehensiveConductComment ?? '';
+              const nextTranscript = gen.transcriptComment ?? current.transcriptComment ?? '';
+              const nextGradebook = gen.gradebookTt22Comment ?? current.gradebookTt22Comment ?? '';
+              const syncedNotes =
+                getStudentCommentByType(
+                  {
+                    ...current,
+                    contactBookComment: nextContact,
+                    comprehensiveConductComment: nextConduct,
+                    transcriptComment: nextTranscript,
+                    gradebookTt22Comment: nextGradebook,
+                  },
+                  docType
+                ) || current.notes;
+
+              const updatedStudent: HomeroomStudent = {
+                ...current,
+                contactBookComment: nextContact,
+                comprehensiveConductComment: nextConduct,
+                transcriptComment: nextTranscript,
+                gradebookTt22Comment: nextGradebook,
+                notes: syncedNotes,
+              };
+              workingList[idx] = updatedStudent;
+              changedChunk.push(updatedStudent);
+
+              const generatedText = getStudentCommentByType(updatedStudent, docType).trim();
+              if (generatedText) usedSamples.push(generatedText);
+            }
+
+            if (changedChunk.length > 0) {
+              await persistUpdatedStudents(changedChunk);
+              setStudents([...workingList]);
+              savedUpdates += changedChunk.length;
+            }
+          }
+
+          doneForDoc += chunk.length;
+          setGeneratingProgress({
+            docIndex: dIdx + 1,
+            docTotal: docTypes.length,
+            docLabel: docMeta.shortLabel,
+            done: doneForDoc,
+            total: workingList.length,
+          });
+        }
+      }
 
       const labelText =
         target === 'all'
           ? 'cả 4 loại hồ sơ (Sổ liên lạc, Rèn luyện toàn diện, Học bạ, Sổ điểm TT 22)'
           : getCommentDocMeta(target).fullLabel;
-      setNotice(
-        `AI đã viết ${labelText} riêng biệt 100% (súc tích, chuẩn sư phạm Thông tư 22) cho toàn bộ ${updatedList.length} học sinh lớp ${activeClass?.name || ''} (${syncTerm}).`
-      );
+
+      if (failedChunks === 0) {
+        setNotice(
+          `AI đã viết & lưu ${labelText} (ngắn gọn 1–2 câu, ≤ 25 tiếng, chuẩn GDPT 2018) cho toàn bộ ${workingList.length} học sinh lớp ${activeClass?.name || ''} (${syncTerm}).`
+        );
+      } else if (savedUpdates > 0) {
+        setError(
+          `Đã lưu ${savedUpdates} nhận xét nhưng có ${failedChunks} nhóm nhỏ gặp gián đoạn (${lastErrorMessage}). Thầy/cô bấm lại để hoàn tất phần còn lại nhé!`
+        );
+      } else {
+        setError(lastErrorMessage || 'Lỗi AI tạo nhận xét chuẩn Thông tư 22.');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Lỗi AI tạo nhận xét chuẩn Thông tư 22.');
+      setError(
+        savedUpdates > 0
+          ? `Đã lưu ${savedUpdates} nhận xét trước khi gặp lỗi: ${err instanceof Error ? err.message : 'Vui lòng thử lại.'}`
+          : err instanceof Error
+          ? err.message
+          : 'Lỗi AI tạo nhận xét chuẩn Thông tư 22.'
+      );
     } finally {
+      setGeneratingProgress(null);
       setGeneratingTarget(null);
       setSavingInline(false);
     }
@@ -1050,7 +1170,9 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
               ) : (
                 <Sparkles className="h-3.5 w-3.5 text-amber-600" />
               )}
-              AI viết {activeDocMeta.shortLabel} ({students.length} HS)
+              {generatingTarget === activeCommentType && generatingProgress
+                ? `Đang viết ${generatingProgress.docLabel} ${generatingProgress.done}/${generatingProgress.total}...`
+                : `AI viết ${activeDocMeta.shortLabel} (${students.length} HS)`}
             </button>
             <button
               type="button"
@@ -1063,7 +1185,9 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
               ) : (
                 <Sparkles className="h-3.5 w-3.5 text-amber-300" />
               )}
-              AI viết trọn bộ cả 4 loại cho cả lớp
+              {generatingTarget === 'all' && generatingProgress
+                ? `Đang viết ${generatingProgress.docLabel} (${generatingProgress.docIndex}/${generatingProgress.docTotal}) · ${generatingProgress.done}/${generatingProgress.total}...`
+                : 'AI viết trọn bộ cả 4 loại cho cả lớp'}
             </button>
             <button
               type="button"
