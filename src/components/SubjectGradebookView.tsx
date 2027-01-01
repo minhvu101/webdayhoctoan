@@ -59,9 +59,9 @@ const RATING_BADGE: Record<MoetRating, string> = {
 };
 
 const STYLE_OPTIONS: Array<{ id: GradebookCommentStyle; label: string }> = [
-  { id: 'concise_vnedu', label: 'Ngắn gọn, động viên chuẩn vnEdu / Học bạ (1–2 câu, ≤ 25 tiếng)' },
-  { id: 'detailed_encouraging', label: 'Ấm áp, khen ngợi & khích lệ tiến bộ (1–2 câu, ≤ 25 tiếng)' },
-  { id: 'competency_2018', label: 'Khen ngợi phẩm chất & năng lực GDPT 2018 (1–2 câu, ≤ 25 tiếng)' },
+  { id: 'concise_vnedu', label: 'Ngắn gọn, động viên chuẩn vnEdu / Học bạ (1–2 câu, ≤ 18 tiếng)' },
+  { id: 'detailed_encouraging', label: 'Ấm áp, khen ngợi & khích lệ tiến bộ (1–2 câu, ≤ 18 tiếng)' },
+  { id: 'competency_2018', label: 'Khen ngợi phẩm chất & năng lực GDPT 2018 (1–2 câu, ≤ 18 tiếng)' },
 ];
 
 const TERM_OPTIONS: Array<{ id: GradebookTerm; label: string }> = [

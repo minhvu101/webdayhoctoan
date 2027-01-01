@@ -77,28 +77,28 @@ const HOMEROOM_COMMENT_DOCS: CommentDocMeta[] = [
     field: 'contactBookComment',
     shortLabel: 'Sổ liên lạc',
     fullLabel: 'Nhận xét Sổ liên lạc (gửi phụ huynh)',
-    hint: '1–2 câu, ≤ 25 tiếng · Ấm áp, khen ngợi & động viên gửi phụ huynh (GDPT 2018).',
+    hint: '1–2 câu, ≤ 18 tiếng · Ấm áp, khen ngợi & động viên gửi phụ huynh (GDPT 2018).',
   },
   {
     type: 'comprehensive_conduct',
     field: 'comprehensiveConductComment',
     shortLabel: 'Rèn luyện toàn diện',
     fullLabel: 'Nhận xét Kết quả rèn luyện toàn diện',
-    hint: '1–2 câu, ≤ 25 tiếng · Súc tích, khích lệ phẩm chất, nề nếp, trách nhiệm (GDPT 2018).',
+    hint: '1–2 câu, ≤ 18 tiếng · Súc tích, khích lệ phẩm chất, nề nếp, trách nhiệm (GDPT 2018).',
   },
   {
     type: 'transcript',
     field: 'transcriptComment',
     shortLabel: 'Học bạ',
     fullLabel: 'Nhận xét Học bạ (TT 22)',
-    hint: '1–2 câu, ≤ 25 tiếng · Trang trọng, động viên năng lực & phẩm chất lưu Học bạ (GDPT 2018).',
+    hint: '1–2 câu, ≤ 18 tiếng · Trang trọng, động viên năng lực & phẩm chất lưu Học bạ (GDPT 2018).',
   },
   {
     type: 'gradebook_tt22',
     field: 'gradebookTt22Comment',
     shortLabel: 'Sổ điểm TT 22',
     fullLabel: 'Nhận xét Sổ điểm theo Thông tư 22',
-    hint: '1–2 câu, ≤ 25 tiếng · Cô đọng, khen ngợi & khích lệ chuẩn vnEdu (GDPT 2018).',
+    hint: '1–2 câu, ≤ 18 tiếng · Cô đọng, khen ngợi & khích lệ chuẩn vnEdu (GDPT 2018).',
   },
 ];
 
@@ -679,7 +679,7 @@ export const HomeroomView: React.FC<HomeroomViewProps> = ({ user, onRequireTeach
 
       if (failedChunks === 0) {
         setNotice(
-          `AI đã viết & lưu ${labelText} (ngắn gọn 1–2 câu, ≤ 25 tiếng, chuẩn GDPT 2018) cho toàn bộ ${workingList.length} học sinh lớp ${activeClass?.name || ''} (${syncTerm}).`
+          `AI đã viết & lưu ${labelText} (ngắn gọn 1–2 câu, ≤ 18 tiếng, chuẩn GDPT 2018) cho toàn bộ ${workingList.length} học sinh lớp ${activeClass?.name || ''} (${syncTerm}).`
         );
       } else if (savedUpdates > 0) {
         setError(

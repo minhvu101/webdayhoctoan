@@ -5722,22 +5722,22 @@ export async function generateGradebookCommentsAI(params: {
 
   const styleGuide =
     params.style === 'concise_vnedu'
-      ? 'Mỗi nhận xét dài 14–22 TIẾNG (tối đa TUYỆT ĐỐI 25 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu chuẩn vnEdu/Học bạ GDPT 2018; khen ngợi, động viên, khích lệ.'
+      ? 'Mỗi nhận xét dài 10–16 TIẾNG (tối đa TUYỆT ĐỐI 18 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu chuẩn vnEdu/Học bạ GDPT 2018; khen ngợi, động viên.'
       : params.style === 'detailed_encouraging'
-      ? 'Mỗi nhận xét dài 15–23 TIẾNG (tối đa TUYỆT ĐỐI 25 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu ấm áp: khen điểm sáng hoặc sự tiến bộ theo điểm TX–GK–CK và động viên em.'
-      : 'Mỗi nhận xét dài 15–23 TIẾNG (tối đa TUYỆT ĐỐI 25 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu theo chuẩn GDPT 2018: khen năng lực tư duy/tự học và khích lệ phát huy.';
+      ? 'Mỗi nhận xét dài 10–16 TIẾNG (tối đa TUYỆT ĐỐI 18 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu ấm áp: khen điểm sáng hoặc tiến bộ và động viên em.'
+      : 'Mỗi nhận xét dài 10–16 TIẾNG (tối đa TUYỆT ĐỐI 18 tiếng, 1 tiếng = 1 chữ cách nhau bởi dấu cách), 1–2 câu chuẩn GDPT 2018: khen năng lực tư duy/tự học và khích lệ.';
 
   const systemInstruction = buildMasterSystemInstruction(
     `Bạn là Giáo viên Bộ môn ${params.subjectName} tận tâm tại Trường THPT Bình Long. Hãy viết nhận xét cuối ${termLabel} chuẩn GDPT 2018 & Thông tư 22/2021/TT-BGDĐT dựa trên điểm thành phần (TX, GK, CK, ĐTB HK1 nếu Cả năm).
 
 QUY ĐỊNH ĐỘ DÀI CỨNG (BẮT BUỘC 100%):
 - ${styleGuide}
-- **KHÔNG QUÁ 25 TIẾNG** (đếm từng chữ cách nhau bởi dấu cách — lý tưởng 14 đến 22 tiếng). Nếu dài hơn 25 tiếng là SAI!
-- Đúng 1–2 câu ngắn, không xuống dòng, không nhắc tên học sinh, không ghi con số điểm, không markdown hay ngoặc kép thừa.
-- Ví dụ đúng độ dài (15–21 tiếng):
-  + "Em học tốt, tư duy nhanh nhạy. Hãy tiếp tục phát huy nhé!" (13 tiếng)
-  + "Em tiến bộ rõ rệt cuối kỳ, rất đáng khen. Chúc em luôn giữ vững phong độ." (17 tiếng)
-  + "Em chăm chỉ và nắm vững kiến thức cơ bản. Tự tin rèn thêm bài vận dụng nhé!" (18 tiếng)
+- **KHÔNG QUÁ 18 TIẾNG** (đếm từng chữ cách nhau bởi dấu cách — lý tưởng 10 đến 16 tiếng). Dài hơn 18 tiếng là SAI!
+- Đúng 1–2 câu thật ngắn, không xuống dòng, không nhắc tên học sinh, không ghi con số điểm, không markdown hay ngoặc kép thừa.
+- Ví dụ chuẩn (9–12 tiếng):
+  + "Em học tốt, tư duy nhanh. Hãy phát huy nhé!" (10 tiếng)
+  + "Em tiến bộ rõ cuối kỳ. Rất đáng khen!" (9 tiếng)
+  + "Em chăm chỉ, nắm chắc kiến thức. Tự tin lên nhé!" (11 tiếng)
 
 TINH THẦN CHỦ ĐẠO — KHEN NGỢI, ĐỘNG VIÊN & KHÍCH LỆ (GDPT 2018):
 - Điểm cao ổn định (≥ 8.5): khen nền tảng vững, tư duy tốt, khích lệ tỏa sáng.
@@ -5778,7 +5778,7 @@ TINH THẦN CHỦ ĐẠO — KHEN NGỢI, ĐỘNG VIÊN & KHÍCH LỆ (GDPT 2018
         : '';
 
     const prompt = `Lớp: ${params.className} | Môn: ${params.subjectName} | Kỳ đánh giá: ${termLabel}${avoidBlock}
-Hãy viết nhận xét 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 25 TIẾNG (lý tưởng 14–22 tiếng), khen ngợi & động viên, khác biệt nhau cho từng học sinh sau:
+Hãy viết nhận xét 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 18 TIẾNG (lý tưởng 10–16 tiếng), khen ngợi & động viên, khác biệt nhau cho từng học sinh sau:
 
 ${lines}`;
 
@@ -5834,7 +5834,7 @@ ${lines}`;
     try {
       const rewriteTargets = params.students.filter((s) => collidingIds.includes(s.id));
       const usedSample = [...avoidSamples, ...Object.values(results)].slice(-14);
-      const rewritePrompt = `Các nhận xét sau của lớp ${params.className} (môn ${params.subjectName}, ${termLabel}) bị gần giống nhau. Hãy viết lại hoàn toàn mới, 1–2 câu, KHÔNG QUÁ 25 TIẾNG (lý tưởng 14–22 tiếng), không lặp từ mở đầu của:
+      const rewritePrompt = `Các nhận xét sau của lớp ${params.className} (môn ${params.subjectName}, ${termLabel}) bị gần giống nhau. Hãy viết lại hoàn toàn mới, 1–2 câu, KHÔNG QUÁ 18 TIẾNG (lý tưởng 10–16 tiếng), không lặp từ mở đầu của:
 ${usedSample.map((c) => `- "${c.slice(0, 110)}"`).join('\n')}
 
 Danh sách cần viết lại:
@@ -5982,25 +5982,25 @@ const HOMEROOM_DOC_META: Record<
     field: 'contactBookComment',
     title: 'Sổ liên lạc (gửi phụ huynh)',
     guide:
-      'Viết 1–2 câu ấm áp gửi phụ huynh (14–22 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 25 tiếng): khen ngợi điểm đáng quý, sự cố gắng của em và động viên gia đình đồng hành. VD: "Em ngoan, học chăm và hòa đồng với bạn. Gia đình tiếp tục động viên em nhé!" (17 tiếng).',
+      'Viết 1–2 câu ấm áp gửi phụ huynh (10–16 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 18 tiếng): khen ngợi điểm đáng quý và động viên gia đình đồng hành. VD: "Em ngoan, học chăm, hòa đồng. Gia đình động viên nhé!" (11 tiếng).',
   },
   comprehensive_conduct: {
     field: 'comprehensiveConductComment',
     title: 'Kết quả rèn luyện toàn diện (GVCN - Thông tư 22)',
     guide:
-      'Viết 1–2 câu tích cực (14–22 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 25 tiếng): khen ngợi phẩm chất, nề nếp, tinh thần trách nhiệm theo GDPT 2018 & TT22. VD: "Em chấp hành tốt nội quy, sống chan hòa. Mong em tiếp tục phát huy tích cực." (17 tiếng).',
+      'Viết 1–2 câu tích cực (10–16 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 18 tiếng): khen phẩm chất, nề nếp, trách nhiệm theo GDPT 2018 & TT22. VD: "Em chấp hành tốt nội quy. Mong em tiếp tục phát huy." (12 tiếng).',
   },
   transcript: {
     field: 'transcriptComment',
     title: 'Học bạ (chuẩn lưu hồ sơ GDPT 2018 - Thông tư 22)',
     guide:
-      'Viết 1–2 câu trang trọng lưu Học bạ (14–22 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 25 tiếng): khen năng lực học tập, phẩm chất tốt đẹp theo GDPT 2018 và khích lệ em vươn xa. VD: "Em hoàn thành tốt nhiệm vụ học tập, phẩm chất tốt. Chúc em tiếp tục tỏa sáng." (17 tiếng).',
+      'Viết 1–2 câu trang trọng lưu Học bạ (10–16 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 18 tiếng): khen năng lực, phẩm chất theo GDPT 2018 và khích lệ. VD: "Em học tốt, phẩm chất ngoan. Chúc em luôn tỏa sáng!" (11 tiếng).',
   },
   gradebook_tt22: {
     field: 'gradebookTt22Comment',
     title: 'Sổ điểm theo Thông tư 22 (vnEdu)',
     guide:
-      'Viết 1–2 câu cô đọng chuẩn vnEdu (12–21 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 25 tiếng): khen tinh thần học tập, điểm sáng của em và khích lệ nhẹ nhàng. VD: "Em chăm học, tiếp thu bài tốt và tích cực. Cố gắng phát huy nhé!" (15 tiếng).',
+      'Viết 1–2 câu cô đọng chuẩn vnEdu (9–15 TIẾNG, TUYỆT ĐỐI KHÔNG QUÁ 18 tiếng): khen tinh thần học tập và khích lệ nhẹ nhàng. VD: "Em chăm học, tiếp thu tốt. Cố gắng phát huy nhé!" (11 tiếng).',
   },
 };
 
@@ -6019,7 +6019,7 @@ const PEDAGOGICAL_ANGLES = [
   'nhấn mạnh năng lực tự học và khả năng vận dụng kiến thức linh hoạt',
 ];
 
-const MAX_COMMENT_SYLLABLES = 25;
+const MAX_COMMENT_SYLLABLES = 18;
 
 const TRAILING_DANGLING_WORDS = new Set([
   'và', 'với', 'của', 'nhưng', 'để', 'tuy', 'rất', 'là', 'có', 'cho',
@@ -6059,15 +6059,15 @@ function cleanSingleLineComment(raw?: string): string {
     return finalizeCommentPunctuation(upToTwo);
   }
 
-  // Prefer keeping the first complete sentence if it already reads naturally inside 25 tiếng
+  // Prefer keeping the first complete sentence if it already reads naturally inside 18 tiếng
   if (sentences.length >= 2) {
     const firstCount = countSyllables(sentences[0]);
-    if (firstCount >= 8 && firstCount <= MAX_COMMENT_SYLLABLES) {
+    if (firstCount >= 6 && firstCount <= MAX_COMMENT_SYLLABLES) {
       return finalizeCommentPunctuation(sentences[0]);
     }
   }
 
-  // Otherwise trim at the last clause boundary (, ; :) inside 25 tiếng
+  // Otherwise trim at the last clause boundary (, ; :) inside 18 tiếng
   const base =
     sentences.length >= 1 && countSyllables(sentences[0]) > MAX_COMMENT_SYLLABLES
       ? sentences[0]
@@ -6086,14 +6086,14 @@ function cleanSingleLineComment(raw?: string): string {
         break;
       }
     }
-    if (acc && countSyllables(acc) >= 8) {
+    if (acc && countSyllables(acc) >= 6) {
       return finalizeCommentPunctuation(acc);
     }
   }
 
-  // Hard cap: max 25 space-separated tiếng, dropping trailing dangling function words
+  // Hard cap: max 18 space-separated tiếng, dropping trailing dangling function words
   const tokens = base.split(/\s+/).slice(0, MAX_COMMENT_SYLLABLES);
-  while (tokens.length > 8) {
+  while (tokens.length > 6) {
     const lastBare = tokens[tokens.length - 1]
       .toLowerCase()
       .replace(/[^a-zà-ỹđ]/giu, '');
@@ -6123,7 +6123,7 @@ Hãy viết nhận xét "${meta.title}" cho lớp ${params.className} (${params.
 
 QUY ĐỊNH ĐỘ DÀI CỨNG (BẮT BUỘC 100%):
 1. ${meta.guide}
-2. **KHÔNG QUÁ 25 TIẾNG** (1 tiếng = 1 chữ cách nhau bởi dấu cách; lý tưởng 14 đến 22 tiếng). Nếu dài hơn 25 tiếng là SAI!
+2. **KHÔNG QUÁ 18 TIẾNG** (1 tiếng = 1 chữ cách nhau bởi dấu cách; lý tưởng 10 đến 16 tiếng). Dài hơn 18 tiếng là SAI!
 3. Chỉ đúng 1–2 câu ngắn, trực diện, đủ ý, không xuống dòng, không nhắc tên học sinh, không ghi con số điểm, không markdown.
 4. CHỦ YẾU KHEN NGỢI, ĐỘNG VIÊN & KHÍCH LỆ (GDPT 2018):
    - Ngôn từ ấm áp, tích cực, ghi nhận phẩm chất và năng lực nổi bật.
@@ -6164,7 +6164,7 @@ QUY ĐỊNH ĐỘ DÀI CỨNG (BẮT BUỘC 100%):
         : '';
 
     const prompt = `Lớp chủ nhiệm: ${params.className} | Kỳ: ${params.term} | Loại hồ sơ: ${meta.title}${avoidClause}
-Hãy viết nhận xét 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 25 TIẾNG (lý tưởng 14–22 tiếng), khen ngợi – động viên chuẩn GDPT 2018 và khác biệt nhau cho từng học sinh sau:
+Hãy viết nhận xét 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 18 TIẾNG (lý tưởng 10–16 tiếng), khen ngợi – động viên chuẩn GDPT 2018 và khác biệt nhau cho từng học sinh sau:
 
 ${lines}`;
 
@@ -6226,7 +6226,7 @@ ${lines}`;
       const rewritePrompt = `Cần viết lại nhận xét "${meta.title}" cho ${rewriteTargets.length} học sinh dưới đây vì câu văn trước bị trùng hoặc quá gần với bạn khác trong lớp ${params.className}.
 YÊU CẦU NGHIÊM NGẶT:
 - Viết lại HOÀN TOÀN MỚI, đổi hẳn cách mở câu, từ vựng và cấu trúc câu so với danh sách đã dùng dưới đây.
-- CHỈ 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 25 TIẾNG (lý tưởng 14–22 tiếng), khen ngợi & động viên chuẩn GDPT 2018.
+- CHỈ 1–2 câu, TUYỆT ĐỐI KHÔNG QUÁ 18 TIẾNG (lý tưởng 10–16 tiếng), khen ngợi & động viên chuẩn GDPT 2018.
 
 Các câu đã dùng trong lớp (KHÔNG được lặp lại cấu trúc hay cụm mở đầu):
 ${existingSamples.map((c, idx) => `- ${idx + 1}. "${c}"`).join('\n')}

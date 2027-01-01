@@ -640,6 +640,8 @@ let lastSyncError: string | null = null;
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 let syncInFlight = false;
 let pendingSyncDb: DatabaseSchema | null = null;
+let autoSyncBlockedUntil = 0;
+let autoSyncFailureStreak = 0;
 
 function getSupabaseEnv(): {
   url: string;
@@ -697,6 +699,42 @@ function isMissingTableError(errMsg: string, code?: string): boolean {
     lower.includes('does not exist') ||
     lower.includes('schema cache')
   );
+}
+
+function isTransientNetworkError(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes('fetch failed') ||
+    lower.includes('connect tunnel') ||
+    lower.includes('econnreset') ||
+    lower.includes('econnrefused') ||
+    lower.includes('etimedout') ||
+    lower.includes('enotfound') ||
+    lower.includes('socket hang up') ||
+    lower.includes('network') ||
+    lower.includes('aborted') ||
+    lower.includes('cancelled') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504')
+  );
+}
+
+function recordAutoSyncSuccess(): void {
+  autoSyncBlockedUntil = 0;
+  autoSyncFailureStreak = 0;
+}
+
+function recordAutoSyncNetworkFailure(msg: string): void {
+  autoSyncFailureStreak += 1;
+  const cooldownMs =
+    autoSyncFailureStreak === 1
+      ? 60_000
+      : autoSyncFailureStreak === 2
+      ? 5 * 60_000
+      : 10 * 60_000;
+  autoSyncBlockedUntil = Date.now() + cooldownMs;
+  lastSyncError = msg;
 }
 
 function safeIso(value?: string): string {
@@ -1036,6 +1074,7 @@ export async function pushDbToSupabase(
     lastSyncAt = syncedAt;
     lastSyncDirection = direction;
     lastSyncError = null;
+    recordAutoSyncSuccess();
     return { syncedCounts, syncedAt };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Lỗi đồng bộ dữ liệu lên Supabase.';
@@ -1171,6 +1210,7 @@ export async function pullDbFromSupabase(
     lastSyncAt = pulledAt;
     lastSyncDirection = 'pull';
     lastSyncError = null;
+    recordAutoSyncSuccess();
     return { db: nextDb, totalRows, pulledAt };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Lỗi tải dữ liệu từ Supabase.';
@@ -1181,6 +1221,7 @@ export async function pullDbFromSupabase(
 
 export async function flushAutoSyncNow(dbSnapshot: DatabaseSchema): Promise<void> {
   if (!getServerSupabaseClient()) return;
+  if (Date.now() < autoSyncBlockedUntil) return;
   if (syncTimer) {
     clearTimeout(syncTimer);
     syncTimer = null;
@@ -1190,7 +1231,9 @@ export async function flushAutoSyncNow(dbSnapshot: DatabaseSchema): Promise<void
     await pushDbToSupabase(dbSnapshot, 'auto');
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!isMissingTableError(msg)) {
+    if (isTransientNetworkError(msg)) {
+      recordAutoSyncNetworkFailure(msg);
+    } else if (!isMissingTableError(msg)) {
       console.warn('Supabase immediate sync warning:', msg);
     }
   }
@@ -1198,6 +1241,7 @@ export async function flushAutoSyncNow(dbSnapshot: DatabaseSchema): Promise<void
 
 export function scheduleAutoSyncToSupabase(dbSnapshot: DatabaseSchema): void {
   if (!getServerSupabaseClient()) return;
+  if (Date.now() < autoSyncBlockedUntil) return;
   pendingSyncDb = JSON.parse(JSON.stringify(dbSnapshot)) as DatabaseSchema;
 
   if (syncTimer) {
@@ -1210,6 +1254,10 @@ export function scheduleAutoSyncToSupabase(dbSnapshot: DatabaseSchema): void {
 
 async function flushAutoSync(): Promise<void> {
   if (syncInFlight || !pendingSyncDb) return;
+  if (Date.now() < autoSyncBlockedUntil) {
+    pendingSyncDb = null;
+    return;
+  }
   const snapshot = pendingSyncDb;
   pendingSyncDb = null;
   syncInFlight = true;
@@ -1218,13 +1266,15 @@ async function flushAutoSync(): Promise<void> {
     await pushDbToSupabase(snapshot, 'auto');
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    // Do not spam logs when user has not yet created the SQL tables
-    if (!isMissingTableError(msg)) {
+    if (isTransientNetworkError(msg)) {
+      recordAutoSyncNetworkFailure(msg);
+    } else if (!isMissingTableError(msg)) {
+      // Do not spam logs when user has not yet created the SQL tables
       console.warn('Supabase auto-sync warning:', msg);
     }
   } finally {
     syncInFlight = false;
-    if (pendingSyncDb) {
+    if (pendingSyncDb && Date.now() >= autoSyncBlockedUntil) {
       syncTimer = setTimeout(() => {
         void flushAutoSync();
       }, 1500);
@@ -1239,6 +1289,13 @@ export async function hydrateDbFromSupabaseOnBoot(
   if (!getServerSupabaseClient()) return;
   try {
     const status = await checkSupabaseStatus();
+    if (!status.connected) {
+      const sampleErr = status.tables.find((t) => t.error)?.error || 'fetch failed';
+      if (isTransientNetworkError(sampleErr)) {
+        recordAutoSyncNetworkFailure(sampleErr);
+      }
+      return;
+    }
     if (!status.tablesReady) return;
 
     const totalRemoteRows = status.tables.reduce((sum, t) => sum + t.count, 0);
@@ -1253,7 +1310,9 @@ export async function hydrateDbFromSupabaseOnBoot(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!isMissingTableError(msg)) {
+    if (isTransientNetworkError(msg)) {
+      recordAutoSyncNetworkFailure(msg);
+    } else if (!isMissingTableError(msg)) {
       console.warn('Supabase startup check skipped:', msg);
     }
   }
